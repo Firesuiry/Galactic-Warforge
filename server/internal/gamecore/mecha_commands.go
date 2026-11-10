@@ -125,6 +125,12 @@ func (gc *GameCore) execDispatchMecha(ws *model.WorldState, playerID, issuerID s
 		}
 	}
 
+	// 2.5) 已经起飞的机甲不能重复投送。
+	if record.Transit != nil {
+		return fail(model.CodeExecutorUnavailable, fmt.Sprintf("机甲 %s 正在飞往 %s（剩余 %d tick）",
+			record.UnitID, record.Transit.ToPlanetID, max(0, record.Transit.ArriveTick-ws.Tick)))
+	}
+
 	// 3) 机甲不能已经在这颗行星上。
 	sourcePlanetID := record.PlanetID
 	if sourcePlanetID == ws.PlanetID {
@@ -146,30 +152,46 @@ func (gc *GameCore) execDispatchMecha(ws *model.WorldState, playerID, issuerID s
 		return fail(model.CodeValidationFailed, fmt.Sprintf("机甲 %s 正在作业，先 cancel_mecha_job", record.UnitID))
 	}
 
-	// 5) 落点：本方基站旁 → 行星中心附近 → 都没有则拒绝。
-	pos := dispatchLandingTile(ws, playerID)
-	if pos == nil {
-		return fail(model.CodeValidationFailed, fmt.Sprintf("%s 上没有机甲落点", ws.PlanetID))
+	// 5) 飞行计划：距离决定飞行 tick 与核心能量消耗（自动飞行，不再是瞬移）。
+	sourcePlanet, _ := gc.maps.Planet(sourcePlanetID)
+	targetPlanet, _ := gc.maps.Planet(ws.PlanetID)
+	distance, flightTicks, energyCost := mechaFlightPlan(gc.maps, sourcePlanet, targetPlanet)
+	model.SyncMechaCapabilities(unit, player)
+	currentEnergy := 0
+	if unit.Mecha != nil {
+		currentEnergy = unit.Mecha.Energy
+	}
+	if currentEnergy < energyCost {
+		return fail(model.CodeInsufficientEnergy, fmt.Sprintf(
+			"机甲 %s 核心能量不足：飞往 %s 需要 %d，当前 %d（先 refuel_mecha 或回充能塔）",
+			record.UnitID, ws.PlanetID, energyCost, currentEnergy))
 	}
 
-	// 6) 从源世界摘除，在目标世界用同一个 unit ID 重建（满血满能量、空作业）。
+	// 6) 起飞：从源世界摘除，档案进入 Transit；到达 tick 由结算在目标行星落地
+	// （落点：本方基站旁 → 行星中心附近；落地时按保存的 HP/机甲状态重建）。
+	mechaState := unit.Mecha.Clone()
+	mechaState.Job = nil
+	mechaState.Energy = currentEnergy - energyCost
 	removeUnitFromTile(source, model.TileKey(unit.Position.X, unit.Position.Y), unit.ID)
 	delete(source.Units, unit.ID)
-	record.PlanetID = ws.PlanetID
-	stats := model.UnitStats(model.UnitTypeExecutor)
-	dispatched := &stats
-	dispatched.ID = record.UnitID
-	dispatched.OwnerID = playerID
-	dispatched.Position = *pos
-	model.SyncMechaCapabilities(dispatched, player)
-	ws.Units[dispatched.ID] = dispatched
-	key := model.TileKey(pos.X, pos.Y)
-	ws.TileUnits[key] = append(ws.TileUnits[key], dispatched.ID)
-
+	arriveTick := ws.Tick + int64(flightTicks)
+	record.Transit = &model.MechaTransit{
+		FromPlanetID: sourcePlanetID,
+		ToPlanetID:   ws.PlanetID,
+		DepartTick:   ws.Tick,
+		ArriveTick:   arriveTick,
+		Distance:     distance,
+		EnergyCost:   energyCost,
+		Ticks:        flightTicks,
+		HP:           unit.HP,
+		Ammo:         unit.Ammo,
+		Mecha:        mechaState,
+	}
 	return model.CommandResult{
-			Status:  model.StatusExecuted,
-			Code:    model.CodeOK,
-			Message: fmt.Sprintf("机甲 %s 已投送到 %s", record.UnitID, ws.PlanetID),
+			Status: model.StatusExecuted,
+			Code:   model.CodeOK,
+			Message: fmt.Sprintf("机甲 %s 已起飞前往 %s（飞行 %d tick，耗能 %d，预计 tick %d 到达）",
+				record.UnitID, ws.PlanetID, flightTicks, energyCost, arriveTick),
 		}, []*model.GameEvent{{
 			EventType:       model.EvtEntityUpdated,
 			VisibilityScope: playerID,
@@ -178,6 +200,9 @@ func (gc *GameCore) execDispatchMecha(ws *model.WorldState, playerID, issuerID s
 				"mecha_id":       record.UnitID,
 				"planet_id":      ws.PlanetID,
 				"from_planet_id": sourcePlanetID,
+				"flight_ticks":   flightTicks,
+				"energy_cost":    energyCost,
+				"arrive_tick":    arriveTick,
 			},
 		}}
 }
@@ -220,4 +245,97 @@ func dispatchTileUsable(ws *model.WorldState, pos model.Position) bool {
 		return false
 	}
 	return !tileHasLiveUnit(ws, pos, false)
+}
+
+// adminGrantItemsPayload：管理员兜底发放。player_id 指定受益玩家；
+// items 为 [{item_id, quantity}]；mecha_id 可选（缺省取该玩家本星球上
+// unit ID 最小的机甲档案）。
+type adminGrantItemsPayload struct {
+	PlayerID string                  `json:"player_id" payload:"required"`
+	Items    []model.ItemAmount      `json:"items" payload:"required"`
+	MechaID  string                  `json:"mecha_id"`
+}
+
+func (p adminGrantItemsPayload) entityRefs() entityRefs {
+	if p.MechaID != "" {
+		return entityRefs{units: []string{p.MechaID}}
+	}
+	return entityRefs{}
+}
+
+// execAdminGrantItems 把物品直接放进目标玩家机甲的背包（绕过背包上限，与
+// bootstrap 同口径——这是配置/救场发放，不是游戏内产出）。仅 role=admin。
+func (gc *GameCore) execAdminGrantItems(ws *model.WorldState, playerID, _ string, cmd model.Command, p adminGrantItemsPayload) (model.CommandResult, []*model.GameEvent) {
+	res := model.CommandResult{Status: model.StatusFailed}
+	issuer := ws.Players[playerID]
+	if issuer == nil || issuer.Role != "admin" {
+		res.Code = model.CodeUnauthorized
+		res.Message = "admin_grant_items 需要 role=admin"
+		return res, nil
+	}
+	target := ws.Players[p.PlayerID]
+	if target == nil {
+		res.Code = model.CodeEntityNotFound
+		res.Message = fmt.Sprintf("未找到玩家 %s", p.PlayerID)
+		return res, nil
+	}
+	if len(p.Items) == 0 {
+		res.Code = model.CodeValidationFailed
+		res.Message = "items 不能为空"
+		return res, nil
+	}
+	var record *model.MechaRecord
+	if p.MechaID != "" {
+		record = target.MechaByUnitID(p.MechaID)
+		if record == nil {
+			res.Code = model.CodeEntityNotFound
+			res.Message = fmt.Sprintf("玩家 %s 没有机甲 %s", p.PlayerID, p.MechaID)
+			return res, nil
+		}
+	} else {
+		for _, r := range target.SortedMechas() {
+			if r != nil && r.PlanetID == ws.PlanetID {
+				record = r
+				break
+			}
+		}
+		if record == nil {
+			for _, r := range target.SortedMechas() {
+				if r != nil {
+					record = r
+					break
+				}
+			}
+		}
+	}
+	if record == nil {
+		res.Code = model.CodeEntityNotFound
+		res.Message = fmt.Sprintf("玩家 %s 没有机甲档案", p.PlayerID)
+		return res, nil
+	}
+	granted := make([]model.ItemAmount, 0, len(p.Items))
+	for _, it := range p.Items {
+		if it.ItemID == "" || it.Quantity <= 0 {
+			continue
+		}
+		granted = append(granted, model.ItemAmount{ItemID: it.ItemID, Quantity: it.Quantity})
+	}
+	if len(granted) == 0 {
+		res.Code = model.CodeValidationFailed
+		res.Message = "items 里没有有效的 {item_id, quantity}"
+		return res, nil
+	}
+	record.AddItems(granted, 0)
+	res.Status = model.StatusExecuted
+	res.Code = model.CodeOK
+	res.Message = fmt.Sprintf("已向 %s 的机甲 %s 发放 %d 种物品", p.PlayerID, record.UnitID, len(granted))
+	return res, []*model.GameEvent{{
+		EventType:       model.EvtEntityUpdated,
+		VisibilityScope: p.PlayerID,
+		Payload: map[string]any{
+			"entity_type": "mecha",
+			"entity_id":   record.UnitID,
+			"admin_grant": granted,
+		},
+	}}
 }

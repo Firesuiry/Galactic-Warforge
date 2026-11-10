@@ -51,6 +51,7 @@ import { describeAutoHaul, haulPhaseLabel, transportCargo, transportHaulMode, tr
 import { subscribeCommandMarkers } from './command-markers';
 import { CommandMarkerMeshes } from './three/command-marker-meshes';
 import { VfxLayer } from './three/vfx';
+import { hashUnitId, squadLayouts, unitHeading, unitSways } from './three/unit-formation';
 import { buildSelectionItems, buildHoloTasks, buildSupplyAuras } from './three/vfx/scene-bridge';
 import { ribbonGeometry } from './three/surface-ribbon';
 import { ConstructionProgressOverlay, DetectionOverlay, RangeCircleOverlay, constructionBarProgress, footprintCenterTile, type RangeCircleItem } from './three/tactical-overlays';
@@ -110,6 +111,9 @@ function refId(value: object | undefined | null) {
   return id;
 }
 const FRONT = new THREE.Vector3(0, 0, 1);
+/** 单位朝向/行军摆动的局部轴（每帧复用，不新建对象）。 */
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
+const RIGHT_AXIS = new THREE.Vector3(1, 0, 0);
 /** 星球球心（世界原点）：太阳光晕的遮挡测试用。 */
 const PLANET_CENTER = new THREE.Vector3(0, 0, 0);
 /** 传送带 ghost 的流向箭头色（沿用旧版的琥珀色）。 */
@@ -118,6 +122,27 @@ const GHOST_ARROW_COLOR = '#ffd76a';
 const GHOST_BELT_ARROW_SCALE = .5;
 /** 分拣器 ghost 的扫描跨度（契约 §1：所有档位 1–3 格）。 */
 const SORTER_GHOST_RANGE = 3;
+
+/**
+ * 地图上的移动实体（单位/物流）渲染状态：
+ * - `yaw/yawTarget`：局部 +Z 朝向的平滑偏航（部队观感，0 = 朝南）；
+ * - `sway`：行军摆动幅度系数（人形 1、载具 0）；
+ * - `pitch`：当前已叠加的前后倾角（摆动按增量后乘，避免与 up 纠正叠加漂移）；
+ * - `phase`：id 哈希的摆动/抖动相位。
+ */
+interface MovingEntry {
+  group: THREE.Group;
+  target: THREE.Vector3;
+  signature: string;
+  baseScale: THREE.Vector3;
+  yaw?: number;
+  yawTarget?: number;
+  sway?: number;
+  pitch?: number;
+  phase?: number;
+  bar?: { bg: THREE.Sprite; fg: THREE.Sprite; tag?: THREE.Sprite };
+  operatorTag?: { sprite: THREE.Sprite; text: string };
+}
 
 /** 相邻两格的行进方向（拖拽路径缺方向时补）。跨面边界上 dx/dy 不是 ±1，按主轴取近似。 */
 function stepDirection(from: TilePoint, to: TilePoint): CardinalDirection | null {
@@ -204,7 +229,7 @@ export class PlanetThreeScene {
   private readonly sunDirectionScratch = new THREE.Vector3();
   /** 拖拽角速度（rad/s），松手时交给惯性。 */
   private dragVelocity = { x: 0, y: 0, at: 0 };
-  private readonly moving = new Map<string, { group: THREE.Group; target: THREE.Vector3; signature: string; baseScale: THREE.Vector3; bar?: { bg: THREE.Sprite; fg: THREE.Sprite; tag?: THREE.Sprite }; operatorTag?: { sprite: THREE.Sprite; text: string } }>();
+  private readonly moving = new Map<string, MovingEntry>();
   private readonly staticEntities = new Map<string, { group: THREE.Group; signature: string }>();
   private readonly linkSignatures = new Map<string, string>();
   private frozen = new URLSearchParams(window.location.search).has('freeze');
@@ -271,7 +296,7 @@ export class PlanetThreeScene {
   private hoverTimer = 0;
   private lastHover: TilePoint | null = null;
   private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  private readonly motionScratch = { from: new THREE.Vector3(), to: new THREE.Vector3(), up: new THREE.Vector3(), rotation: new THREE.Quaternion(), identity: new THREE.Quaternion() };
+  private readonly motionScratch = { from: new THREE.Vector3(), to: new THREE.Vector3(), up: new THREE.Vector3(), rotation: new THREE.Quaternion(), identity: new THREE.Quaternion(), yaw: new THREE.Quaternion(), pitch: new THREE.Quaternion() };
   private readonly surfaceViewScratch = { sun: new THREE.Vector3(), camera: new THREE.Vector3(), inverse: new THREE.Quaternion() };
 
 
@@ -957,17 +982,31 @@ export class PlanetThreeScene {
     this.dynamicBatches.refresh(batchEntries);
 
     const movingKeys = new Set<string>();
-    const move = (id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne = false, normal?: THREE.Vector3, altitude?: number) => {
+    const move = (id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne = false, normal?: THREE.Vector3, altitude?: number, motion?: { heading?: number | null; sway?: number; phase?: number }) => {
       movingKeys.add(id);
-      this.trackMotion(id, type, faction, position, layer, scale, airborne, normal, altitude);
+      this.trackMotion(id, type, faction, position, layer, scale, airborne, normal, altitude, motion);
     };
     const fogHostile = this.data.darkFogHostile ?? false;
     const ownership = (ownerId: string): UnitFaction => ownerId === playerId ? 'own' : 'enemy';
+    // 部队观感：行军军团（attack/retreat 有目标）按成员名单排出楔形槽位；
+    // 交火中的单位（attack_target / combat_anchor）不吃槽位，保持真实站位。
+    const layouts = squadLayouts(planet.units ?? {}, runtime?.combat_squads);
     for (const unit of Object.values(planet.units ?? {})) {
       if (unit.owner_id === playerId || this.visible(unit.position)) {
         const faction = unitFaction(unit, playerId, fogHostile);
+        const layout = layouts.get(unit.id);
+        const engaged = Boolean(unit.attack_target || unit.combat_anchor);
         // 细分网格：单位占 1 cell（士兵站在小格里，不再占旧的一大格），模型按 cell 的 .72 缩放。
-        move(`unit:${unit.id}`, unit.type, faction, unit.position, 'units', .72);
+        // 编队偏移是纯渲染：authority position 不动，点击/选择/战斗锚点仍按真位置走。
+        const renderPosition = layout && !engaged ? layout.slot : unit.position;
+        move(`unit:${unit.id}`, unit.type, faction, renderPosition, 'units', .72, false, undefined, undefined, {
+          heading: unitHeading(unit, {
+            target: this.resolveAttackTargetPosition(unit.attack_target) ?? unit.combat_anchor,
+            slotHeading: layout?.heading,
+          }),
+          sway: unitSways(unit.type) ? 1 : 0,
+          phase: hashUnitId(unit.id),
+        });
         // 血条（C2）：头顶 billboard，受击比例实时更新，按阵营着色；中立黑雾头顶挂「中立」标签
         this.syncUnitBar(this.moving.get(`unit:${unit.id}`), unit, faction);
         // 机甲 operator 名牌（第 22 轮 §5）：让每个代理「宣传自己在操作」。
@@ -1325,7 +1364,20 @@ export class PlanetThreeScene {
     }
   }
 
-  private trackMotion(id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne: boolean, normal?: THREE.Vector3, altitude?: number) {
+  /** 实体 id → 朝向参考点（单位取真位置，建筑取占地中心；查不到返回 null）。 */
+  private resolveAttackTargetPosition(entityId: string | undefined): Position | null {
+    if (!entityId || !this.data) return null;
+    const unit = this.data.planet.units?.[entityId];
+    if (unit && unit.hp > 0) return unit.position;
+    const building = this.data.planet.buildings?.[entityId];
+    if (building) {
+      const tile = footprintCenterTile(building.position, getBuildingFootprint(building), this.data.planet.surface.face_size);
+      return { x: tile.x, y: tile.y, z: 0 };
+    }
+    return null;
+  }
+
+  private trackMotion(id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne: boolean, normal?: THREE.Vector3, altitude?: number, motion?: { heading?: number | null; sway?: number; phase?: number }) {
     const signature = JSON.stringify([type, faction, layer]);
     let entry = this.moving.get(id);
     if (entry && entry.signature !== signature) { this.removeModel(entry.group); this.moving.delete(id); entry = undefined; }
@@ -1333,11 +1385,21 @@ export class PlanetThreeScene {
     if (!entry) {
       const group = this.industrial.unit(type, faction);
       entry = { group, target: new THREE.Vector3(), signature, baseScale: group.scale.clone() };
+      // 无朝向的单位按 id 给一点静止朝向抖动，避免整排同向罚站（新建即写入）。
+      if (motion?.heading == null && motion?.phase != null) entry.yaw = (motion.phase - 0.5) * 0.5;
       this.moving.set(id, entry);
     }
+    if (motion?.heading != null) entry.yawTarget = motion.heading;
+    if (motion?.sway != null) entry.sway = motion.sway;
+    if (motion?.phase != null) entry.phase = motion.phase;
+    // 新建单位（还没转过朝向）直接贴目标朝向，不等逐帧平滑甩头。
+    if (entry.yaw === undefined && entry.yawTarget !== undefined) entry.yaw = entry.yawTarget;
     const group = entry.group;
     group.scale.copy(entry.baseScale);
     this.place(group, position, layer, scale);
+    // 已平滑到的朝向/行军摆动要重新叠上（place 每轮按格坐标重建局部坐标系，会清掉旋转）。
+    if (entry.yaw) group.quaternion.multiply(this.motionScratch.yaw.setFromAxisAngle(UP_AXIS, entry.yaw));
+    if (entry.pitch) group.quaternion.multiply(this.motionScratch.pitch.setFromAxisAngle(RIGHT_AXIS, entry.pitch));
     if (normal) {
       group.position.copy(normal).multiplyScalar(RADIUS + this.tileScale() * .025);
       group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
@@ -2194,15 +2256,42 @@ export class PlanetThreeScene {
       this.detectionMarks.animate(time / 1000, this.frozen || reducedMotion);
       // 单位沿球面平滑趋近目标位置（复用临时向量，交战时几百个单位每帧不产生垃圾对象）。
       const amount = 1 - Math.exp(-dt * 12);
-      const { from, to, up, rotation, identity } = this.motionScratch;
-      for (const { group, target } of this.moving.values()) {
-        if (group.position.distanceToSquared(target) < 1e-10) continue;
-        const radius = target.length();
-        from.copy(group.position).normalize(); to.copy(target).normalize();
-        rotation.setFromUnitVectors(from, to).slerp(identity, 1 - amount);
-        group.position.copy(from.applyQuaternion(rotation)).multiplyScalar(radius);
-        up.set(0, 1, 0).applyQuaternion(group.quaternion);
-        group.quaternion.premultiply(rotation.setFromUnitVectors(up, to.copy(group.position).normalize()));
+      const yawAmount = 1 - Math.exp(-dt * 7);
+      const { from, to, up, rotation, identity, yaw, pitch } = this.motionScratch;
+      const seconds = time / 1000;
+      for (const entry of this.moving.values()) {
+        const { group, target } = entry;
+        if (group.position.distanceToSquared(target) >= 1e-10) {
+          const radius = target.length();
+          from.copy(group.position).normalize(); to.copy(target).normalize();
+          rotation.setFromUnitVectors(from, to).slerp(identity, 1 - amount);
+          group.position.copy(from.applyQuaternion(rotation)).multiplyScalar(radius);
+          up.set(0, 1, 0).applyQuaternion(group.quaternion);
+          group.quaternion.premultiply(rotation.setFromUnitVectors(up, to.copy(group.position).normalize()));
+        }
+        // 朝向平滑：局部 +Z 朝 yawTarget（锁定目标/行军方向/军团朝向），最短角差插值；
+        // 差值 <0.1° 直接吸附，收敛后不再往四元数上叠加旋转（冻结截图必须是时间的纯函数）。
+        if (entry.yaw !== undefined && entry.yawTarget !== undefined && !this.frozen) {
+          let delta = entry.yawTarget - entry.yaw;
+          delta = Math.atan2(Math.sin(delta), Math.cos(delta)) * yawAmount;
+          if (Math.abs(entry.yawTarget - entry.yaw) < 0.002) {
+            delta = entry.yawTarget - entry.yaw;
+            entry.yaw = entry.yawTarget;
+          } else {
+            entry.yaw += delta;
+          }
+          if (Math.abs(delta) > 1e-6) group.quaternion.multiply(yaw.setFromAxisAngle(UP_AXIS, delta));
+        }
+        // 行军摆动：人形单位在位移未到位时前后微摇（步态感），停稳归零。
+        if (entry.sway) {
+          const moving = group.position.distanceToSquared(target) > 1e-8;
+          const wanted = this.frozen || reducedMotion ? 0 : moving ? Math.sin(seconds * 6 + (entry.phase ?? 0) * Math.PI * 2) * 0.085 : 0;
+          let next = (entry.pitch ?? 0) + (wanted - (entry.pitch ?? 0)) * Math.min(1, dt * 10);
+          if (Math.abs(next - wanted) < 1e-4) next = wanted;
+          const dp = next - (entry.pitch ?? 0);
+          if (Math.abs(dp) > 1e-6) group.quaternion.multiply(pitch.setFromAxisAngle(RIGHT_AXIS, dp));
+          entry.pitch = next;
+        }
       }
       // 阶段标签贴机器人（机器人移动是每帧插值的，标签跟着走才不脱节）。
       this.updateHaulLabels();

@@ -141,15 +141,15 @@ export const UNIT_GLTF: Record<string, GltfModelSpec> = {
 export const UNIT_HEIGHT: Record<string, number> = {
   executor: 0.81,
   mecha: 0.73,
-  soldier: 0.53,
-  worker: 0.6,
+  soldier: 0.65,
+  worker: 0.68,
   scout: 0.29,
   attack_drone: 0.19,
   artillery: 0.14,
   missile_vehicle: 0.19,
   repair_vehicle: 0.19,
   supply_truck: 0.24,
-  dark_fog: 0.74,
+  dark_fog: 0.91,
   ship: 0.16,
   cargo_ship: 0.33,
 };
@@ -301,13 +301,17 @@ export function isGlowMaterial(source: THREE.MeshStandardMaterial, mean?: number
 /** 发光判定缓存（源材质 → 是否发光件）。同一 GLB 的 4 个阵营模板共用，只采样一次。 */
 const glowingSourceMaterials = new WeakMap<THREE.Material, boolean>();
 
-const PALETTE_TINT: Record<TintKey, { armor: string; glow: string }> = {
+const PALETTE_TINT: Record<TintKey, { armor: string; glow: string; lift?: number; floor?: number }> = {
   'own-building': { armor: FACTION.own.ceramic, glow: GLOW.own },
   'enemy-building': { armor: FACTION.enemy.ceramic, glow: GLOW.enemy },
-  own: { armor: FACTION.own.ceramic, glow: GLOW.own },
-  enemy: { armor: FACTION.enemy.ceramic, glow: GLOW.enemy },
-  fog_neutral: { armor: FACTION.fog.ceramic, glow: GLOW.fog },
-  // 黑雾敌对单位用暗红装甲（与 UNIT_PAINT.fog_hostile 同口径，取色从 palette 读）。
+  // 单位装甲从 UNIT_PAINT 读（单位小、俯视远，装甲色单独比建筑亮一档）；
+  // 建筑行继续用 FACTION（敌方建筑就是要暗壳橙灯）。
+  // `lift` multiplica el armor >1: las texturas vienen desaturadas a gris medio,
+  // sin lift el modelo queda gris oscuro y se funde con el suelo a distancia
+  // de juego — el mismo problema que TINT resolvió para edificios Kenney.
+  own: { armor: UNIT_PAINT.own.armor, glow: UNIT_PAINT.own.light, lift: 1.45, floor: 0.26 },
+  enemy: { armor: UNIT_PAINT.enemy.armor, glow: UNIT_PAINT.enemy.light, lift: 1.4, floor: 0.2 },
+  fog_neutral: { armor: UNIT_PAINT.fog_neutral.armor, glow: UNIT_PAINT.fog_neutral.light },
   fog_hostile: { armor: UNIT_PAINT.fog_hostile.armor, glow: UNIT_PAINT.fog_hostile.light },
 };
 
@@ -348,9 +352,13 @@ function preparePalette(scene: THREE.Object3D, faction: TintKey, spec: GltfModel
   const host = new THREE.Box3().setFromObject(root);
   const size = host.getSize(new THREE.Vector3());
   const center = host.getCenter(new THREE.Vector3());
-  const { armor } = PALETTE_TINT[faction];
+  const { armor, lift, floor } = PALETTE_TINT[faction];
   const glow = spec.glow ?? PALETTE_TINT[faction].glow;
   const armorColor = new THREE.Color(armor);
+  if (lift) armorColor.multiplyScalar(lift);
+  // 贴图均值中灰偏暗：armor 乘不上去时（lift 已顶到 1.0），用低强度自发光
+  // 把整体亮度抬到「装甲色 × texture」的线性口径，背光面不至于黑成一坨。
+  const armorFloor = floor ? new THREE.Color(armor).multiplyScalar(floor) : null;
   const glowColor = new THREE.Color(glow);
   const materials = new Map<THREE.Material, THREE.Material>();
   root.traverse((object) => {
@@ -375,6 +383,11 @@ function preparePalette(scene: THREE.Object3D, faction: TintKey, spec: GltfModel
         if (glowing) {
           material.emissive.copy(glowColor);
           material.emissiveIntensity = 2.2;
+        } else if (armorFloor) {
+          // 非发光件抬一点装甲色自发光：贴图暗、armour lift 顶到 1.0 时
+          // 仍然背光全黑；floor≈0.26 只补亮度、不改变色相，避免泛白成塑料。
+          material.emissive.copy(armorFloor);
+          material.emissiveIntensity = 0.55;
         } else {
           material.emissive.setRGB(0, 0, 0);
           material.emissiveIntensity = 0;

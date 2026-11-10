@@ -16,11 +16,11 @@ const SURFACE_KEY: Record<Finish, SurfaceKey> = {
   fogHostile: 'fogCeramic', fogHostileGlow: 'fogHostileGlow', warning: 'warning', hazard: 'hazard',
 };
 /** 单位涂装：己方白蓝、敌方玩家橙、黑雾中立暗紫灰、黑雾敌对暗红。 */
-const UNIT_FINISH: Record<UnitFaction, { armor: Finish; light: Finish }> = {
-  own: { armor: 'ceramic', light: 'blue' },
-  enemy: { armor: 'hostile', light: 'orange' },
-  fog_neutral: { armor: 'fog', light: 'fogGlow' },
-  fog_hostile: { armor: 'fogHostile', light: 'fogHostileGlow' },
+const UNIT_FINISH: Record<UnitFaction, { armor: Finish; light: Finish; plate: string }> = {
+  own: { armor: 'ceramic', light: 'blue', plate: '#39b9e0' },
+  enemy: { armor: 'hostile', light: 'orange', plate: '#d96f28' },
+  fog_neutral: { armor: 'fog', light: 'fogGlow', plate: '#a04d80' },
+  fog_hostile: { armor: 'fogHostile', light: 'fogHostileGlow', plate: '#c03b3b' },
 };
 type Rotation = { object: THREE.Object3D; axis: 'x' | 'y' | 'z'; speed: number };
 const UP = new THREE.Vector3(0, 1, 0);
@@ -37,6 +37,8 @@ export class IndustrialModels {
   private readonly merged = new Set<THREE.BufferGeometry>();
   private disposed = false;
   private readonly templates = new Map<string, THREE.Group>();
+  /** 单兵底座的哑光阵营材质（按色缓存；与发光件无关，不随呼吸脉动）。 */
+  private readonly plateMaterials = new Map<string, THREE.MeshStandardMaterial>();
   /** 表面材质池（PBR 贴图就绪前用程序纹理，就绪后 `upgradeSurfaces()` 换掉并重建模板）。 */
   private readonly surfaces = new IndustrialSurfaces();
   /** 运行发光件（己方蓝 / 敌方橙）——构造时登记，`pulseGlow()` 逐帧呼吸。 */
@@ -689,11 +691,53 @@ export class IndustrialModels {
     return this.remember(key, group);
   }
 
+  /** 底座描边/前向标的阵营材质：emissive 系数 suave para que el aro se lea
+   *  a distancia de juego sin encender el bloom (intensity alta + bloom pasada
+   *  ya se probó: el aro se convierte en mancha borrosa que tapa la unidad). */
+  private unitPlateMaterial(color: string): THREE.MeshStandardMaterial {
+    const key = `unit-plate:${color}`;
+    let material = this.plateMaterials.get(key);
+    if (!material) {
+      material = new THREE.MeshStandardMaterial({
+        color, roughness: 0.75, metalness: 0.25,
+        emissive: color, emissiveIntensity: 0.55,
+      });
+      this.plateMaterials.set(key, material);
+    }
+    return material;
+  }
+
+  /**
+   * 单兵底座（部队观感）：开口六角描边 + 前向小标（不铺暗盘——暗盘会把脚底垫成
+   * 「箱子」，模型自身的投影已经足够落地）。让单位在俯视中景读清「站在哪、朝哪、
+   * 属于谁」；飞行器/舰船同样挂（读成投影标识盘），全场尺寸统一。
+   * `modelScale` 是模型组自身的归一化缩放（GLB 按渲染高度缩），半径换算回局部坐标。
+   */
+  private unitPlate(group: THREE.Group, rimColor: string, modelScale: number) {
+    const radius = 0.36 / Math.max(modelScale, 1e-3);
+    const material = this.unitPlateMaterial(rimColor);
+    const rim = new THREE.Mesh(this.geometry.get('hex')!, material);
+    rim.scale.set(radius * 2.24, 0.014, radius * 2.24);
+    rim.position.set(0, 0.008, 0);
+    const inner = new THREE.Mesh(this.geometry.get('hex')!, this.unitPlateMaterial('#20262b'));
+    inner.scale.set(radius * 1.9, 0.022, radius * 1.9);
+    inner.position.set(0, 0.013, 0);
+    const tick = new THREE.Mesh(this.geometry.get('slab')!, material);
+    tick.scale.set(radius * 0.44, 0.024, radius * 0.32);
+    tick.position.set(0, 0.02, radius * 0.74);
+    // 底座代表地面标识，自己不投影也不吃阴影（否则读成悬空的零件）。
+    for (const mesh of [rim, inner, tick]) { mesh.castShadow = false; mesh.receiveShadow = false; group.add(mesh); }
+  }
+
   unit(type: string, faction: UnitFaction): THREE.Group {
     const key = `unit:${type}:${faction}`;
     const cached = this.cached(key); if (cached) return cached;
     const ready = instantiateUnit(type, faction);
-    if (ready) { this.batchStatic(ready); return this.remember(key, ready); }
+    if (ready) {
+      this.batchStatic(ready);
+      this.unitPlate(ready, UNIT_FINISH[faction].plate, ready.scale.x);
+      return this.remember(key, ready);
+    }
     const group = new THREE.Group(); group.name = `industrial-unit-${type}`;
     const { armor, light } = UNIT_FINISH[faction];
     if (type === 'logistics_bot') {
@@ -774,6 +818,7 @@ export class IndustrialModels {
       else this.box(group, 'copper', [0.2, 0.055, 0.1], [0, 0.4, -0.06]);
     }
     this.batchStatic(group);
+    this.unitPlate(group, UNIT_FINISH[faction].plate, 1);
     if (type === 'logistics_bot') {
       const cargo = this.box(group, 'copper', [0.22, 0.15, 0.19], [0, 0.035, 0]);
       cargo.name = 'logistics-bot-cargo';

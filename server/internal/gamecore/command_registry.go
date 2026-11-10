@@ -198,6 +198,7 @@ var commandHandlers = map[model.CommandType]commandHandler{
 	model.CmdBuildDysonFrame:           handle(routeSpace, (*GameCore).execBuildDysonFrame),
 	model.CmdBuildDysonShell:           handle(routeSpace, (*GameCore).execBuildDysonShell),
 	model.CmdDemolishDyson:             handle(routeSpace, (*GameCore).execDemolishDyson),
+	model.CmdAdminGrantItems:           handleIssuer[adminGrantItemsPayload](routePlanet, (*GameCore).execAdminGrantItems),
 }
 
 // dispatchCommand 查注册表、解码载荷、按行星路由并执行一条命令。

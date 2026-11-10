@@ -124,10 +124,11 @@ export const BUILDING_MATERIALS: Record<'own' | 'enemy' | 'fog', Record<'ceramic
   },
 };
 
-/** 单位涂装：己方白蓝、敌方玩家橙、黑雾中立暗紫灰、黑雾敌对暗红。 */
+/** 单位涂装：己方亮白（比建筑陶瓷再亮一档，小模型俯视才读得出）、
+ * 敌方浅暖灰（橙只留给描边/发光件，机身过暗会读成黑雾）、黑雾中立暗紫灰、黑雾敌对暗红。 */
 export const UNIT_PAINT = {
-  own: { armor: FACTION.own.ceramic, light: GLOW.own },
-  enemy: { armor: FACTION.enemy.ceramic, light: GLOW.enemy },
+  own: { armor: '#f4f8fb', light: GLOW.own },
+  enemy: { armor: '#cfc6b8', light: GLOW.enemy },
   fog_neutral: { armor: FACTION.fog.ceramic, light: GLOW.fog },
   fog_hostile: { armor: '#6e2228', light: '#ff4444' },
 } as const;
