@@ -71,13 +71,66 @@ export function parseRockBinary(buffer: ArrayBuffer, name: string): { positions:
 
 let rockPromise: Promise<RockMeshAsset[]> | null = null;
 
+/** 从 `*_packed.webp`（RG=法线XY, B=粗糙度）解包标准法线图与粗糙度图，释放岩面立体微细节。 */
+function unpackRockMaps(image: HTMLImageElement): { normalMap: THREE.Texture; roughnessMap: THREE.Texture } | null {
+  if (typeof document === 'undefined') return null;
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
+  if (!width || !height) return null;
+  try {
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = width; srcCanvas.height = height;
+    const srcCtx = srcCanvas.getContext('2d');
+    if (!srcCtx) return null;
+    srcCtx.drawImage(image, 0, 0, width, height);
+    const src = srcCtx.getImageData(0, 0, width, height).data;
+    const normalBytes = new Uint8Array(width * height * 4);
+    const roughBytes = new Uint8Array(width * height * 4);
+    for (let i = 0; i < src.length; i += 4) {
+      const nx = (src[i] / 255) * 2 - 1;
+      const ny = (src[i + 1] / 255) * 2 - 1;
+      const nz = Math.sqrt(Math.max(0.01, 1 - nx * nx - ny * ny));
+      normalBytes[i] = src[i];
+      normalBytes[i + 1] = src[i + 1];
+      normalBytes[i + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      normalBytes[i + 3] = 255;
+      // three 的 roughnessMap 读 G 通道；映射到 0.58–0.94，让受光岩棱有细腻矿物质感又不泛塑料光。
+      const rough = Math.round((0.58 + (src[i + 2] / 255) * 0.36) * 255);
+      roughBytes[i] = rough; roughBytes[i + 1] = rough; roughBytes[i + 2] = rough; roughBytes[i + 3] = 255;
+    }
+    const makeTex = (bytes: Uint8Array) => {
+      const tex = new THREE.DataTexture(bytes, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
+      tex.colorSpace = THREE.NoColorSpace;
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.generateMipmaps = true;
+      tex.needsUpdate = true;
+      return tex;
+    };
+    return { normalMap: makeTex(normalBytes), roughnessMap: makeTex(roughBytes) };
+  } catch {
+    return null;
+  }
+}
+
+function loadImageOptional(url: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => resolve(null);
+    image.src = url;
+  });
+}
+
 /** 加载全部扫描岩石（只加载一次，跨场景共享）。 */
 export function preloadRockMeshes(): Promise<RockMeshAsset[]> {
   if (rockPromise) return rockPromise;
   rockPromise = Promise.all(ROCK_MESH_NAMES.map(async (name) => {
-    const [binary, albedo] = await Promise.all([
+    const [binary, albedo, packedImage] = await Promise.all([
       loadBinary(`${BASE}/${name}.bin`),
       loadTexture(`${BASE}/${name}_albedo.webp`, THREE.SRGBColorSpace),
+      loadImageOptional(`${BASE}/${name}_packed.webp`),
     ]);
     const parsed = parseRockBinary(binary, name);
     const geometry = new THREE.BufferGeometry();
@@ -86,9 +139,13 @@ export function preloadRockMeshes(): Promise<RockMeshAsset[]> {
     geometry.setAttribute('uv', new THREE.BufferAttribute(parsed.uvs, 2));
     geometry.setIndex(new THREE.BufferAttribute(parsed.indices, 1));
     geometry.computeBoundingSphere();
-    // 扫描岩石本身接近全粗糙；packed 的 B 通道是粗糙度但 three 的 roughnessMap 读 G 通道，
-    // 直接用常量（省一张 512² 贴图与一次采样）。
-    const material = new THREE.MeshStandardMaterial({ map: albedo, roughness: 0.92, metalness: 0 });
+    const unpacked = packedImage ? unpackRockMaps(packedImage) : null;
+    const material = new THREE.MeshStandardMaterial({
+      map: albedo,
+      roughness: unpacked ? 1.0 : 0.84,
+      metalness: 0.04,
+      ...(unpacked ? { normalMap: unpacked.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughnessMap: unpacked.roughnessMap } : {}),
+    });
     material.name = `rock-${name}`;
     return { name, geometry, material, faces: parsed.faces };
   })).catch((error) => {
@@ -101,7 +158,9 @@ export function preloadRockMeshes(): Promise<RockMeshAsset[]> {
 export function disposeRockMeshes(assets: RockMeshAsset[]) {
   for (const asset of assets) {
     asset.geometry.dispose();
-    (asset.material.map as THREE.Texture | null)?.dispose();
+    asset.material.map?.dispose();
+    asset.material.normalMap?.dispose();
+    asset.material.roughnessMap?.dispose();
     asset.material.dispose();
   }
   rockPromise = null;

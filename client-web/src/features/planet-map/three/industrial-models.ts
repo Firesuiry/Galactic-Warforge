@@ -6,6 +6,7 @@ import { preloadIndustrialMaterials } from './industrial-materials';
 import { instantiateBuilding, instantiateUnit, preloadIndustrialGltf } from './industrial-gltf';
 import type { UnitFaction } from '../rts-commands';
 import type { SurfaceKey } from './industrial-surfaces';
+import { EMISSIVE_TIERS } from './palette';
 
 type Finish = 'ceramic' | 'alloy' | 'graphite' | 'plate' | 'plastic' | 'copper' | 'copperDark' | 'blue' | 'orange' | 'glass' | 'rubber' | 'hostile' | 'fog' | 'fogGlow' | 'fogHostile' | 'fogHostileGlow' | 'warning' | 'hazard';
 /** 材质池键：程序化模型用到的 finish 名映射到 `industrial-surfaces.ts` 的表面族。 */
@@ -57,6 +58,7 @@ export class IndustrialModels {
     this.geometry.set('hex', new THREE.CylinderGeometry(0.5, 0.5, 1, 6));
     this.geometry.set('dome', new THREE.SphereGeometry(0.5, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2));
     this.geometry.set('ring', new THREE.TorusGeometry(0.5, 0.025, 4, 20));
+    this.geometry.set('unitRing', new THREE.TorusGeometry(0.5, 0.042, 4, 18));
     this.geometry.set('rock', new THREE.IcosahedronGeometry(0.5, 0));
     this.geometry.set('crystal', new THREE.CylinderGeometry(0, 0.5, 1, 5));
     const blade = new THREE.Shape();
@@ -285,7 +287,13 @@ export class IndustrialModels {
     this.ring(group, 'alloy', 0.245, 0.7, 0, -0.04);
     this.bolts(group, 0.2, 0.72, 6);
     this.part(group, 'cylinder', 'graphite', [0.3, 0.16, 0.3], [0, 0.78, -0.04]);
-    this.ring(group, 'orange', 0.11, 0.865, 0, -0.04);
+    this.ring(group, 'orange', 0.135, 0.865, 0, -0.04);
+    // 中心炽热熔池核 + 旋转热流扇叶：俯视与近景直接读出高炉炙热核心（HDR core 辉光）。
+    this.part(group, 'cylinder', 'orange', [0.22, 0.08, 0.22], [0, 0.855, -0.04]);
+    const thermal = new THREE.Group(); thermal.position.set(0, 0.88, -0.04); group.add(thermal);
+    this.box(thermal, 'alloy', [0.20, 0.018, 0.032], [0, 0, 0]);
+    this.box(thermal, 'alloy', [0.032, 0.018, 0.20], [0, 0, 0]);
+    this.registerRotation(thermal, 'y', 1.45);
     // 炉门：石墨框 + 琥珀熔口 + 两侧警示条 + 门闩。
     this.box(group, 'graphite', [0.25, 0.18, 0.23], [0, 0.19, 0.3]);
     this.box(group, 'orange', [0.16, 0.08, 0.017], [0, 0.235, 0.42]);
@@ -336,6 +344,12 @@ export class IndustrialModels {
       this.pipe(group, 'ceramic', [Math.cos(a) * 0.27, 0.2, Math.sin(a) * 0.27], [Math.cos(a) * 0.27, 1.02, Math.sin(a) * 0.27], 0.033);
     }
     this.part(group, 'dome', 'ceramic', [0.49, 0.3, 0.49], [0, 1.015, 0]);
+    // 内部悬浮发光矩阵立方柱（HDR core 辉光 + 缓速旋转，彻底告别暗淡薄荷绿塑料盒观感）。
+    const matrixCore = new THREE.Group(); matrixCore.position.y = 0.58; group.add(matrixCore);
+    for (let layer = 0; layer < 3; layer++) {
+      this.box(matrixCore, light, [0.16, 0.14, 0.16], [0, -0.22 + layer * 0.22, 0], [0, layer * 0.52, 0]);
+    }
+    this.registerRotation(matrixCore, 'y', -0.9);
     const scanner = new THREE.Group(); scanner.position.y = 1.13; group.add(scanner);
     this.box(scanner, 'graphite', [0.48, 0.027, 0.055], [0, 0.08, 0]);
     this.box(scanner, light, [0.07, 0.04, 0.07], [0.23, 0.08, 0]);
@@ -443,9 +457,15 @@ export class IndustrialModels {
     this.part(group, 'cone', 'alloy', [0.2, 0.74, 0.2], [0, 0.63, 0.1]);
     for (const y of [0.56, 0.66, 0.76, 0.86]) this.part(group, 'cylinder', 'copper', [0.28, 0.035, 0.28], [0, y, 0.1]);
     this.part(group, 'cylinder', 'ceramic', [0.34, 0.08, 0.34], [0, 0.96, 0.1]);
-    this.ring(group, light, 0.16, 1.015, 0, 0.1);
+    const corona = new THREE.Group(); corona.position.set(0, 1.015, 0.1); group.add(corona);
+    this.ring(corona, light, 0.165, 0, 0, 0);
+    for (let i = 0; i < 3; i++) {
+      const a = i * (Math.PI * 2 / 3);
+      this.box(corona, 'copper', [0.03, 0.03, 0.08], [Math.cos(a) * 0.17, 0, Math.sin(a) * 0.17], [0, -a, 0]);
+    }
+    this.registerRotation(corona, 'y', 1.1);
     this.pipe(group, 'alloy', [0, 1, 0.1], [0, 1.18, 0.1], 0.016);
-    this.part(group, 'hex', light, [0.07, 0.07, 0.07], [0, 1.19, 0.1]);
+    this.part(group, 'hex', light, [0.085, 0.085, 0.085], [0, 1.19, 0.1]);
     // 底座检修门 + 警示条 + 四向绝缘子串。
     this.box(group, 'graphite', [0.16, 0.13, 0.03], [0, 0.22, 0.32]);
     this.decal(group, 'hazard', [0.3, 0.035], [0, 0.14, 0.335]);
@@ -507,6 +527,10 @@ export class IndustrialModels {
     this.pipe(group, 'alloy', [-.17, .19, -.12], [0, .19, .43], .04);
     this.box(group, 'graphite', [.2, .28, .12], [.15, .28, .23]);
     this.box(group, light, [.12, .1, .012], [.15, .32, .298]);
+    const centrifuge = new THREE.Group(); centrifuge.position.set(-.17, .94, -.12); group.add(centrifuge);
+    this.ring(centrifuge, light, .14, 0, 0, 0);
+    this.box(centrifuge, 'alloy', [.28, .022, .035], [0, 0, 0]);
+    this.registerRotation(centrifuge, 'y', 2.4);
     for (const z of [-.23, -.12, -.01]) this.pipe(group, 'graphite', [-.35, .16, z], [-.35, .84, z], .013);
   }
 
@@ -514,7 +538,13 @@ export class IndustrialModels {
     // Superconducting raceway, magnet housings and central collision chamber.
     this.ring(group, 'graphite', .35, .28);
     this.ring(group, 'alloy', .34, .34);
-    this.ring(group, light, .31, .365);
+    const plasmaRing = new THREE.Group(); plasmaRing.position.y = .365; group.add(plasmaRing);
+    this.ring(plasmaRing, light, .31, 0);
+    for (let i = 0; i < 4; i++) {
+      const a = i * (Math.PI / 2);
+      this.box(plasmaRing, light, [.04, .035, .07], [Math.cos(a) * .31, 0, Math.sin(a) * .31], [0, -a, 0]);
+    }
+    this.registerRotation(plasmaRing, 'y', 1.85);
     for (let i = 0; i < 8; i++) {
       const angle = i * Math.PI / 4, x = Math.cos(angle) * .34, z = Math.sin(angle) * .34;
       this.box(group, 'ceramic', [.13, .17, .12], [x, .37, z], [0, -angle, 0]);
@@ -589,8 +619,12 @@ export class IndustrialModels {
     this.box(group, 'alloy', [0.2, 0.023, 0.025], [0.21, 0.98, -0.24]);
     for (const dx of [-0.08, 0, 0.08]) this.pipe(group, 'alloy', [0.21 + dx, 0.9, -0.24], [0.21 + dx, 1.02, -0.24], 0.005);
     this.box(group, 'orange', [0.03, 0.04, 0.03], [0.21, 1.15, -0.24]);
-    // 顶部设备：一台短天线 + 散热片，打破穹顶的纯圆轮廓。
-    this.antenna(group, -0.2, -0.24, 0.95, light);
+    // 顶部旋转战术雷达碟：持续缓慢扫描，赋予指挥中枢生机。
+    const radar = new THREE.Group(); radar.position.set(-0.2, 0.95, -0.24); group.add(radar);
+    this.pipe(group, 'alloy', [-0.2, 0.5, -0.24], [-0.2, 0.95, -0.24], 0.012);
+    this.part(radar, 'cone', 'alloy', [0.18, 0.065, 0.18], [0, 0.02, 0], [Math.PI * 0.22, 0, 0]);
+    this.box(radar, light, [0.032, 0.032, 0.032], [0, 0.065, 0.03]);
+    this.registerRotation(radar, 'y', 0.65);
     for (let i = 0; i < 4; i++) this.box(group, 'alloy', [0.03, 0.09, 0.14], [-0.06 + i * 0.04, 0.55, -0.3], [0, 0, 0.06]);
   }
 
@@ -699,8 +733,8 @@ export class IndustrialModels {
     let material = this.plateMaterials.get(key);
     if (!material) {
       material = new THREE.MeshStandardMaterial({
-        color, roughness: 0.75, metalness: 0.25,
-        emissive: color, emissiveIntensity: 0.55,
+        color, roughness: 0.45, metalness: 0.3,
+        emissive: color, emissiveIntensity: EMISSIVE_TIERS.subtle * 1.5,
       });
       this.plateMaterials.set(key, material);
     }
@@ -708,25 +742,22 @@ export class IndustrialModels {
   }
 
   /**
-   * 单兵底座（部队观感）：开口六角描边 + 前向小标（不铺暗盘——暗盘会把脚底垫成
-   * 「箱子」，模型自身的投影已经足够落地）。让单位在俯视中景读清「站在哪、朝哪、
-   * 属于谁」；飞行器/舰船同样挂（读成投影标识盘），全场尺寸统一。
-   * `modelScale` 是模型组自身的归一化缩放（GLB 按渲染高度缩），半径换算回局部坐标。
+   * 地面单位战术定位环：镂空细环 + 前向方向尖标（去掉遮脚的深灰实心六角底盘），
+   * 空中飞行器/无人机不再脚底拖着悬空圆盘。
    */
-  private unitPlate(group: THREE.Group, rimColor: string, modelScale: number) {
-    const radius = 0.36 / Math.max(modelScale, 1e-3);
+  private unitPlate(group: THREE.Group, rimColor: string, modelScale: number, type: string) {
+    if (/ship|drone|logistics_bot/.test(type)) return;
+    const radius = 0.34 / Math.max(modelScale, 1e-3);
     const material = this.unitPlateMaterial(rimColor);
-    const rim = new THREE.Mesh(this.geometry.get('hex')!, material);
-    rim.scale.set(radius * 2.24, 0.014, radius * 2.24);
-    rim.position.set(0, 0.008, 0);
-    const inner = new THREE.Mesh(this.geometry.get('hex')!, this.unitPlateMaterial('#20262b'));
-    inner.scale.set(radius * 1.9, 0.022, radius * 1.9);
-    inner.position.set(0, 0.013, 0);
+    const ring = new THREE.Mesh(this.geometry.get('unitRing')!, material);
+    ring.rotation.x = Math.PI / 2;
+    ring.scale.set(radius * 1.85, radius * 1.85, 0.32);
+    ring.position.set(0, 0.012, 0);
     const tick = new THREE.Mesh(this.geometry.get('slab')!, material);
-    tick.scale.set(radius * 0.44, 0.024, radius * 0.32);
-    tick.position.set(0, 0.02, radius * 0.74);
-    // 底座代表地面标识，自己不投影也不吃阴影（否则读成悬空的零件）。
-    for (const mesh of [rim, inner, tick]) { mesh.castShadow = false; mesh.receiveShadow = false; group.add(mesh); }
+    tick.scale.set(radius * 0.26, 0.016, radius * 0.28);
+    tick.position.set(0, 0.015, radius * 0.96);
+    tick.rotation.y = Math.PI / 4;
+    for (const mesh of [ring, tick]) { mesh.castShadow = false; mesh.receiveShadow = false; group.add(mesh); }
   }
 
   unit(type: string, faction: UnitFaction): THREE.Group {
@@ -735,7 +766,7 @@ export class IndustrialModels {
     const ready = instantiateUnit(type, faction);
     if (ready) {
       this.batchStatic(ready);
-      this.unitPlate(ready, UNIT_FINISH[faction].plate, ready.scale.x);
+      this.unitPlate(ready, UNIT_FINISH[faction].plate, ready.scale.x, type);
       return this.remember(key, ready);
     }
     const group = new THREE.Group(); group.name = `industrial-unit-${type}`;
@@ -786,7 +817,9 @@ export class IndustrialModels {
       }
       this.box(group, armor, [0.42, 0.3, 0.28], [0, 0.42, 0]);
       this.box(group, 'glass', [0.24, 0.11, 0.035], [0, 0.52, 0.145], [-0.15, 0, 0]);
-      this.part(group, 'cylinder', light, [0.11, 0.08, 0.11], [0, 0.69, 0], [Math.PI / 2, 0, 0]);
+      this.box(group, light, [0.18, 0.028, 0.022], [0, 0.53, 0.16], [-0.15, 0, 0]);
+      this.part(group, 'cylinder', light, [0.11, 0.08, 0.11], [0, 0.42, 0.14], [Math.PI / 2, 0, 0]);
+      this.part(group, 'cylinder', light, [0.10, 0.07, 0.10], [0, 0.69, 0], [Math.PI / 2, 0, 0]);
       for (const side of [-1, 1]) {
         this.box(group, armor, [0.13, 0.12, 0.2], [side * 0.3, 0.53, 0]);
         this.pipe(group, 'alloy', [side * 0.31, 0.54, 0.06], [side * 0.31, 0.54, 0.3], 0.024);
@@ -818,7 +851,7 @@ export class IndustrialModels {
       else this.box(group, 'copper', [0.2, 0.055, 0.1], [0, 0.4, -0.06]);
     }
     this.batchStatic(group);
-    this.unitPlate(group, UNIT_FINISH[faction].plate, 1);
+    this.unitPlate(group, UNIT_FINISH[faction].plate, 1, type);
     if (type === 'logistics_bot') {
       const cargo = this.box(group, 'copper', [0.22, 0.15, 0.19], [0, 0.035, 0]);
       cargo.name = 'logistics-bot-cargo';
@@ -934,6 +967,8 @@ export class IndustrialModels {
     for (const geometry of this.merged) geometry.dispose();
     this.merged.clear(); this.templates.clear();
     for (const geometry of this.geometry.values()) geometry.dispose();
+    for (const material of this.plateMaterials.values()) material.dispose();
+    this.plateMaterials.clear();
     this.surfaces.dispose();
     this.geometry.clear(); this.material.clear();
   }

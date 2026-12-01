@@ -1,57 +1,48 @@
 /**
- * 施工全息（3A 画质 vfx 分支）。
+ * 施工全息（3A 画质 vfx 分支 · 六边形全息网 + HDR 激光焊接建造前沿升级）。
  *
- * 取代旧的「四角脚手架立柱」：按施工任务的建筑类型给出**目标模型的全息分身**——
- * 青色半透明 + 菲涅尔边 + 扫描线，按施工进度自下而上溶解显形。
- *
- * 约定（plan.md 步骤 6 / 3A 画质 §2）：
- * - 进度取现有进度条同一口径（`constructionBarProgress`：remaining/total）；
- * - 全息材质按建筑类型共享（不逐实例克隆），进度只写 uniform；
- * - 完工一次闪光 + 光环（`completionFlash`），拆除反向溶解（`progress` 递减时同样成立）；
- * - 冻结时进度固定（由场景传固定 progress），画面确定。
+ * - 进度线以下：青色半透明全息本体 + 六边形全息微纹 + 流动扫描线 + 菲涅尔轮廓边；
+ * - 进度前沿：炽亮 HDR 激光焊接扫描缝（`VFX_HDR.core * 1.25`，精准触发选择性 bloom）；
+ * - 进度线以上：极淡蓝图轮廓预览（让玩家在低进度下也能清晰辨认目标建筑外形）；
+ * - 完工闪光：HDR 双环冲击光晕 + 中心辉光脉冲。
  */
 
 import * as THREE from 'three';
 
-/** 全息主色（己方发光青）与边光。 */
-export const HOLO_COLOR = new THREE.Color('#3fe6ff');
-export const HOLO_EDGE = new THREE.Color('#9ff6ff');
-/** 扫描线密度（世界单位，每格几条）。 */
-export const HOLO_SCANLINES = 26;
+import { VFX_HDR } from './common';
 
-/** 全息材质工厂：按建筑类型缓存（几何由 `IndustrialModels` 共享，材质在这里共享）。 */
+/** 全息主色（己方发光青）与边光。 */
+export const HOLO_COLOR = new THREE.Color('#32e0ff');
+export const HOLO_EDGE = new THREE.Color('#b6fbff');
+/** 扫描线密度（世界单位，每格几条）。 */
+export const HOLO_SCANLINES = 28;
+
+/** 全息材质工厂：按任务 key 独立缓存，共享模型几何，进度只写 uniform。 */
 export class HoloMaterials {
   private readonly materials = new Map<string, THREE.ShaderMaterial>();
 
-  /**
-   * 按建筑类型取全息材质（同一个类型全场共享一个材质实例）。
-   * 进度是**每实例**的（同一类型可能同时有多处在建），所以每个施工任务克隆一份材质；
-   * 克隆只做一次、随任务缓存，不逐帧克隆（§2.5）。类型键只用于命名与调试。
-   */
   get(type: string, key = type): THREE.ShaderMaterial {
     let material = this.materials.get(key);
     if (material) return material;
     material = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
-      // additive：合并几何的面互相叠加时是「能量叠加变亮」而不是把 alpha 累加到不透明；
-      // 普通混合在 3×3/5×5 的实体尺寸上会糊成一块实心青板（实机夹具实测）。
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
+      toneMapped: false,
       uniforms: {
         uProgress: { value: 0 },
         uTime: { value: 0 },
         uColor: { value: HOLO_COLOR.clone() },
         uEdge: { value: HOLO_EDGE.clone() },
         uScan: { value: HOLO_SCANLINES },
-        // 溶解高度（格）：每个任务按克隆模型的包围盒写一次（见 `ConstructionHolo.create`）。
+        uSeamGain: { value: VFX_HDR.core * VFX_HDR.coolBoost },
         uHeight: { value: 0.62 },
       },
       vertexShader: HOLO_VERTEX,
       fragmentShader: HOLO_FRAGMENT,
     });
     material.name = `holo:${type}`;
-    // 类型键上的材质是共享兜底（不在 dispose 时被单个任务释放）。
     if (key === type) material.userData.shared = true;
     this.materials.set(key, material);
     return material;
@@ -75,10 +66,6 @@ export class HoloMaterials {
   }
 }
 
-/**
- * 溶解显形：世界坐标高度（局部 +Y）低于「进度线」的部分实心，之上只留菲涅尔边。
- * 菲涅尔用视空间法线与视线夹角；扫描线是随时间流动的细亮条（冻结时固定相位）。
- */
 const HOLO_VERTEX = /* glsl */ `
   varying vec3 vNormal;
   varying vec3 vView;
@@ -99,44 +86,57 @@ const HOLO_FRAGMENT = /* glsl */ `
   uniform vec3 uColor;
   uniform vec3 uEdge;
   uniform float uScan;
+  uniform float uSeamGain;
   uniform float uHeight;
 
   varying vec3 vNormal;
   varying vec3 vView;
   varying vec3 vLocal;
 
+  float hexPattern(vec2 p) {
+    vec2 r = vec2(1.0, 1.7320508);
+    vec2 h = r * 0.5;
+    vec2 a = mod(p, r) - h;
+    vec2 b = mod(p - h, r) - h;
+    vec2 gv = dot(a, a) < dot(b, b) ? a : b;
+    float d = max(abs(gv.x), dot(abs(gv), normalize(r)));
+    return smoothstep(0.42, 0.49, d);
+  }
+
   void main() {
-    // 模型局部单位 = 1 格；高度按该任务的包围盒归一（uHeight，3×3 约 1.6 格、5×5 约 3.4 格）。
     float height = clamp(vLocal.y / max(uHeight, 0.05), 0.0, 1.0);
-    // 显形前沿：进度线下方实心，上方溶解；前沿 0.08 宽度做柔化。
-    float reveal = smoothstep(height, height + 0.08, uProgress);
-    if (reveal <= 0.001) discard;
+    float ndv = abs(dot(normalize(vNormal), normalize(vView)));
+    float fresnel = pow(1.0 - ndv, 2.7);
 
-    float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 3.0);
-    // 扫描线：沿高度流动的细亮条（冻结时 uTime 固定 → 画面定格）。
-    // 扫描线：在 0.45–1.0 之间取值，暗带仍然可见（纯 smoothstep(0.86,1.0) 只剩几条细亮线，
-    // 大块合并几何上读不出「全息」）。
-    float scan = 0.45 + 0.55 * smoothstep(0.55, 1.0, sin((vLocal.y * uScan) - uTime * 5.0) * 0.5 + 0.5);
+    // 进度前沿：自下而上显形；前沿上方保留极淡蓝图轮廓线（高菲涅尔处可见）。
+    float reveal = smoothstep(height - 0.01, height + 0.07, uProgress);
+    float ghostOutline = (1.0 - reveal) * fresnel * 0.065;
 
-    vec3 color = mix(uColor, uEdge, fresnel * 0.8 + scan * 0.35);
-    // 基础半透明 + 菲涅尔边 + 前沿亮线。
-    // 基础填充压到 .03：静态合批后一个建筑是一整块合并几何，双面渲染下多层壳叠加，
-    // 旧值 .07 在 3×3 实体尺寸上会糊成一块不透明青色板（只能读出「一坨青」）。
-    float front = smoothstep(0.0, 0.06, uProgress - height) * (1.0 - smoothstep(0.06, 0.14, uProgress - height));
-    // additive 下多层壳会相加：单层权重必须小（0.01–0.12 量级），否则 3×3 的合并几何叠成一片白。
-    float alpha = (0.012 + fresnel * 0.13 + scan * 0.035 + front * 0.22) * reveal;
-    gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.35));
+    // 激光焊接建造前沿亮缝（正落在 uProgress 高度处，HDR 越过 bloom 阈值产生清脆光带）。
+    float seamDist = abs(height - uProgress);
+    float seam = exp(-seamDist * seamDist * 1450.0) * step(0.01, uProgress) * step(uProgress, 0.995);
+
+    // 扫描线 + 精细六边形全息微纹（用模型坐标投影，冻结时 uTime 固定 → 像素完全确定）。
+    float scan = 0.5 + 0.5 * smoothstep(0.45, 1.0, sin((vLocal.y * uScan) - uTime * 4.8) * 0.5 + 0.5);
+    float hex = hexPattern(vec2((vLocal.x + vLocal.z) * 7.0, vLocal.y * 7.0 - uTime * 0.35));
+
+    vec3 baseCol = mix(uColor, uEdge, fresnel * 0.72 + scan * 0.28 + hex * 0.25);
+    float bodyAlpha = (0.025 + fresnel * 0.19 + scan * 0.04 + hex * 0.045) * reveal + ghostOutline;
+    vec3 finalRgb = baseCol * (1.25 + fresnel * 0.6) * bodyAlpha + vec3(0.86, 0.99, 1.0) * (seam * uSeamGain * 0.48);
+    float finalAlpha = clamp(bodyAlpha + seam * 0.65, 0.0, 0.72);
+    if (finalAlpha <= 0.003) discard;
+    gl_FragColor = vec4(finalRgb, finalAlpha);
   }
 `;
 
 /**
- * 完工闪光 + 光环：一次性扩散的贴地环（场景在任务从列表消失时触发）。
- * 用简单 mesh 池：同时最多 4 个。
+ * 完工闪光 + 光环：HDR 双环全息冲击闪光（场景在任务从列表消失时触发）。
+ * 池上限 4 个。
  */
 export class ConstructionFlash {
   readonly group = new THREE.Group();
-  private readonly ring = new THREE.RingGeometry(0.8, 1, 48);
-  private readonly pool: { mesh: THREE.Mesh; material: THREE.MeshBasicMaterial; elapsed: number; duration: number; normal: THREE.Vector3 }[] = [];
+  private readonly disc = new THREE.RingGeometry(0.18, 1.0, 48);
+  private readonly pool: { mesh: THREE.Mesh; material: THREE.ShaderMaterial; elapsed: number; duration: number; normal: THREE.Vector3 }[] = [];
   private readonly radius: number;
   private readonly scale: () => number;
 
@@ -147,26 +147,62 @@ export class ConstructionFlash {
     parent.add(this.group);
   }
 
+  private createMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      uniforms: {
+        uColor: { value: HOLO_EDGE.clone() },
+        uGain: { value: VFX_HDR.core * VFX_HDR.coolBoost },
+        uProgress: { value: 0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vPos;
+        void main() {
+          vPos = position.xy;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        uniform float uGain;
+        uniform float uProgress;
+        varying vec2 vPos;
+        void main() {
+          float r = length(vPos);
+          float outer = exp(-pow((r - 0.94) * 20.0, 2.0));
+          float inner = exp(-pow((r - 0.64) * 16.0, 2.0)) * 0.5;
+          float fade = pow(max(0.0, 1.0 - uProgress), 1.5);
+          float energy = (outer + inner) * fade;
+          if (energy <= 0.004) discard;
+          gl_FragColor = vec4(uColor * uGain * energy * 0.72, clamp(energy, 0.0, 1.0));
+        }
+      `,
+    });
+  }
+
   /** 在格上触发一次闪光。 */
   spawn(tile: THREE.Vector3, normal: THREE.Vector3): void {
     let entry = this.pool.find((item) => item.elapsed >= item.duration);
     if (!entry) {
       if (this.pool.length >= 4) entry = this.pool.shift()!;
       else {
-        const material = new THREE.MeshBasicMaterial({
-          color: HOLO_EDGE, transparent: true, opacity: 0, depthWrite: false,
-          blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false,
-        });
-        entry = { mesh: new THREE.Mesh(this.ring, material), material, elapsed: 0, duration: 0.7, normal: new THREE.Vector3() };
+        const material = this.createMaterial();
+        entry = { mesh: new THREE.Mesh(this.disc, material), material, elapsed: 0, duration: 0.72, normal: new THREE.Vector3() };
+        entry.mesh.renderOrder = 15;
         this.pool.push(entry);
         this.group.add(entry.mesh);
       }
     }
     entry.normal.copy(normal).normalize();
-    entry.mesh.position.copy(tile).normalize().multiplyScalar(this.radius + this.scale() * 0.04);
+    entry.mesh.position.copy(tile).normalize().multiplyScalar(this.radius + this.scale() * 0.05);
     entry.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), entry.normal);
     entry.elapsed = 0;
-    entry.duration = 0.7;
+    entry.duration = 0.72;
+    entry.material.uniforms.uProgress.value = 0;
     entry.mesh.visible = true;
   }
 
@@ -175,15 +211,16 @@ export class ConstructionFlash {
       if (entry.elapsed >= entry.duration) { entry.mesh.visible = false; continue; }
       entry.elapsed += Math.max(0, dt);
       const t = Math.min(entry.elapsed / entry.duration, 1);
-      entry.mesh.scale.setScalar(this.scale() * (0.6 + t * 1.8));
-      entry.material.opacity = 0.85 * (1 - t) ** 1.5;
+      const ease = 1 - (1 - t) * (1 - t);
+      entry.mesh.scale.setScalar(this.scale() * (0.65 + ease * 1.95));
+      entry.material.uniforms.uProgress.value = t;
     }
   }
 
   dispose(): void {
     for (const entry of this.pool) { entry.mesh.removeFromParent(); entry.material.dispose(); }
     this.pool.length = 0;
-    this.ring.dispose();
+    this.disc.dispose();
     this.group.removeFromParent();
   }
 }
@@ -203,10 +240,6 @@ export interface HoloTask {
 
 /**
  * 施工全息层：按任务 id 复用模型与材质；进度只写 uniform。
- *
- * - 模型来自 `IndustrialModels.building`（与实物同一套几何，缓存共享）；
- * - 每个任务一份全息材质克隆（进度是每实例的），任务结束释放；
- * - 任务消失（完工或取消）时在格上打一次闪光环。
  */
 export class ConstructionHolo {
   readonly group = new THREE.Group();
@@ -240,7 +273,6 @@ export class ConstructionHolo {
       entry.task = task;
       const progress = task.progress ?? 0;
       entry.material.uniforms.uProgress.value = progress;
-      // 位置/朝向（任务可能旋转过，且跨面时需要重算法线）。
       const normal = this.normalOf(task.position);
       const ts = this.scale();
       const center = new THREE.Vector3();
@@ -258,7 +290,6 @@ export class ConstructionHolo {
     }
     for (const [id, entry] of this.entries) {
       if (live.has(id)) continue;
-      // 任务结束：完工闪光（取消也打一次，读起来是「这一格有动静」）。
       this.flash.spawn(entry.holder.position.clone(), this.normalOf(entry.task.position));
       entry.holder.removeFromParent();
       this.materials.release(`task:${id}`);
@@ -266,19 +297,10 @@ export class ConstructionHolo {
     }
   }
 
-  /**
-   * 全息分身：克隆**整棵模型树**（保留根 `scale`、嵌套 Group 与旋转件的偏移），只把网格材质
-   * 换成共享的全息材质。
-   *
-   * 旧实现把每个 mesh 拍平到 holder 下，丢了根 `scale = (w×.86, …, d×.86)`：3×3 装配台的全息
-   * 包围盒只有实物的 ~half，5×5 基站差近 3 倍（审查 M1）。溶解高度改为按**克隆后的包围盒**
-   * 归一（`uHeight` uniform），不再写死 0.62 格。
-   */
   private create(task: HoloTask): { holder: THREE.Group; material: THREE.ShaderMaterial; task: HoloTask } {
     const holder = new THREE.Group();
     const model = this.models.building(task.buildingType, task.width * 0.86, task.height * 0.86, true);
     const material = this.materials.get(task.buildingType, `task:${task.id}`);
-    // 模型是共享缓存的：克隆整棵树，只换材质，不碰原模型的几何/材质。
     const clone = model.clone(true);
     clone.traverse((object) => {
       if (!(object instanceof THREE.Mesh)) return;
@@ -286,8 +308,6 @@ export class ConstructionHolo {
       object.renderOrder = 14;
     });
     holder.add(clone);
-    // 溶解高度：着色器里的 `vLocal` 是**根 scale 之前**的模型空间（`IndustrialModels.batchStatic`
-    // 把各部件矩阵烘进几何、再恢复根 scale），所以量包围盒时也要把根 scale 归一成 1。
     const rootScale = clone.scale.clone();
     clone.scale.setScalar(1);
     clone.updateMatrixWorld(true);

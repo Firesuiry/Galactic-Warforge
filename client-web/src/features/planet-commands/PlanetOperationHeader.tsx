@@ -43,7 +43,8 @@ export function PlanetOperationHeader(props: PlanetOperationHeaderProps) {
     <section className="planet-side-section planet-operation-header">
       <div className="section-title">行星工作台</div>
       <div className={`planet-command-bar planet-command-bar--${tone}`}>
-        {props.pendingCount > 0 ? <span>执行中 {props.pendingCount}</span> : null}
+        <span aria-hidden="true" className={`planet-command-bar__pip planet-command-bar__pip--${tone}`} />
+        {props.pendingCount > 0 ? <span className="planet-command-bar__pending">执行中 {props.pendingCount}</span> : null}
         <span
           className={`planet-command-bar__feedback planet-command-bar__feedback--${tone}`}
           data-testid="planet-latest-feedback"

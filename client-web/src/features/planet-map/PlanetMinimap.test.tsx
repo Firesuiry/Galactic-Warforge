@@ -208,4 +208,13 @@ describe('PlanetMinimap 右键下令', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('renders tactical radar bezel frame and decorative aria-hidden reticle around canvas', () => {
+    render(<PlanetMinimap fog={makePlanet()} planet={makePlanet()} />);
+    expect(document.querySelector('.planet-minimap__frame')).not.toBeNull();
+    const reticle = document.querySelector('.planet-minimap__reticle');
+    expect(reticle).not.toBeNull();
+    expect(reticle).toHaveAttribute('aria-hidden', 'true');
+    expect(document.querySelector('.planet-minimap__footer')).not.toBeNull();
+  });
 });

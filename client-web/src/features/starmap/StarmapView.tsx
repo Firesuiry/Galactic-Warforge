@@ -35,6 +35,7 @@ export function StarmapView({ initialSystemId }: StarmapViewProps) {
   const client = useApiClient();
   const session = useSessionSnapshot();
   const navigate = useNavigate();
+  const frozen = useMemo(() => new URLSearchParams(window.location.search).has('freeze'), []);
 
   const focusedSystemId = useStarmapViewStore((state) => state.focusedSystemId);
   const selected = useStarmapViewStore((state) => state.selected);
@@ -83,7 +84,8 @@ export function StarmapView({ initialSystemId }: StarmapViewProps) {
   const fleetsQuery = useQuery({
     queryKey: ['war-fleets', session.serverUrl, session.playerId],
     queryFn: () => client.fetchFleets(),
-    refetchInterval: 2000,
+    refetchInterval: frozen ? false : 2000,
+    retry: frozen ? false : undefined,
   });
 
   // attack 模式需要目标行星上的传感器接触（system-runtime 查询与 war 页共享缓存）
@@ -310,7 +312,6 @@ export function StarmapView({ initialSystemId }: StarmapViewProps) {
       <PixiStage
         className="starmap-stage"
         onReady={(app) => {
-          const frozen = new URLSearchParams(window.location.search).has('freeze');
           const scene = new StarmapScene(app, callbacks, { frozen });
           sceneRef.current = scene;
           if (import.meta.env.DEV) {
@@ -442,7 +443,8 @@ export function StarmapView({ initialSystemId }: StarmapViewProps) {
 
         {(() => {
           const reportFeedbacks = feedbacks.reports ?? [];
-          const noFleets = !fleetsQuery.isLoading && (fleetsQuery.data?.length ?? 0) === 0;
+          // 仅在服务端明确返回空舰队列表时显示空态 CTA，避免 404/重试/离线样例下反复闪现
+          const noFleets = fleetsQuery.isSuccess && fleetsQuery.data.length === 0;
           // 无选中舰队时仍挂 reports 反馈与空舰队 CTA，避免校验失败/解散后 banner 消失
           if (selectedFleet) {
             return (

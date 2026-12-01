@@ -11,15 +11,16 @@ import { IndustrialModels } from './three/industrial-models';
 import { CombatEffects, specsFromCombatEvent, type CombatPoint } from './three/combat-effects';
 import { createSpace } from './three/space';
 import { createClouds, disposeClouds, updateClouds } from './three/clouds';
-import { createSkyEnvironment, skyIblObserver } from './three/atmosphere';
+import { createSkyEnvironment, skyIblObserver, type AtmosphereBiome } from './three/atmosphere';
 import { AtmosphericFog } from './three/atmospheric-fog';
-import { CameraMotion, type MotionOutput } from './three/camera-motion';
+import { CameraMotion, cinematicTiltForAltitude, type MotionOutput } from './three/camera-motion';
+import { LIGHTING_CALIBRATION } from './three/palette';
 import { GradePass } from './three/post/grade-pass';
 import { SunFlare } from './three/post/sun-flare';
 import { aoDepthBoundToReadBuffer, bindAoDepth } from './three/post/ao-depth';
 import { useDeterministicAoNoise } from './three/post/ao-noise';
 import { AoProbe, type AoStats } from './three/post/ao-probe';
-import { parseRenderQuality, renderQualitySettings, type PlanetRenderQuality, type PlanetRenderSettings } from './three/render-quality';
+import { isSoftwareWebGLRenderer, parseRenderQuality, renderQualitySettings, type PlanetRenderQuality, type PlanetRenderSettings } from './three/render-quality';
 import { tileNormal, tileQuad, normalTile, tileFrame, surfaceTileSize } from './three/projection';
 import { groundViewAtAltitude } from './planet-three-status';
 import { ghostArrowGeometry, ghostArrowTransform, sorterGhostArrowGeometry } from './three/ghost-arrow';
@@ -186,6 +187,14 @@ export class PlanetThreeScene {
   private readonly environmentObserver = new THREE.Vector3(0, 0, RADIUS + 3.5);
   /** 当前档位的完整设置（render-quality.ts），构造与 updateQuality 共用。 */
   private settings: PlanetRenderSettings;
+  /** 是否运行在软件 WebGL（SwiftShader / llvmpipe）回退下。 */
+  private readonly softwareRenderer: boolean;
+  /** 当前行星的大气群落（换星球时同步天空/雾/IBL/太阳色）。 */
+  private atmosphereBiome: AtmosphereBiome = 'temperate';
+  /** 贴地半球光（方向严格对齐局部地表天顶 +Z，避免 90° 错位；适度抬升地表反弹让暗色装甲侧翼显露面板层次）。 */
+  private readonly hemisphere = new THREE.HemisphereLight(0x9ec0eb, 0x2a3444, 0.36);
+  /** 掠射冷钢蓝轮廓光（位于地表切平面上方、背对太阳一侧，强化机甲与建筑剪影）。 */
+  private readonly rimLight = new THREE.DirectionalLight(0x90c0ff, 0.72);
   /** 空气透视雾（自定义 fog chunk）：颜色取视线方向的地平线色 + 朝向太阳的内散射。 */
   private readonly fog: AtmosphericFog;
   /** 贴地天空穹顶（物理天空 / 太空背景，按相机高度过渡）。 */
@@ -206,8 +215,8 @@ export class PlanetThreeScene {
   /** 分拣器/分流器顶面方向箭头（全网络合并 1 draw）+ 过滤物品标签。 */
   private readonly logisticsMarks = new LogisticsDirectionMarks();
   private readonly activity = new IndustrialActivity(this.world, RADIUS);
-  // 太阳：暖白 #ffe2bd（3A §1），强度与曝光一起配到陶瓷白不过曝（第二轮 §13 略加强）。
-  private readonly sunlight = new THREE.DirectionalLight(0xffe2bd, 3.9);
+  // 太阳：清澈暖白 #ffe6c4，搭配接地 IBL 与深沉阴影拉出硬科幻明暗对比（非自发光受光面仍 ≤ 1.05 线性上限）。
+  private readonly sunlight = new THREE.DirectionalLight(0xffe6c4, 4.3);
   private clouds!: ReturnType<typeof createClouds>;
   private dressing?: THREE.Group;
   private dressingSignature = '';
@@ -219,6 +228,8 @@ export class PlanetThreeScene {
   private tacticalOverlaySignature = '';
   private groundView = false;
   private tilt = .65;
+  /** 用户主动设定的基准俯仰角（近地自动俯仰曲线以此为基准，拉远后平滑复原）。 */
+  private baseTilt = .65;
   /**
    * 镜头手感（3A §9）：只服务 UI 输入路径（拖拽惯性 / 滚轮 / 缩放、回家、全球按钮）。
    * 测试钩子与夹具仍走立即生效的 focus/zoom/setAltitude/orbit，不经过这里。
@@ -312,7 +323,8 @@ export class PlanetThreeScene {
     private readonly onMiss?: () => void,
   ) {
     this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
-    const quality = renderQualitySettings(this.quality, window.innerWidth, window.devicePixelRatio, this.renderer.capabilities.maxSamples);
+    this.softwareRenderer = isSoftwareWebGLRenderer(this.renderer.getContext());
+    const quality = renderQualitySettings(this.quality, window.innerWidth, window.devicePixelRatio, this.renderer.capabilities.maxSamples, { software: this.softwareRenderer });
     this.settings = quality;
     this.renderer.setPixelRatio(quality.pixelRatio);
     this.renderer.setClearColor('#030912');
@@ -320,17 +332,16 @@ export class PlanetThreeScene {
     this.renderer.info.autoReset = false;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    // 曝光与太阳强度一起配（第 23 轮 3A §8）：陶瓷白高光 ≤ .95，暗部靠天光 IBL 抬起来。
-    this.renderer.toneMappingExposure = .92;
+    this.renderer.toneMappingExposure = LIGHTING_CALIBRATION.exposure;
     this.renderer.shadowMap.enabled = true;
     // r186 起 PCFSoftShadowMap 已移除（会退化成 PCF 并打警告）；软阴影靠 PCF 的 shadowRadius。
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    // 空气透视雾：自定义 chunk（按视线方向着色），scene.fog 只作 USE_FOG 编译开关。
+    // 空气透视雾 + 阴影边缘渐隐 + 程序化地表云影；scene.fog 只作 USE_FOG 编译开关。
     this.fog = new AtmosphericFog(this.quality);
+    this.fog.setQuality(this.quality, quality.cloudShadows);
     this.scene.fog = this.fog.sceneFog;
-    // 天空 IBL 在天空穹顶建好之后生成（见下面 createSpace 之后），这里先留空；
-    // 倍率与 rebuildEnvironment 同一口径（第二轮 §13 白平衡）。
-    this.scene.environmentIntensity = .45;
+    // 接地 PMREM IBL（含真实暗地表下半球反射），让金属/玻璃呈现清晰高光对比而不染青阴影。
+    this.scene.environmentIntensity = LIGHTING_CALIBRATION.environmentIntensity;
     // Default-canvas antialiasing does not reach postprocessing render targets.
     // GTAO 需要 RenderPass 的深度纹理；带 MSAA 的目标在 r186 里深度不会解析回纹理，
     // 所以 composer 目标不开 MSAA（samples 恒 0），抗锯齿由后处理链末尾的 SMAA 负责。
@@ -378,18 +389,29 @@ export class PlanetThreeScene {
     gtao.blendIntensity = .85;
     this.gtao.enabled = quality.ao !== 'off';
     this.composer.addPass(this.gtao);
-    // Bloom（3A 第二轮 §16）：只有发光件（HDR > 1.2）泛光；radius .6 → .42（−30%），
-    // strength 再收 .45 → .38，近景基站的发光条不糊成一团（发光件本体仍保留柔和泛光）。
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), .38, .42, 1.2);
+    // 选择性软拐点 HDR Bloom（threshold=1.2，smoothWidth=0.24）：消除水面/金属微高光闪烁，
+    // 让 EMISSIVE_TIERS.indicator / core / weapon 与太阳日冕拥有紧致科幻辉光。
+    this.bloom = new UnrealBloomPass(
+      new THREE.Vector2(1, 1),
+      LIGHTING_CALIBRATION.bloomStrength,
+      LIGHTING_CALIBRATION.bloomRadius,
+      LIGHTING_CALIBRATION.bloomThreshold,
+    );
+    const bloomInternals = this.bloom as unknown as { highPassUniforms?: { smoothWidth?: { value: number } } };
+    if (bloomInternals.highPassUniforms?.smoothWidth) {
+      bloomInternals.highPassUniforms.smoothWidth.value = LIGHTING_CALIBRATION.bloomSmoothWidth;
+    }
     this.bloom.enabled = quality.bloom;
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
+    // 顺序修复：SMAA 必须在 GradePass 之前执行，避免胶片颗粒干扰边缘检测或被抗锯齿抹糊。
+    this.smaa = new SMAAPass();
+    this.smaa.enabled = quality.smaa;
+    this.composer.addPass(this.smaa);
     this.grade = new GradePass({}, this.frozen);
     this.grade.enabled = quality.grade;
+    this.grade.setChromaticAberration(quality.chromaticAberration);
     this.composer.addPass(this.grade);
-    this.smaa = new SMAAPass();
-    this.smaa.enabled = quality.samples === 0;
-    this.composer.addPass(this.smaa);
     this.renderer.domElement.setAttribute('aria-label', '3D 行星地图：拖动旋转，滚轮缩放，点击地块操作');
     this.renderer.domElement.style.cssText = 'width:100%;height:100%;display:block;touch-action:none;outline:none';
     this.renderer.domElement.tabIndex = 0;
@@ -402,25 +424,23 @@ export class PlanetThreeScene {
     this.surface = createPlanetSurface(RADIUS);
     this.surface.receiveShadow = true;
     this.world.add(this.surface);
-    // 天光/补光（3A §1）：冷蓝 #9cc7ff，只在暗部补一点，主要环境光来自天空 IBL。
-    // 第二轮 §13：IBL 已去饱和降强度，半球光再压一档，避免天光把受光面染成冰蓝。
-    // 第二轮 §13：天光色比 3A §1 的 #9cc7ff 更偏蓝（同亮度下 G 低一档），阴影不发青绿。
-    this.scene.add(new THREE.HemisphereLight(0xc9cfe0, 0x3a3a3a, .30));
+    // 半球光方向严格对齐当前视区星球法线 +Z（修复旧版默认 +Y 导致南北墙明暗错位）。
+    this.hemisphere.position.set(0, 0, 1);
+    this.scene.add(this.hemisphere);
     this.sunlight.position.set(-100, 140, 230);
     this.sunlight.target.position.set(0, 0, RADIUS);
     this.sunlight.castShadow = true;
     this.sunlight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize);
-    this.sunlight.shadow.bias = -.00015;
-    this.sunlight.shadow.normalBias = .035;
-    // 软阴影（3A §7）：PCF 的 Vogel 盘采样半径，按档位给（low 硬阴影）。
-    this.sunlight.shadow.radius = quality.softShadows ? 2.6 : 1;
-    this.sunlight.shadow.camera.near = 1;
-    this.sunlight.shadow.camera.far = 500;
+    this.sunlight.shadow.bias = -.00012;
+    this.sunlight.shadow.normalBias = .022;
+    this.sunlight.shadow.radius = quality.softShadows ? 2.4 : 1;
+    this.sunlight.shadow.camera.near = 80;
+    this.sunlight.shadow.camera.far = 360;
     this.scene.add(this.sunlight, this.sunlight.target);
-    // 轮廓光保留但更弱更冷（3A §8）；第二轮 §13 再弱一点，阴影不偏青绿。
-    const rim = new THREE.DirectionalLight(0xa8a4c8, .18);
-    rim.position.set(100, -60, -70);
-    this.scene.add(rim);
+    // 掠射冷钢蓝轮廓光：位于地表切平面上方 ~18°、背对主光一侧，为暗面装甲/机甲/炮塔勾出硬朗轮廓。
+    this.rimLight.position.set(135, -105, 155);
+    this.rimLight.target.position.set(0, 0, RADIUS);
+    this.scene.add(this.rimLight, this.rimLight.target);
     const sunDirection = this.sunlight.position.clone().sub(this.sunlight.target.position).normalize();
     const { sky, shell } = createSpace(RADIUS, sunDirection, this.quality);
     this.sky = sky;
@@ -554,13 +574,18 @@ export class PlanetThreeScene {
   private rebuildEnvironment() {
     this.environment?.dispose();
     const sunDirection = this.sunlight.position.clone().sub(this.sunlight.target.position).normalize();
-    // 烘焙位置：相机当前所在的地表点（相机在 `updateCamera` 里总是沿 +Z 方向、距球心
-    // RADIUS + altitude）。IBL 是低频环境光，用当前高度即可；不能放在球心（审查 P1-5）。
+    // 烘焙位置：地表上方（不能放在球心，审查 P1-5），结合暗地表下半球提供真实金属反射。
     this.environmentObserver.copy(skyIblObserver(RADIUS, this.altitude));
-    this.environment = createSkyEnvironment(this.renderer, sunDirection, this.settings.envSize, this.environmentObserver, RADIUS);
+    this.environment = createSkyEnvironment(
+      this.renderer,
+      sunDirection,
+      this.settings.envSize,
+      this.environmentObserver,
+      RADIUS,
+      this.atmosphereBiome,
+    );
     this.scene.environment = this.environment.texture;
-    // IBL 贴图已去饱和 + 降强度（atmosphere.ts 的 SKY_IBL_*），场景倍率不再额外翻倍。
-    this.scene.environmentIntensity = .45;
+    this.scene.environmentIntensity = LIGHTING_CALIBRATION.environmentIntensity;
   }
 
   /** 绘制调用/三角面统计（视觉验收用：模型换素材前后对比，不参与游戏逻辑）。
@@ -582,6 +607,8 @@ export class PlanetThreeScene {
     return {
       altitude: this.altitude,
       quality: this.quality,
+      biome: this.atmosphereBiome,
+      softwareRenderer: this.softwareRenderer,
       sky: {
         atmosphere: this.sky.uniforms.atmosphere.value,
         stars: this.sky.uniforms.stars.value,
@@ -697,7 +724,13 @@ export class PlanetThreeScene {
   }
 
   private updateQuality() {
-    const settings = renderQualitySettings(this.quality, window.innerWidth, window.devicePixelRatio, this.renderer.capabilities.maxSamples);
+    const settings = renderQualitySettings(
+      this.quality,
+      window.innerWidth,
+      window.devicePixelRatio,
+      this.renderer.capabilities.maxSamples,
+      { software: this.softwareRenderer },
+    );
     const previous = this.settings;
     this.settings = settings;
     if (this.renderer.getPixelRatio() !== settings.pixelRatio) {
@@ -717,21 +750,57 @@ export class PlanetThreeScene {
       this.sunlight.shadow.needsUpdate = true;
     }
     this.bloom.enabled = settings.bloom;
-    this.sunlight.shadow.radius = settings.softShadows ? 2.6 : 1;
+    this.sunlight.shadow.radius = settings.softShadows ? 2.4 : 1;
     this.renderer.shadowMap.needsUpdate = true;
-    this.gtao.enabled = settings.ao !== 'off';
+    this.syncAltitudeAo();
     this.grade.enabled = settings.grade;
-    this.smaa.enabled = settings.samples === 0;
+    this.grade.setChromaticAberration(settings.chromaticAberration);
+    this.smaa.enabled = settings.smaa;
     this.flare.setEnabled(settings.flare);
-    this.fog.setQuality(this.quality);
+    this.fog.setQuality(this.quality, settings.cloudShadows);
     // 换档位时重建 IBL（环境贴图分辨率变了）。
     if (!previous || previous.envSize !== settings.envSize) this.rebuildEnvironment();
   }
 
+  /** 按相机高度自适应缩放 GTAO 半径与权重，高空轨道视角（> 75）直接跳过 GTAO 省去全屏开销。 */
+  private syncAltitudeAo() {
+    if (this.settings.ao === 'off') {
+      this.gtao.enabled = false;
+      return;
+    }
+    const fade = 1 - THREE.MathUtils.smoothstep(this.altitude, 45, 75);
+    this.gtao.enabled = fade > 0.01;
+    if (!this.gtao.enabled) return;
+    const gtao = this.gtao as unknown as {
+      updateGtaoMaterial(parameters: Record<string, number>): void;
+      blendIntensity: number;
+    };
+    gtao.blendIntensity = 0.85 * fade;
+    const radius = THREE.MathUtils.clamp(this.tileScale() * 0.58, 0.35, 0.85);
+    gtao.updateGtaoMaterial({ radius });
+  }
+
+  /** 换星球时按 planet.kind 同步天空/大气壳/雾/光照与 IBL。 */
+  private syncAtmosphereBiome(kind: string | undefined) {
+    const next: AtmosphereBiome = kind === 'ice' ? 'ice' : 'temperate';
+    if (next === this.atmosphereBiome) return;
+    this.atmosphereBiome = next;
+    this.sky.setBiome(next);
+    this.atmosphereShell.setBiome(next);
+    this.fog.setHorizon(this.sky.uniforms.horizonColor);
+    this.sunlight.color.set(next === 'ice' ? '#eef6ff' : '#ffe6c4');
+    this.hemisphere.color.set(next === 'ice' ? 0xb8dcff : 0x9ec0eb);
+    this.hemisphere.groundColor.set(next === 'ice' ? 0x324256 : 0x2a3444);
+    this.rimLight.color.set(next === 'ice' ? 0xa6d4ff : 0x90c0ff);
+    this.rebuildEnvironment();
+  }
+
   setData(data: PlanetThreeData) {
     this.data = data;
+    this.syncAtmosphereBiome(data.planet.kind);
     // 三平面纹素密度按格（M1）：换 face_size 的地图就更新 uniform。
     setIndustrialTileScale(this.tileScale());
+    this.syncAltitudeAo();
     // 大行星的局部曲面与全球球面共用 surface.material（同一个 swFog uniform），
     // 这里把图层开关一起喂进去，重建局部曲面后迷雾开关同样生效。
     updatePlanetSurface(this.surface, { ...data, fogLayer: this.interaction?.layers.fog });
@@ -1900,7 +1969,7 @@ export class PlanetThreeScene {
   }
   /** 是否处于地面视角（全球视角下不需要「未探索区域」这类贴地提示）。 */
   isGroundView() { return this.groundView; }
-  setTilt(value: number) { this.tilt = THREE.MathUtils.clamp(value, 0, 1.1); this.groundView = true; this.updateCamera(); }
+  setTilt(value: number) { this.tilt = THREE.MathUtils.clamp(value, 0, 1.1); this.baseTilt = this.tilt; this.groundView = true; this.updateCamera(); }
   /** 当前俯仰角（0–1.1，与 `setTilt` 入参同口径；全球视角下仍返回设置值）。 */
   getTilt() { return this.tilt; }
   project(tile: TilePoint) {
@@ -1923,19 +1992,18 @@ export class PlanetThreeScene {
    */
   zoomSmooth(factor: number) {
     if (!(factor > 0)) return;
-    const target = THREE.MathUtils.clamp(this.altitude / factor, Math.max(this.tileScale() * 2.5, 0.03), 430);
+    const minAltitude = Math.max(this.tileScale() * 2.5, 0.03);
     if (this.frozen || this.reducedMotion.matches) {
       this.motion.cancel();
-      this.setAltitude(target);
+      this.setAltitude(THREE.MathUtils.clamp(this.altitude / factor, minAltitude, 430));
       return;
     }
     const now = performance.now();
+    const target = this.motion.retargetAltitude(this.altitude, factor, minAltitude, 430, now);
     const nextGround = groundViewAtAltitude(target, this.groundView);
-    // 地面视角之外俯仰恒为 0（全球视角）；进出地面视角时把俯仰一起补间。
+    // 地面视角下启用近地俯仰曲线（拉近略微压低仰角增强电影感，拉远恢复 baseTilt）；全球视角恒为 0。
     const fromTilt = this.groundView ? this.tilt : 0;
-    const toTilt = nextGround ? this.tilt : 0;
-    this.motion.cancel();
-    this.motion.tweenAltitude(this.altitude, target, now);
+    const toTilt = nextGround ? cinematicTiltForAltitude(target, this.baseTilt, this.tileScale()) : 0;
     if (Math.abs(toTilt - fromTilt) > 1e-4) this.motion.tweenTilt(fromTilt, toTilt, now);
     else this.groundView = nextGround;
   }
@@ -2006,19 +2074,29 @@ export class PlanetThreeScene {
     const tilt = this.groundView ? this.tilt : 0;
     this.camera.position.set(0, -Math.sin(tilt) * this.altitude, RADIUS + Math.cos(tilt) * this.altitude);
     this.camera.lookAt(0, 0, this.groundView ? RADIUS : 0);
-    // 阴影视锥（3A §7）：按相机高度取范围；地平线机位（tilt 大）视线更远，按 tilt 放大，
-    // 避免远处建筑缺阴影。边缘 15% 在 shader 里渐隐（atmospheric-fog 的 swShadowFade），
-    // 视锥边界不会出现硬切线，所以上限可以放宽到覆盖地平线机位的可见地表（切点 ≈ 39 单位）。
-    const tiltBoost = 1 + tilt * 1.1;
-    const range = Math.min(320, Math.max(2, this.altitude * .75 * tiltBoost));
-    this.sunlight.shadow.normalBias = Math.min(.035, this.tileScale() * .015);
+    // 阴影视锥：按高度与俯仰紧密收敛（轨道上限 115 已完整覆盖 R=100 半球，远景纹素密度提升 7×），
+    // 并沿俯仰前向偏移焦点 + 纹素对齐消除缩放/平推时的阴影边缘抖动，动态收紧 near/far 提升接触精度。
+    const tiltBoost = 1 + tilt * 1.05;
+    const rawRange = Math.min(115, Math.max(2, this.altitude * .70 * tiltBoost));
+    const texelWorld = (rawRange * 2) / Math.max(1, this.settings.shadowMapSize);
+    const range = Math.max(2, Math.ceil(rawRange / Math.max(texelWorld * 4, 1e-4)) * Math.max(texelWorld * 4, 1e-4));
+    const forwardBias = this.groundView ? Math.min(range * 0.32, tilt * this.altitude * 0.28) : 0;
+    const snappedY = Math.round(forwardBias / Math.max(texelWorld, 1e-4)) * Math.max(texelWorld, 1e-4);
+    this.sunlight.target.position.set(0, snappedY, RADIUS);
+    this.sunlight.position.set(-100, 140 + snappedY, RADIUS + 130);
+    this.sunlight.shadow.normalBias = Math.min(.022, this.tileScale() * .011);
     const shadowCamera = this.sunlight.shadow.camera;
+    const sunDist = 215.64; // length(-100, 140, 130)
     shadowCamera.left = -range; shadowCamera.right = range;
     shadowCamera.top = range; shadowCamera.bottom = -range;
+    shadowCamera.near = Math.max(10, sunDist - range * 1.45 - 24);
+    shadowCamera.far = sunDist + range * 1.45 + 32;
     shadowCamera.updateProjectionMatrix();
-    // 天空 / 雾按相机高度过渡（≤25 全天空、≥60 纯太空）；穹顶位置由 onBeforeRender 每帧同步。
+    // 天空 / 雾 / GTAO / 电影暗角按相机高度自适应联动。
     this.sky.setAltitude(this.altitude);
     this.fog.setAltitude(this.altitude);
+    this.syncAltitudeAo();
+    this.grade.setVignette(THREE.MathUtils.lerp(0.16, 0.25, THREE.MathUtils.smoothstep(this.altitude, 40, 140)));
     // 散射壳：全球视角与中空视角都可见（贴地时相机在壳内，壳会盖住地表）。
     // 中空（altitude ≥ 60）时相机已在壳外（壳半径 102.5、高度 60 → 距球心 160），
     // 壳的边缘正好落在地平线弧上（3A 第二轮 §15）：细而亮的蓝色大气光带；
@@ -2233,9 +2311,12 @@ export class PlanetThreeScene {
         .applyQuaternion(this.surfaceViewScratch.inverse.copy(this.world.quaternion).invert());
       this.surfaceViewScratch.camera.copy(this.camera.position).applyQuaternion(this.surfaceViewScratch.inverse);
       updatePlanetSurfaceView(this.surface, this.surfaceViewScratch.sun, this.surfaceViewScratch.camera);
-      // 云层：缓慢旋转；冻结/减弱动效时固定相位。高度决定云层淡入（贴地全透明）。
+      const cloudSeconds = this.frozen || reducedMotion ? 0 : time / 1000;
+      // 高空天空云带、轨道双层云壳与地表程序化云影共享同一时间源（冻结时恒为 0）。
+      this.sky.setTime(cloudSeconds);
+      this.fog.setCloudShadows(cloudSeconds, this.altitude, this.world.quaternion);
       updateClouds(this.clouds, {
-        seconds: this.frozen || reducedMotion ? 0 : time / 1000,
+        seconds: cloudSeconds,
         altitude: this.altitude,
         sun: this.surfaceViewScratch.sun,
       });

@@ -132,3 +132,35 @@ export const UNIT_PAINT = {
   fog_neutral: { armor: FACTION.fog.ceramic, light: GLOW.fog },
   fog_hostile: { armor: '#6e2228', light: '#ff4444' },
 } as const;
+
+/**
+ * 统一 HDR 自发光强度档位（配合 ACESFilmic 曝光 0.92 + UnrealBloomPass threshold 1.2）：
+ * - `subtle`：低于 Bloom 阈值（警示条、带面箭头、玻璃微光、矿石微闪），保持锐利不发糊；
+ * - `indicator`：刚好跨过阈值（状态灯、信标、通电饰条、矿脉发光），紧致柔光不溢出；
+ * - `core`：主发光焦点（熔炉、矩阵研究站、机甲目镜/核心、能量导管、护盾），鲜明科幻辉光；
+ * - `weapon` / `weaponPeak`：战斗爆发（激光/等离子束、枪口焰、冲击波、激光焊缝）。
+ * 纯青/纯蓝/品红（Rec.709 亮度权重较低）建议乘以 `coolLuminanceBoost` 或加入亮白内核。
+ */
+export const EMISSIVE_TIERS = {
+  subtle: 0.40,
+  indicator: 1.65,
+  core: 3.40,
+  weapon: 6.50,
+  weaponPeak: 8.50,
+  coolLuminanceBoost: 1.25,
+} as const;
+
+/**
+ * 渲染器、色调映射、Bloom 与环境光统一标定参数（跨 lighting-post / terrain-assets / vfx-camera 共享）。
+ */
+export const LIGHTING_CALIBRATION = {
+  exposure: 0.92,
+  bloomThreshold: 1.2,
+  bloomSmoothWidth: 0.24,
+  bloomStrength: 0.46,
+  bloomRadius: 0.46,
+  /** 非自发光受光地表/装甲的线性亮度上限：确保不会误触发 Bloom。 */
+  maxDiffuseLinear: 1.05,
+  /** 接地 PMREM IBL 强度（含真实暗地表下半球反射，金属高光清晰且不染蓝阴影）。 */
+  environmentIntensity: 0.78,
+} as const;

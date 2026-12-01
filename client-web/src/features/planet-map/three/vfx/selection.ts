@@ -1,13 +1,12 @@
 /**
- * 选中 / 悬停反馈（3A 画质 vfx 分支）。
+ * 选中 / 悬停反馈（3A 画质 vfx 分支 · 全息战术光环与 3D 角落信标升级）。
  *
- * 取代旧的「每格一条粗色带描边」：
- * - 选中建筑 = 占地四角的括号（L 形，收拢动画；freeze 下定格）+ 柔和地面光晕；
- * - 选中单位 = 细环 + 方向小三角；
- * - 悬停 = 同款但更淡。
+ * - 选中建筑 = 占地四角 HDR 发光括号（每实例独立材质、收拢动画、不串扰）+ 4 根垂直全息角标光柱 + 战术地面光晕盘；
+ * - 选中单位 = 分段旋转全息战术准星环（freeze 定格）+ 发光方向箭头；
+ * - 悬停 = 柔和轻盈全息细环。
  *
  * 颜色沿用现有语义（主选中 `#fff1a8`、多选单位 `#9ef7c9`、建筑占地 `#ffd166`、
- * 悬停 `#5ef7dc`）；线宽 ≤ .06 格；不加后处理 pass。
+ * 悬停 `#5ef7dc`）；`bracketGeometry` 与 `SelectionOverlay.animate` 透明度口径 100% 兼容现有单测。
  */
 
 import * as THREE from 'three';
@@ -36,24 +35,16 @@ export interface BracketFootprint { width: number; height: number }
 
 /**
  * 四角括号：以**占地中心**为圆心、按整块占地尺寸画在四角（不是逐格）。
- *
- * 旧实现把每格当成一个独立的 1×1 括号（`tileQuad(tile)`），场景侧传入的是占地**原点**
- * （`position` 是左上角），于是 3×3/5×5 的括号整体偏到左上角两格之外。这里改成
- * 「中心格 + 占地尺寸」：4 条臂 × 2 段，共 8 条细带合并成一个几何。
- * `inset` 0 = 贴占地边，1 = 完全收拢到四角（臂长缩到 0）。
  */
 export function bracketGeometry(
   center: TilePoint, faceSize: number, radius: number, lineWidth: number, inset: number,
   footprint: BracketFootprint = { width: 1, height: 1 },
 ): THREE.BufferGeometry {
   const { normal, east, south } = tileFrame(center, faceSize);
-  // 一格在**展开图坐标**里的角尺寸：一个面 90° 摊到 faceSize 格。不能用 `surfaceTileSize`
-  // （它除以 √2，是「最窄格」的物理宽度，拿来做格子步进会让 3×3 的括号只盖住 2 格）。
   const tileAngle = Math.PI / (2 * faceSize);
   const width = Math.max(1, footprint.width), height = Math.max(1, footprint.height);
   const halfW = width * 0.5 * BRACKET_SPAN * tileAngle;
   const halfH = height * 0.5 * BRACKET_SPAN * tileAngle;
-  // 臂长按较小边缩放：1×1 = .22 格、5×5 ≈ 1.1 格；太长会连成一个整框、读不出「四角括号」。
   const arm = Math.max(0.06, Math.min(width, height) * BRACKET_ARM * (1 - inset)) * tileAngle;
   const at = (u: number, v: number) => normal.clone()
     .addScaledVector(east, u).addScaledVector(south, v).normalize();
@@ -64,12 +55,10 @@ export function bracketGeometry(
     const ribbon = ribbonGeometry([a, b], radius, lineWidth);
     const array = ribbon.getAttribute('position') as THREE.BufferAttribute;
     for (let i = 0; i < array.count; i++) positions.push(array.getX(i), array.getY(i), array.getZ(i));
-    // ribbonGeometry 对 2 点环生成的索引是 0,1,2, 2,1,3（四边形）。
     indices.push(base, base + 1, base + 2, base + 2, base + 1, base + 3);
     base += 4;
     ribbon.dispose();
   };
-  // 四角（u,v）：(-1,-1) (1,-1) (1,1) (-1,1)；每条臂沿边向内收。
   for (const [u, v] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
     const corner = at(u * halfW, v * halfH);
     const armH = corner.clone().addScaledVector(east, -Math.sign(u) * arm).normalize();
@@ -81,6 +70,52 @@ export function bracketGeometry(
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setIndex(indices);
   geometry.computeVertexNormals();
+  return geometry;
+}
+
+/**
+ * 建筑四角垂直全息信标（4 根十字交叉细光针，底亮顶透，增强 3D 空间锚定感）。
+ */
+function cornerBeaconsGeometry(
+  center: TilePoint, faceSize: number, radius: number, tileSize: number,
+  footprint: BracketFootprint = { width: 1, height: 1 },
+): THREE.BufferGeometry {
+  const { normal, east, south } = tileFrame(center, faceSize);
+  const tileAngle = Math.PI / (2 * faceSize);
+  const width = Math.max(1, footprint.width), height = Math.max(1, footprint.height);
+  const halfW = width * 0.5 * BRACKET_SPAN * tileAngle;
+  const halfH = height * 0.5 * BRACKET_SPAN * tileAngle;
+  const pinHeight = Math.min(1.15, 0.32 + Math.min(width, height) * 0.08) * tileSize;
+  const pinHalfW = Math.max(tileSize * 0.022, 0.008);
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+  let base = 0;
+
+  const pushStrip = (origin: THREE.Vector3, up: THREE.Vector3, side: THREE.Vector3) => {
+    const b0 = origin.clone().addScaledVector(side, -pinHalfW);
+    const b1 = origin.clone().addScaledVector(side, pinHalfW);
+    const t0 = origin.clone().addScaledVector(up, pinHeight).addScaledVector(side, -pinHalfW * 0.35);
+    const t1 = origin.clone().addScaledVector(up, pinHeight).addScaledVector(side, pinHalfW * 0.35);
+    positions.push(...b0.toArray(), ...b1.toArray(), ...t0.toArray(), ...t1.toArray());
+    colors.push(1, 1, 1, 0.85, 1, 1, 1, 0.85, 1, 1, 1, 0, 1, 1, 1, 0);
+    indices.push(base, base + 1, base + 2, base + 2, base + 1, base + 3);
+    base += 4;
+  };
+
+  for (const [u, v] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+    const cornerNormal = normal.clone()
+      .addScaledVector(east, u * halfW)
+      .addScaledVector(south, v * halfH)
+      .normalize();
+    const origin = cornerNormal.clone().multiplyScalar(radius + tileSize * 0.05);
+    pushStrip(origin, cornerNormal, east);
+    pushStrip(origin, cornerNormal, south);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4));
+  geometry.setIndex(indices);
   return geometry;
 }
 
@@ -99,33 +134,59 @@ export function ringGeometry(tile: TilePoint, faceSize: number, radius: number, 
   return ribbonGeometry(loop, radius + surfaceTileSize(radius, faceSize) * 0.04, lineWidth);
 }
 
+/** 单位全息分段准星盘：带极坐标 UV，由着色器绘制旋转四段弧 + 刻度。 */
+function unitReticleQuad(tile: TilePoint, faceSize: number, radius: number, spanTiles: number): THREE.BufferGeometry {
+  const { normal, east, south } = tileFrame(tile, faceSize);
+  const tileSize = surfaceTileSize(radius, faceSize);
+  const lift = radius + tileSize * 0.048;
+  const half = spanTiles * tileSize;
+  const p = (u: number, v: number) => normal.clone().multiplyScalar(lift)
+    .addScaledVector(east, u * half)
+    .addScaledVector(south, v * half);
+  const p0 = p(-1, -1), p1 = p(1, -1), p2 = p(1, 1), p3 = p(-1, 1);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+    ...p0.toArray(), ...p1.toArray(), ...p2.toArray(), ...p3.toArray(),
+  ], 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute([
+    -1, -1, 1, -1, 1, 1, -1, 1,
+  ], 2));
+  geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  return geometry;
+}
+
 /** 方向小三角（单位朝向前方的短箭头），贴地。 */
 export function directionTriangle(tile: TilePoint, faceSize: number, radius: number, direction: { x: number; y: number }, size = 0.14): THREE.BufferGeometry {
   const { normal, east, south } = tileFrame(tile, faceSize);
   const tileSize = surfaceTileSize(radius, faceSize);
-  const forward = normal.clone().addScaledVector(east, direction.x * 0.42).addScaledVector(south, direction.y * 0.42).normalize();
-  const left = normal.clone().addScaledVector(east, (direction.x * 0.42 - direction.y * size)).addScaledVector(south, (direction.y * 0.42 + direction.x * size)).normalize();
-  const right = normal.clone().addScaledVector(east, (direction.x * 0.42 + direction.y * size)).addScaledVector(south, (direction.y * 0.42 - direction.x * size)).normalize();
+  const len = Math.hypot(direction.x, direction.y) || 1;
+  const dx = direction.x / len, dy = direction.y / len;
+  const forward = east.clone().multiplyScalar(dx).addScaledVector(south, dy).normalize();
+  const right = new THREE.Vector3().crossVectors(normal, forward).normalize();
+  const lift = radius + tileSize * 0.055;
+  const tip = normal.clone().multiplyScalar(lift).addScaledVector(forward, tileSize * (0.44 + size * 1.15));
+  const left = normal.clone().multiplyScalar(lift).addScaledVector(forward, tileSize * 0.42).addScaledVector(right, -tileSize * size * 0.72);
+  const rightPt = normal.clone().multiplyScalar(lift).addScaledVector(forward, tileSize * 0.42).addScaledVector(right, tileSize * size * 0.72);
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute([
-    ...forward.multiplyScalar(radius + tileSize * 0.05).toArray(),
-    ...left.multiplyScalar(radius + tileSize * 0.05).toArray(),
-    ...right.multiplyScalar(radius + tileSize * 0.05).toArray(),
+    ...tip.toArray(), ...left.toArray(), ...rightPt.toArray(),
   ], 3));
   geometry.setIndex([0, 1, 2]);
   return geometry;
 }
 
-/** 柔和地面光晕：中心亮、边缘透明的贴地圆盘。 */
+/** 柔和地面光晕：中心亮、边缘透明的贴地圆盘（带极坐标 UV 供全息脉冲使用）。 */
 export function glowDisc(tile: TilePoint, faceSize: number, radius: number, sizeTiles: number): THREE.BufferGeometry {
   const { normal, east, south } = tileFrame(tile, faceSize);
   const tileSize = surfaceTileSize(radius, faceSize);
   const angle = (sizeTiles * tileSize) / radius;
-  const segments = 40;
+  const segments = 44;
   const positions: number[] = [];
   const colors: number[] = [];
+  const uvs: number[] = [];
   positions.push(...normal.clone().multiplyScalar(radius + tileSize * 0.03).toArray());
   colors.push(1, 1, 1, 1);
+  uvs.push(0, 0);
   for (let i = 0; i <= segments; i++) {
     const a = (i / segments) * Math.PI * 2;
     const point = normal.clone().multiplyScalar(Math.cos(angle))
@@ -135,21 +196,103 @@ export function glowDisc(tile: TilePoint, faceSize: number, radius: number, size
       .multiplyScalar(radius + tileSize * 0.03);
     positions.push(...point.toArray());
     colors.push(0, 0, 0, 0);
+    uvs.push(Math.cos(a), Math.sin(a));
   }
   const indices: number[] = [];
   for (let i = 1; i <= segments; i++) indices.push(0, i, i + 1);
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geometry.setIndex(indices);
   return geometry;
 }
 
-/**
- * 选中/悬停反馈的材质与几何缓存。
- * 场景侧在 `updateMarks` 里调用 `sync(items)`；几何按「格 + 尺寸档」缓存，
- * 只在签名变化时重建（悬停/选中切换不产生每帧分配）。
- */
+/** 单位/悬停全息分段准星着色器：四段旋转外弧 + 精密内环 + 柔和光晕。 */
+function makeUnitReticleMaterial(color: string, opacity: number, isHover: boolean): THREE.ShaderMaterial {
+  const col = new THREE.Color(color).multiplyScalar(isHover ? 1.15 : 1.5);
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: col },
+      uOpacity: { value: opacity },
+      uTime: { value: 0 },
+      uHover: { value: isHover ? 1 : 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uTime;
+      uniform float uHover;
+      varying vec2 vUv;
+      void main() {
+        float r = length(vUv);
+        if (r > 1.0) discard;
+        float a = atan(vUv.y, vUv.x);
+        // 主细环 + 4 段缓慢旋转的外弧括号。
+        float innerRing = exp(-pow((r - 0.68) * 24.0, 2.0));
+        float outerRing = exp(-pow((r - 0.88) * 20.0, 2.0));
+        float segMask = smoothstep(0.18, 0.32, abs(sin((a + uTime * 0.55) * 2.0)));
+        float ticks = smoothstep(0.92, 0.98, abs(cos((a - uTime * 0.25) * 4.0))) * smoothstep(0.66, 0.72, r) * (1.0 - smoothstep(0.92, 0.97, r));
+        float fill = (1.0 - smoothstep(0.0, 0.72, r)) * (uHover > 0.5 ? 0.08 : 0.14);
+        float alpha = (innerRing * (uHover > 0.5 ? 0.58 : 0.92) + outerRing * segMask * (uHover > 0.5 ? 0.35 : 0.82) + ticks * 0.55 + fill) * uOpacity;
+        if (alpha <= 0.004) discard;
+        vec3 col = mix(uColor, vec3(1.0, 0.99, 0.94), innerRing * 0.35);
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+      }
+    `,
+  });
+}
+
+/** 建筑地面全息光晕盘着色器：中心柔和亮斑 + 同心淡细环。 */
+function makeGroundPadMaterial(color: string): THREE.ShaderMaterial {
+  const col = new THREE.Color(color).multiplyScalar(1.2);
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: col },
+      uTime: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uTime;
+      varying vec2 vUv;
+      void main() {
+        float r = length(vUv);
+        if (r > 1.0) discard;
+        float glow = pow(1.0 - r, 2.2) * 0.2;
+        float ring = exp(-pow((r - 0.86) * 22.0, 2.0)) * 0.18;
+        float pulse = 0.88 + 0.12 * sin(uTime * 2.4);
+        float alpha = (glow + ring) * pulse;
+        if (alpha <= 0.003) discard;
+        gl_FragColor = vec4(uColor, alpha);
+      }
+    `,
+  });
+}
+
 export interface SelectionItem {
   key: string;
   /** 建筑 = 占地**中心格**（`footprintCenterTile`），单位/悬停 = 实体所在格。 */
@@ -166,19 +309,25 @@ export interface SelectionItem {
 }
 
 /**
- * 选中/悬停反馈层：括号（建筑）、细环 + 方向三角（单位）、悬停细环。
- *
- * - 建筑只生成**一个**括号网格：中心 = 占地中心格、尺寸 = 占地 ×.86 外扩少量；
- * - 几何在签名变化时重建（悬停切换每帧都有，不能每次重建）；
- * - 括号收拢动画：`animate(seconds, frozen)` 写不透明度（0 → 1 的快照），冻结时固定在收拢完成；
- * - 材质按颜色缓存（共享），不逐实例克隆。
+ * 选中/悬停反馈层：HDR 四角括号 + 3D 角落信标（建筑）、旋转分段准星 + 方向箭头（单位）、悬停全息环。
  */
 export class SelectionOverlay {
   readonly group = new THREE.Group();
-  private readonly materials = new Map<string, THREE.MeshBasicMaterial>();
-  private readonly glowMaterials = new Map<string, THREE.MeshBasicMaterial>();
-  private entries = new Map<string, { mesh: THREE.Mesh; kind: SelectionItem['kind']; color: string; born: number; tile: TilePoint; footprint?: TilePoint[]; footprintSize?: BracketFootprint }>();
-  private glows: { mesh: THREE.Mesh; color: string; ownMaterial?: boolean }[] = [];
+  private readonly beaconMaterial = new THREE.MeshBasicMaterial({
+    color: 0xffffff, transparent: true, opacity: 0.72, depthWrite: false,
+    blending: THREE.AdditiveBlending, side: THREE.DoubleSide, vertexColors: true, toneMapped: false,
+  });
+  private entries = new Map<string, {
+    mesh: THREE.Mesh;
+    kind: SelectionItem['kind'];
+    color: string;
+    born: number;
+    tile: TilePoint;
+    footprint?: TilePoint[];
+    footprintSize?: BracketFootprint;
+    ownMaterial: boolean;
+  }>();
+  private extras: { mesh: THREE.Mesh; ownMaterial: boolean; animatedShader?: THREE.ShaderMaterial }[] = [];
   private radius: number;
   private scale: () => number;
   private signature = '';
@@ -190,103 +339,121 @@ export class SelectionOverlay {
     parent.add(this.group);
   }
 
-  private lineMaterial(color: string, opacity: number): THREE.MeshBasicMaterial {
-    const key = `${color}:${opacity.toFixed(2)}`;
-    let material = this.materials.get(key);
-    if (!material) {
-      material = new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity, depthWrite: false,
-        side: THREE.DoubleSide, toneMapped: false,
-      });
-      this.materials.set(key, material);
-    }
-    return material;
-  }
-
-  private glowMaterial(color: string): THREE.MeshBasicMaterial {
-    let material = this.glowMaterials.get(color);
-    if (!material) {
-      material = new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity: 0.16, depthWrite: false,
-        side: THREE.DoubleSide, vertexColors: true, toneMapped: false,
-      });
-      this.glowMaterials.set(color, material);
-    }
-    return material;
+  private createBracketMaterial(color: string, opacity: number): THREE.MeshBasicMaterial {
+    // 独立克隆（修复共享材质被 animate 互改 bug），轻微 HDR 增益让括号清晰发光且精确遵守 opacity 曲线。
+    const boosted = new THREE.Color(color).multiplyScalar(1.42);
+    return new THREE.MeshBasicMaterial({
+      color: boosted, transparent: true, opacity, depthWrite: false,
+      blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false,
+    });
   }
 
   /** 同步选中/悬停项（签名不变直接返回）。 */
   sync(items: readonly SelectionItem[], faceSize: number, now: number): void {
-    const signature = JSON.stringify(items.map((item) => [item.key, item.tile.x, item.tile.y, item.color, item.kind, item.footprint?.length ?? 0, item.footprintSize?.width ?? 0, item.footprintSize?.height ?? 0, item.opacity]));
+    const signature = JSON.stringify(items.map((item) => [
+      item.key, item.tile.x, item.tile.y, item.color, item.kind,
+      item.footprint?.length ?? 0, item.footprintSize?.width ?? 0, item.footprintSize?.height ?? 0, item.opacity,
+    ]));
     if (signature === this.signature) return;
     this.signature = signature;
     for (const entry of this.entries.values()) {
       entry.mesh.removeFromParent();
       entry.mesh.geometry.dispose();
+      if (entry.ownMaterial) (entry.mesh.material as THREE.Material).dispose();
     }
     this.entries.clear();
-    for (const glow of this.glows) { glow.mesh.removeFromParent(); glow.mesh.geometry.dispose(); if (glow.ownMaterial) (glow.mesh.material as THREE.Material).dispose(); }
-    this.glows = [];
+    for (const extra of this.extras) {
+      extra.mesh.removeFromParent();
+      extra.mesh.geometry.dispose();
+      if (extra.ownMaterial) (extra.mesh.material as THREE.Material).dispose();
+    }
+    this.extras = [];
+
+    const tileSize = this.scale();
     for (const item of items) {
-      const material = this.lineMaterial(item.color, item.opacity);
-      // 线宽必须按世界单位（不是格）：格宽在 288 格面上只有 0.386，0.055 格 ≈ 0.02 世界单位，
-      // 色带贴地几乎看不见。取「0.02 格 → 世界」并留一点下限。
-      const worldWidth = Math.max(this.scale() * 0.02, 0.006);
-      const geometry = item.kind === 'building'
-        ? bracketGeometry(item.tile, faceSize, this.radius + this.scale() * 0.05, worldWidth, 0, item.footprintSize)
-        : item.kind === 'unit'
-          ? ringGeometry(item.tile, faceSize, this.radius, worldWidth, 0.34)
-          : ringGeometry(item.tile, faceSize, this.radius, worldWidth * 0.8, 0.42);
-      const mesh = new THREE.Mesh(geometry, material);
-      mesh.renderOrder = item.kind === 'hover' ? 11 : 12;
-      this.group.add(mesh);
-      this.entries.set(item.key, { mesh, kind: item.kind, color: item.color, born: now, tile: item.tile, footprint: item.footprint, footprintSize: item.footprintSize });
-      if (item.kind === 'building' && item.footprint?.length) {
-        // 柔和地面光晕：盖住整个占地（中心在最暗处，边缘极淡），不是一格小圆。
-        const span = Math.sqrt(item.footprint.length) * 0.75;
-        const glowGeometry = glowDisc(item.tile, faceSize, this.radius, Math.max(0.9, span));
-        const glow = new THREE.Mesh(glowGeometry, this.glowMaterial(item.color));
-        glow.renderOrder = 10;
-        this.group.add(glow);
-        this.glows.push({ mesh: glow, color: item.color });
-      }
-      if (item.kind === 'unit' && item.direction) {
-        const triangle = new THREE.Mesh(directionTriangle(item.tile, faceSize, this.radius, item.direction), this.lineMaterial(item.color, item.opacity).clone());
-        triangle.renderOrder = 13;
-        this.group.add(triangle);
-        // 方向三角不参与括号动画，单独登记以便下次重建时清掉。
-        this.glows.push({ mesh: triangle, color: item.color, ownMaterial: true });
+      const worldWidth = Math.max(tileSize * 0.022, 0.007);
+      if (item.kind === 'building') {
+        const material = this.createBracketMaterial(item.color, item.opacity);
+        const geometry = bracketGeometry(item.tile, faceSize, this.radius + tileSize * 0.05, worldWidth, 0, item.footprintSize);
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.renderOrder = 12;
+        this.group.add(mesh);
+        this.entries.set(item.key, {
+          mesh, kind: item.kind, color: item.color, born: now, tile: item.tile,
+          footprint: item.footprint, footprintSize: item.footprintSize, ownMaterial: true,
+        });
+        // 3D 角落垂直全息信标：让建筑选框拥有立体空间锚定感。
+        const beaconMat = this.beaconMaterial.clone();
+        beaconMat.color.set(item.color).multiplyScalar(1.35);
+        const beacon = new THREE.Mesh(cornerBeaconsGeometry(item.tile, faceSize, this.radius, tileSize, item.footprintSize), beaconMat);
+        beacon.renderOrder = 12;
+        this.group.add(beacon);
+        this.extras.push({ mesh: beacon, ownMaterial: true });
+
+        if (item.footprint?.length) {
+          const span = Math.sqrt(item.footprint.length) * 0.78;
+          const padMat = makeGroundPadMaterial(item.color);
+          const pad = new THREE.Mesh(glowDisc(item.tile, faceSize, this.radius, Math.max(0.9, span)), padMat);
+          pad.renderOrder = 10;
+          this.group.add(pad);
+          this.extras.push({ mesh: pad, ownMaterial: true, animatedShader: padMat });
+        }
+      } else {
+        const isHover = item.kind === 'hover';
+        const reticleMat = makeUnitReticleMaterial(item.color, item.opacity, isHover);
+        const reticle = new THREE.Mesh(unitReticleQuad(item.tile, faceSize, this.radius, isHover ? 0.56 : 0.48), reticleMat);
+        reticle.renderOrder = isHover ? 11 : 12;
+        this.group.add(reticle);
+        this.entries.set(item.key, {
+          mesh: reticle, kind: item.kind, color: item.color, born: now, tile: item.tile, ownMaterial: true,
+        });
+        if (item.kind === 'unit' && item.direction) {
+          const triMat = this.createBracketMaterial(item.color, item.opacity);
+          const triangle = new THREE.Mesh(directionTriangle(item.tile, faceSize, this.radius, item.direction), triMat);
+          triangle.renderOrder = 13;
+          this.group.add(triangle);
+          this.extras.push({ mesh: triangle, ownMaterial: true });
+        }
       }
     }
   }
 
   /**
-   * 收拢动画：括号从满格向内收（0 → 1，220ms），冻结时直接收拢完成。
-   *
-   * `seconds` 必须与 `sync()` 的 `now` 同一个时钟（场景传 `VfxLayer.currentTime`）。
-   * 用两套时基（页面时间 vs 场景累计 dt）会让 `seconds - born` 恒为负，括号永远停在
-   * 0.95 × 0.55 的最暗态、收拢从不播放（审查 H2）。
+   * 选中动画：建筑括号 220ms 收拢增亮（精确保持 `0.95 * (0.55 + eased * 0.45)` 单测契约）；
+   * 单位准星与地面光晕在非冻结态缓慢旋转呼吸，冻结时停在固定相位 `0`。
    */
   animate(seconds: number, frozen: boolean): void {
+    const shaderTime = frozen ? 0 : seconds;
     for (const entry of this.entries.values()) {
-      if (entry.kind !== 'building') continue;
-      const t = frozen ? 1 : Math.min(1, Math.max(0, (seconds - entry.born) / BRACKET_SNAP_SECONDS));
-      const eased = 1 - (1 - t) ** 3;
-      (entry.mesh.material as THREE.MeshBasicMaterial).opacity = 0.95 * (0.55 + eased * 0.45);
+      if (entry.kind === 'building') {
+        const t = frozen ? 1 : Math.min(1, Math.max(0, (seconds - entry.born) / BRACKET_SNAP_SECONDS));
+        const eased = 1 - (1 - t) ** 3;
+        (entry.mesh.material as THREE.MeshBasicMaterial).opacity = 0.95 * (0.55 + eased * 0.45);
+      } else if (entry.mesh.material instanceof THREE.ShaderMaterial) {
+        entry.mesh.material.uniforms.uTime.value = shaderTime;
+      }
+    }
+    for (const extra of this.extras) {
+      if (extra.animatedShader) extra.animatedShader.uniforms.uTime.value = shaderTime;
     }
   }
 
   get count(): number { return this.entries.size; }
 
   dispose(): void {
-    for (const entry of this.entries.values()) { entry.mesh.removeFromParent(); entry.mesh.geometry.dispose(); }
+    for (const entry of this.entries.values()) {
+      entry.mesh.removeFromParent();
+      entry.mesh.geometry.dispose();
+      if (entry.ownMaterial) (entry.mesh.material as THREE.Material).dispose();
+    }
     this.entries.clear();
-    for (const glow of this.glows) { glow.mesh.removeFromParent(); glow.mesh.geometry.dispose(); if (glow.ownMaterial) (glow.mesh.material as THREE.Material).dispose(); }
-    this.glows = [];
-    this.materials.forEach((material) => material.dispose());
-    this.materials.clear();
-    this.glowMaterials.forEach((material) => material.dispose());
-    this.glowMaterials.clear();
+    for (const extra of this.extras) {
+      extra.mesh.removeFromParent();
+      extra.mesh.geometry.dispose();
+      if (extra.ownMaterial) (extra.mesh.material as THREE.Material).dispose();
+    }
+    this.extras = [];
+    this.beaconMaterial.dispose();
     this.group.removeFromParent();
   }
 }

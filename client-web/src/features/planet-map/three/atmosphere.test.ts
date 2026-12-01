@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { AtmosphereShell, SKY_HORIZON_LINEAR, SKY_ZENITH_LINEAR, createSkyUniforms, skyHorizonFactor, skyIblObserver } from './atmosphere';
+import { AtmosphereShell, SKY_BIOME_PRESETS, SKY_HORIZON_LINEAR, SKY_ZENITH_LINEAR, SkyDome, createSkyUniforms, skyHorizonFactor, skyIblObserver } from './atmosphere';
 import { FOG_HORIZON_LINEAR } from './atmospheric-fog';
 
 /**
@@ -97,5 +97,38 @@ describe('天空 IBL 烘焙位置（审查 P1-5）', () => {
     // 同一方向：球心烘焙恒为 0，地表烘焙在地平线处接近 1（审查探针：0.033/0.083/0.180 vs
     // 0.100/0.192/0.353，差约 3 倍）。
     expect(skyHorizonFactor(horizon, center, center, radius)).toBe(0);
+  });
+});
+
+describe('AAA atmosphere upgrades (grounded IBL, space sun, biome presets)', () => {
+  it('supports biome switching and grounded IBL / orbital sun shader branches', () => {
+    const dome = new SkyDome('high');
+    expect(dome.currentBiome).toBe('temperate');
+    const frag = dome.mesh.material.fragmentShader;
+    // 接地 IBL 下半球分支与轨道太阳圆盘（不再被 atmosphere=0 抹除）。
+    expect(frag).toContain('if (iblMode > 0.5)');
+    expect(frag).toContain('groundColor');
+    expect(frag).toContain('starLayer(');
+    expect(frag).toContain('disc * 26.0');
+    expect(frag).toContain('unoccluded');
+
+    // 接地 IBL 下半球保持可读的地表反弹底色（不压成死黑，也远低于上天顶）。
+    expect(SKY_BIOME_PRESETS.temperate.ground[0]).toBeGreaterThanOrEqual(0.07);
+    expect(SKY_BIOME_PRESETS.temperate.ground[2]).toBeLessThan(SKY_ZENITH_LINEAR[2]);
+
+    dome.setBiome('ice');
+    expect(dome.currentBiome).toBe('ice');
+    expect(dome.uniforms.zenith.toArray().map((v) => Number(v.toFixed(3))))
+      .toEqual(SKY_BIOME_PRESETS.ice.zenith.map((v) => Number(v.toFixed(3))));
+    dome.setTime(4.5);
+    expect(dome.uniforms.cloudTime.value).toBe(4.5);
+    dome.setTime(0);
+    expect(dome.uniforms.cloudTime.value).toBe(0);
+    dome.dispose();
+
+    const shell = new AtmosphereShell(100, new THREE.Vector3(-0.36, 0.5, 0.82).normalize());
+    shell.setBiome('ice');
+    expect(shell.mesh.children).toHaveLength(2);
+    shell.dispose();
   });
 });

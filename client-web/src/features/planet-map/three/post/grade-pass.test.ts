@@ -61,4 +61,21 @@ describe('调色 pass 颗粒相位（冻结确定性）', () => {
     pass.render(renderer, WRITE, READ);
     expect(frameUniform(pass)).toBe(frozenFrame);
   });
+
+  it('setSize 更新颗粒分辨率，支持色散与动态暗角切换', () => {
+    const pass = new GradePass({}, true);
+    pass.setSize(1440, 900);
+    pass.setChromaticAberration(true);
+    pass.setVignette(0.24);
+    const uniforms = (pass as unknown as { material: { uniforms: Record<string, { value: unknown }> } }).material.uniforms;
+    expect((uniforms.resolution.value as { x: number; y: number }).x).toBe(1440);
+    expect((uniforms.resolution.value as { x: number; y: number }).y).toBe(900);
+    expect(uniforms.chromaticAberration.value).toBeGreaterThan(0);
+    expect(uniforms.vignette.value).toBeCloseTo(0.24, 4);
+    pass.setChromaticAberration(false);
+    expect(uniforms.chromaticAberration.value).toBe(0);
+    const frag = (pass as unknown as { material: { fragmentShader: string } }).material.fragmentShader;
+    expect(frag).toContain('toeProtect');
+    pass.dispose();
+  });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
-import { BUILDING_MATERIALS, FACTION, GLOW, STATUS_LIGHT, SURFACE, colorOf } from './palette';
+import { BUILDING_MATERIALS, EMISSIVE_TIERS, FACTION, GLOW, LIGHTING_CALIBRATION, STATUS_LIGHT, SURFACE, colorOf } from './palette';
 
 describe('3A palette', () => {
   it('matches the art-direction constants from docs/guide/3A画质.md §1', () => {
@@ -19,6 +19,7 @@ describe('3A palette', () => {
     expect(STATUS_LIGHT.running).toBe(GLOW.own);
     expect(STATUS_LIGHT.idle).toBe(GLOW.warning);
   });
+
   it('exposes every faction surface through the building material table', () => {
     for (const faction of ['own', 'enemy', 'fog'] as const) {
       for (const key of ['ceramic', 'graphite', 'alloy', 'plate', 'plastic'] as const) {
@@ -28,5 +29,16 @@ describe('3A palette', () => {
     expect(colorOf('#ffb04a')).toBe(0xffb04a);
     // 颜色能被 three 解析（sRGB 十六进制）。
     expect(new THREE.Color(GLOW.own).getHexString()).toBe('3fe6ff');
+  });
+
+  it('exports calibrated HDR emissive tiers aligned with ACES exposure and bloom threshold', () => {
+    expect(LIGHTING_CALIBRATION.exposure).toBeCloseTo(0.92, 4);
+    expect(LIGHTING_CALIBRATION.bloomThreshold).toBeCloseTo(1.2, 4);
+    expect(LIGHTING_CALIBRATION.maxDiffuseLinear).toBeLessThan(LIGHTING_CALIBRATION.bloomThreshold);
+    expect(EMISSIVE_TIERS.subtle).toBeLessThan(LIGHTING_CALIBRATION.bloomThreshold);
+    expect(EMISSIVE_TIERS.indicator).toBeGreaterThan(LIGHTING_CALIBRATION.bloomThreshold);
+    expect(EMISSIVE_TIERS.core).toBeGreaterThan(EMISSIVE_TIERS.indicator);
+    expect(EMISSIVE_TIERS.weapon).toBeGreaterThan(EMISSIVE_TIERS.core);
+    expect(EMISSIVE_TIERS.weaponPeak).toBeGreaterThanOrEqual(EMISSIVE_TIERS.weapon);
   });
 });

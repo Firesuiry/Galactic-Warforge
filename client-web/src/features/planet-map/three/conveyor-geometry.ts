@@ -6,6 +6,7 @@ import { getBuildingFootprint } from '../model';
 import { BELT_LEVEL_HEIGHT, MAX_BELT_ELEVATION, beltElevation, beltVisualSpeed, logisticsTier, occupiesGround } from '../logistics-tier';
 import { beltDeckTexture } from './logistics-marks';
 import { createPbrMaterial, industrialMaterialsReady, materialTextures, onIndustrialMaterialsReady } from './industrial-materials';
+import { EMISSIVE_TIERS } from './palette';
 import { surfaceTileSize, tileFrame, tileNormal } from './projection';
 
 const directions: SurfaceDirection[] = ['north', 'east', 'south', 'west'];
@@ -327,13 +328,12 @@ export class ConveyorGeometry {
       createPbrMaterial(family, color, { ...parameters, side: THREE.DoubleSide }, 1)
       ?? new THREE.MeshStandardMaterial({ ...parameters, color, side: THREE.DoubleSide });
     return [
-      // 机身/内斜面/底面/端盖：深石墨。
-      pbr('graphite', '#2a3338', { roughness: .6, metalness: .25 }),
-      // 侧壁 + 支撑柱：中灰金属。
-      pbr('alloy', '#6f7d84', { roughness: .58, metalness: .28 }),
-      // 侧栏顶边：亮色哑光（远景的识别线）。不能太光滑：太阳镜面高光会冲过 bloom 阈值，
-      // 屏幕一侧（背着太阳的那半边视线）的整段带栏会糊成一片白光。
-      pbr('alloy', '#b9c4c8', { roughness: .62, metalness: .12 }),
+      // 机身/内斜面/底面/端盖：深石墨金属机架。
+      pbr('graphite', '#263038', { roughness: .48, metalness: .46 }),
+      // 侧壁 + 支撑柱：拉丝钛合金。
+      pbr('alloy', '#7a8a93', { roughness: .36, metalness: .72 }),
+      // 侧栏顶边：锐利金属收边（曝光 0.92 + 接地 IBL 下清晰反光且不冲破 1.2 Bloom 阈值）。
+      pbr('alloy', '#c6d1d6', { roughness: .38, metalness: .56 }),
     ];
   }
 
@@ -346,7 +346,7 @@ export class ConveyorGeometry {
       const material = this.options.ghost
         ? new THREE.MeshStandardMaterial({ ...ghost(.6), map, emissiveMap: map, emissive: '#ffffff', emissiveIntensity: .35 })
         : new THREE.MeshStandardMaterial({
-          map, emissiveMap: map, emissive: '#ffffff', emissiveIntensity: .42,
+          map, emissiveMap: map, emissive: '#ffffff', emissiveIntensity: EMISSIVE_TIERS.subtle,
           roughness: .88, metalness: .04,
           ...(rubber ? { normalMap: rubber.normal, roughnessMap: rubber.orm, normalScale: new THREE.Vector2(.6, .6) } : {}),
         });
@@ -376,12 +376,21 @@ export class ConveyorGeometry {
    * PBR 贴图加载完成后调用（场景 `reloadModels()` 时机）：原地换成带贴图的材质并重建带体网格。
    * 返回是否切换（贴图未就绪/已切换过/ghost 返回 false）。
    */
+  private disposeDeckTextures(materials: THREE.MeshStandardMaterial[]) {
+    for (const material of materials) {
+      material.normalMap?.dispose();
+      material.roughnessMap?.dispose();
+    }
+  }
+
   upgradeMaterials(): boolean {
     if (this.options.ghost || this.pbr || !industrialMaterialsReady()) return false;
-    const previous = [...this.materials, ...this.deckMaterials];
+    const previousStructure = [...this.materials];
+    const previousDecks = [...this.deckMaterials];
     this.pbr = true;
     this.buildMaterials();
-    previous.forEach(material => material.dispose());
+    this.disposeDeckTextures(previousDecks);
+    [...previousStructure, ...previousDecks].forEach(material => material.dispose());
     const layout = this.layout;
     if (layout) {
       this.signature = '';
@@ -391,15 +400,19 @@ export class ConveyorGeometry {
   }
 
   /**
-   * 带面箭头滚动：每档按 `beltVisualSpeed` 自己的速度（1 : 2 : 5），offset 单位是「格」。
+   * 带面箭头与橡胶胎纹法线/粗糙度同步滚动（1 : 2 : 5），消除箭头滑过静止橡胶纹的割裂感。
    * DSP 的带子不耗电：堵住时货停、带面照转；只有冻结/减弱动效（delta=0）时静止。
    */
   update(deltaSeconds: number) {
     if (deltaSeconds <= 0) return;
     DECK_TIERS.forEach((tier, index) => {
-      const map = this.deckMaterials[index].map;
-      // 带体 UV 的 u 沿流向，负号让箭头向下游滚动。
-      if (map) map.offset.x = (map.offset.x - deltaSeconds * beltVisualSpeed(`conveyor_belt_mk${tier}`)) % 1;
+      const material = this.deckMaterials[index];
+      const map = material.map;
+      if (!map) return;
+      const next = (map.offset.x - deltaSeconds * beltVisualSpeed(`conveyor_belt_mk${tier}`)) % 1;
+      map.offset.x = next;
+      if (material.normalMap) material.normalMap.offset.x = next;
+      if (material.roughnessMap) material.roughnessMap.offset.x = next;
     });
   }
 
@@ -606,6 +619,7 @@ export class ConveyorGeometry {
   }
   dispose() {
     this.clear();
+    this.disposeDeckTextures(this.deckMaterials);
     this.materials.forEach(material => material.dispose());
     this.deckMaterials.forEach(material => material.dispose());
     this.group.removeFromParent();

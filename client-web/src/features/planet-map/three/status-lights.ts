@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Building } from '@shared/types';
 import { getBuildingFootprint } from '../model';
-import { STATUS_LIGHT } from './palette';
+import { EMISSIVE_TIERS, STATUS_LIGHT } from './palette';
 
 /**
  * 状态灯（第 23 轮 3A）：每栋己方建筑头顶一个小发光指示灯，全场 **1 个 InstancedMesh**
@@ -95,12 +95,13 @@ function refId(value: object) {
  */
 export class StatusLights {
   readonly group = new THREE.Group();
-  private readonly bulbGeometry = new THREE.SphereGeometry(0.5, 8, 6);
-  private readonly haloGeometry = new THREE.SphereGeometry(0.5, 8, 6);
-  private readonly bulbMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
-  /** 光晕：加法混合的半透明球，受 bloom 放大成一个小光点（低档位没有 bloom 也能看清）。 */
+  private readonly bulbGeometry = new THREE.OctahedronGeometry(0.46, 1);
+  private readonly haloGeometry = new THREE.SphereGeometry(0.5, 10, 8);
+  // 校准到共享 HDR indicator 档位（1.65）：在 Bloom 阈值 1.2 上形成紧致锐利的信标光点，不发糊溢出。
+  private readonly bulbMaterial = new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 1, 1).multiplyScalar(EMISSIVE_TIERS.indicator * 0.85), toneMapped: false });
+  /** 光晕：加法混合的柔和光晕，低档位无 bloom 时亦清晰可见。 */
   private readonly haloMaterial = new THREE.MeshBasicMaterial({
-    color: 0xffffff, transparent: true, opacity: 0.18, depthWrite: false,
+    color: 0xffffff, transparent: true, opacity: 0.14, depthWrite: false,
     blending: THREE.AdditiveBlending, toneMapped: false,
   });
   private bulbs?: THREE.InstancedMesh;

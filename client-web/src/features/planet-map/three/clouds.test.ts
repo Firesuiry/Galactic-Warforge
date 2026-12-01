@@ -44,4 +44,13 @@ describe('planet clouds', () => {
     expect((uniforms(clouds).swCloudSun.value as THREE.Vector3).toArray()).toEqual([0, 0, 1]);
     disposeClouds(clouds);
   });
+
+  it('uses object-space normal lighting (not view-space normalMatrix) and FrontSide', () => {
+    const clouds = createClouds(100);
+    expect(clouds.material.side).toBe(THREE.FrontSide);
+    expect(clouds.material.vertexShader).toContain('swCloudObjectNormal = normalize(position)');
+    expect(clouds.material.fragmentShader).toContain('dot(nObj, sun)');
+    expect(clouds.material.fragmentShader).toContain('nightCol');
+    disposeClouds(clouds);
+  });
 });

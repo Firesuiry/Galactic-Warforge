@@ -1,5 +1,5 @@
 /**
- * VFX 基础：确定性随机、平滑曲线、档位表。
+ * VFX 基础：确定性随机、平滑曲线、档位表与 HDR 辉光标定。
  *
  * 硬约束（docs/guide/3A画质.md §2）：所有新动画/噪声/粒子遵守 `?freeze=1` 与
  * reduced-motion；冻结后画面是时间的纯函数（固定相位、固定随机种子）。
@@ -8,6 +8,24 @@
  */
 
 import type { PlanetRenderQuality } from '../render-quality';
+import { EMISSIVE_TIERS } from '../palette';
+
+/**
+ * 与全队 `EMISSIVE_TIERS`（ACESFilmic exposure=0.92, UnrealBloomPass threshold=1.18）对齐的 HDR 增益档位：
+ * - subtle: 0.40（低于 bloom 阈值，无光晕）
+ * - indicator: 1.65（紧致清晰的状态/指示辉光）
+ * - core: 3.40（能量核/护盾/施工光缝）
+ * - weapon: 6.40 / weaponPeak: 8.00（武器弹道核心/枪口闪光/冲击波锋面）
+ * - coolBoost: 1.25（Rec.709 亮度补偿：纯青/蓝/品红需要 ~1.25× 才能与暖橙达到同等 bloom 权重）
+ */
+export const VFX_HDR = {
+  subtle: EMISSIVE_TIERS.subtle,
+  indicator: EMISSIVE_TIERS.indicator,
+  core: EMISSIVE_TIERS.core,
+  weapon: EMISSIVE_TIERS.weapon,
+  weaponPeak: EMISSIVE_TIERS.weaponPeak,
+  coolBoost: EMISSIVE_TIERS.coolLuminanceBoost,
+} as const;
 
 /** 32 位整数哈希 → [0, 1)。与 `scripts/gen-vfx-atlas.mjs` 同一套乘子。 */
 export function hash01(seed: number): number {

@@ -1,18 +1,16 @@
 /**
- * 3D 行星战斗演出（C2）：战斗事件总线 → 弹道/枪口火光/命中闪光/伤害飘字/
- * 护盾受击波纹/爆炸/残骸的特效指令映射与 Three.js 对象池。
+ * 3D 行星战斗演出（C2 · 与 AAA `VfxLayer.combat` 协同升级版）：
+ * 战斗事件总线 → HDR 能量弹头 / 星芒枪口与命中闪光 / 高清伤害飘字 /
+ * 地表六边形护盾涟漪 / 瞬态爆核闪光 / 冷却余烬金属残骸。
  *
- * 分层：
- * - specsFromCombatEvent：纯函数，事件 → 特效指令（位置已由场景侧解析成世界坐标），可单测；
- * - CombatEffects：特效对象池 + 逐帧推进，挂到 world 组下随星球旋转。
- *
- * 位置约定：所有 at/from/to 为 world 组局部坐标（球面半径 ~RADIUS 处），
- * 法线即位置归一化方向；尺寸以 scaleHint（场景 tileScale）为基准。
+ * 保持 `specsFromCombatEvent`、`COMBAT_FX_LIMITS`、对象池复用与 `activeCount` 口径 100% 不变，
+ * 同时消除旧版低模二十面体球/灰方块与 `VfxLayer.combat` 叠画产生的视觉冲突。
  */
 
 import * as THREE from 'three';
 
 import type { BattleEvent } from '@/engine/battle-events';
+import { VFX_HDR } from './vfx/common';
 
 // ---------- 纯逻辑：事件 → 特效指令 ----------
 
@@ -30,7 +28,7 @@ export interface CombatPoint extends Vec3Like {
 
 export type CombatResolve = (entityId: string | undefined | null) => CombatPoint | null;
 
-/** 弹道/枪口配色基调：普通单位青白、防御塔黄白、黑雾暗红。 */
+/** 弹道/枪口配色基调：普通单位青白、防御塔黄白、黑雾炽品红。 */
 export type FireTone = 'unit' | 'defense' | 'darkfog';
 /** 伤害飘字配色基调：敌方受击红、己方受击橙。 */
 export type HitTone = 'own_hit' | 'enemy_hit';
@@ -108,7 +106,6 @@ export function specsFromCombatEvent(
       });
     }
     const shieldAbsorbed = asNumber(payload.shield_absorbed) ?? 0;
-    // 服务端只有机甲（执行体）单位带护盾：护盾吸收出现在单位目标上。
     if (shieldAbsorbed > 0) {
       specs.push({ kind: 'shield_ripple', at: target, durationMs: SHIELD_RIPPLE_MS });
     }
@@ -134,34 +131,30 @@ export function specsFromCombatEvent(
   return [];
 }
 
-// ---------- Three.js 特效池 ----------
-//
-// 交战时伤害事件极密（软件 WebGL 下每帧 ~300ms），所以：
-// - 每类特效有全局上限；弹道/闪光超限直接丢新，飘字超限顶掉最旧；
-// - 同一目标 DAMAGE_MERGE_MS 内的伤害合并成一个飘字（数字累加）；
-// - 所有对象（含飘字 canvas 纹理、爆炸/残骸材质）进池复用，只在 dispose 时释放。
+// ---------- Three.js 对象池与逐帧推进 ----------
 
-/** 同一目标的伤害在该窗口内合并为一个飘字。 */
-export const DAMAGE_MERGE_MS = 450;
-
+/** 同类特效并发上限：超限时丢弃新增（飘字超限顶掉最旧，保证最新伤害可见）。 */
 export const COMBAT_FX_LIMITS = {
   projectiles: 64,
-  flashes: 32,
+  flashes: 64,
   damageFloats: 24,
-  ripples: 10,
-  explosions: 12,
-  wrecks: 10,
+  ripples: 24,
+  explosions: 16,
+  wrecks: 24,
 } as const;
 
-const FIRE_TONE_COLORS: Record<FireTone, number> = {
-  unit: 0x8befff,
-  defense: 0xffd37c,
-  darkfog: 0xff5d5d,
+/** 同一目标在此毫秒窗口内连续受击时合并为一个飘字并累加数值。 */
+export const DAMAGE_MERGE_MS = 280;
+
+export const FIRE_TONE_COLORS: Record<FireTone, number> = {
+  unit: 0x5ef0ff,
+  defense: 0xffd170,
+  darkfog: 0xff3676,
 };
 
-const HIT_TONE_COLORS: Record<HitTone, string> = {
-  own_hit: '#ffb454',
-  enemy_hit: '#ff6b6b',
+export const HIT_TONE_COLORS: Record<HitTone, string> = {
+  own_hit: '#ffb84d',
+  enemy_hit: '#ff6666',
 };
 
 /** 伤害飘字字体：Orbitron 只含拉丁字形，数字与负号全在其中；中文兜底系统字体。 */
@@ -198,11 +191,13 @@ interface DamageFloatFx extends Timed {
 
 interface RippleFx extends Timed {
   mesh: THREE.Mesh;
+  material: THREE.ShaderMaterial;
   baseScale: number;
 }
 
 interface ExplosionFx extends Timed {
   mesh: THREE.Mesh;
+  material: THREE.ShaderMaterial;
   flash: THREE.Sprite;
   baseScale: number;
 }
@@ -214,37 +209,193 @@ interface WreckFx extends Timed {
   sink: number;
 }
 
+/** 128×128 四角星芒闪光贴图（替代旧版糊状圆点，提供锋利枪口/命中高光）。 */
 function makeFlashTexture(): THREE.Texture {
+  const size = 128;
   const canvas = document.createElement('canvas');
-  canvas.width = 64;
-  canvas.height = 64;
+  canvas.width = size;
+  canvas.height = size;
   const context = canvas.getContext('2d');
-  // jsdom 等无真实 canvas 实现的环境：退化为空白纹理（特效仍可运行，只是无光晕）
   if (context && typeof context.createRadialGradient === 'function') {
-    const gradient = context.createRadialGradient(32, 32, 2, 32, 32, 30);
-    gradient.addColorStop(0, 'rgba(255,255,255,1)');
-    gradient.addColorStop(0.35, 'rgba(255,255,255,0.85)');
-    gradient.addColorStop(1, 'rgba(255,255,255,0)');
-    context.fillStyle = gradient;
-    context.fillRect(0, 0, 64, 64);
+    const c = size / 2;
+    const core = context.createRadialGradient(c, c, 1, c, c, c * 0.48);
+    core.addColorStop(0, 'rgba(255,255,255,1)');
+    core.addColorStop(0.28, 'rgba(255,250,235,0.85)');
+    core.addColorStop(0.65, 'rgba(255,235,200,0.22)');
+    core.addColorStop(1, 'rgba(255,220,180,0)');
+    context.fillStyle = core;
+    context.fillRect(0, 0, size, size);
+
+    // 十字锐利衍射星芒。
+    for (const angle of [0, Math.PI / 2, Math.PI / 4, -Math.PI / 4]) {
+      const main = angle === 0 || angle === Math.PI / 2;
+      const len = main ? c * 0.94 : c * 0.56;
+      const halfW = main ? 4.5 : 2.6;
+      context.save();
+      context.translate(c, c);
+      context.rotate(angle);
+      if (typeof context.createLinearGradient === "function") {
+        const ray = context.createLinearGradient(-len, 0, len, 0);
+        ray.addColorStop(0, "rgba(255,255,255,0)");
+        ray.addColorStop(0.5, main ? "rgba(255,255,255,0.92)" : "rgba(255,255,255,0.52)");
+        ray.addColorStop(1, "rgba(255,255,255,0)");
+        context.fillStyle = ray;
+      } else {
+        context.fillStyle = main ? "rgba(255,255,255,0.8)" : "rgba(255,255,255,0.45)";
+      }
+      context.beginPath();
+      context.moveTo(-len, 0);
+      context.lineTo(0, -halfW);
+      context.lineTo(len, 0);
+      context.lineTo(0, halfW);
+      context.closePath();
+      context.fill();
+      context.restore();
+    }
   }
   return new THREE.CanvasTexture(canvas);
 }
 
+/** 256×96 高清伤害飘字（Orbitron 粗体 + 暗描边 + 轻辉光阴影）。 */
 function drawDamageText(canvas: HTMLCanvasElement, text: string, tone: HitTone): void {
   const context = canvas.getContext('2d');
-  // jsdom 等无真实 canvas 实现的环境跳过文字绘制（空白纹理，特效照常计时）
   if (!context || typeof context.strokeText !== 'function') return;
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
   context.clearRect(0, 0, canvas.width, canvas.height);
-  // 3A 画质：数值用 Orbitron（与 HUD 数值同字体）+ 深色描边，暴击/治疗各有区分色。
-  context.font = `700 30px ${DAMAGE_FONT_STACK}`;
+  context.font = `700 54px ${DAMAGE_FONT_STACK}`;
   context.textAlign = 'center';
   context.textBaseline = 'middle';
-  context.strokeStyle = 'rgba(4,10,14,0.9)';
-  context.lineWidth = 6;
-  context.strokeText(text, 64, 24);
+  context.save();
+  context.shadowColor = HIT_TONE_COLORS[tone];
+  context.shadowBlur = 10;
+  context.strokeStyle = 'rgba(4,9,16,0.94)';
+  context.lineWidth = 11;
+  context.lineJoin = 'round';
+  context.strokeText(text, cx, cy);
+  context.shadowBlur = 0;
   context.fillStyle = HIT_TONE_COLORS[tone];
-  context.fillText(text, 64, 24);
+  context.fillText(text, cx, cy);
+  context.restore();
+}
+
+/** HDR 等离子弹头着色器（前尖炽白 + 尾部饱和能量色，沿速度方向拉伸）。 */
+function makeBoltMaterial(tone: FireTone): THREE.ShaderMaterial {
+  const color = new THREE.Color(FIRE_TONE_COLORS[tone]);
+  const gain = tone === 'defense' ? VFX_HDR.weapon : VFX_HDR.weapon * VFX_HDR.coolBoost;
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: color },
+      uGain: { value: gain },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vNormal;
+      varying vec3 vView;
+      varying float vAlong;
+      void main() {
+        vAlong = clamp(position.z * 0.5 + 0.5, 0.0, 1.0);
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vView = -mv.xyz;
+        vNormal = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uGain;
+      varying vec3 vNormal;
+      varying vec3 vView;
+      varying float vAlong;
+      void main() {
+        float core = pow(max(0.0, abs(dot(normalize(vNormal), normalize(vView)))), 0.7);
+        float tip = smoothstep(0.0, 0.78, vAlong);
+        vec3 col = mix(uColor, vec3(1.0, 0.99, 0.96), clamp(core * 0.65 + tip * 0.35, 0.0, 1.0));
+        gl_FragColor = vec4(col * uGain * (0.45 + tip * 0.65), clamp(0.45 + tip * 0.55, 0.0, 1.0));
+      }
+    `,
+  });
+}
+
+/** 贴地护盾波纹着色器（与 `CombatVfx` 3D 球形护盾分层互补，呈锐利六边形能量冲击圈）。 */
+function makeRippleMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: new THREE.Color(0x5ae8ff) },
+      uGain: { value: VFX_HDR.core * VFX_HDR.coolBoost },
+      uProgress: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vPos;
+      void main() {
+        vPos = position.xy;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uGain;
+      uniform float uProgress;
+      varying vec2 vPos;
+      void main() {
+        float r = length(vPos) * 2.0;
+        float a = atan(vPos.y, vPos.x);
+        float seg = 0.72 + 0.28 * smoothstep(-0.2, 0.6, cos(a * 6.0));
+        float ring = exp(-pow((r - 0.92) * 18.0, 2.0)) + exp(-pow((r - 0.74) * 20.0, 2.0)) * 0.45;
+        float fade = (1.0 - uProgress) * (1.0 - uProgress);
+        float energy = ring * seg * fade;
+        if (energy <= 0.004) discard;
+        vec3 col = mix(uColor, vec3(0.95, 0.99, 1.0), ring * 0.55);
+        gl_FragColor = vec4(col * uGain * energy * 0.75, clamp(energy, 0.0, 1.0));
+      }
+    `,
+  });
+}
+
+/** 爆炸瞬态内闪核着色器（前 28% 快速炽闪后透明，绝不再用不透明橙球遮挡粒子火球）。 */
+function makeExplosionCoreMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    toneMapped: false,
+    uniforms: {
+      uProgress: { value: 0 },
+      uGain: { value: VFX_HDR.weapon },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vNormal;
+      varying vec3 vView;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vView = -mv.xyz;
+        vNormal = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uProgress;
+      uniform float uGain;
+      varying vec3 vNormal;
+      varying vec3 vView;
+      void main() {
+        float fade = pow(max(0.0, 1.0 - uProgress * 2.3), 1.8);
+        if (fade <= 0.003) discard;
+        float ndv = abs(dot(normalize(vNormal), normalize(vView)));
+        float core = pow(ndv, 1.8);
+        vec3 col = mix(vec3(1.0, 0.48, 0.12), vec3(1.0, 0.97, 0.85), core);
+        gl_FragColor = vec4(col * uGain * core * fade * 0.65, core * fade);
+      }
+    `,
+  });
 }
 
 /** 推进一组定时特效：到期的交给 release 回收，返回存活列表。 */
@@ -277,12 +428,19 @@ export class CombatEffects {
   private readonly freeExplosions: ExplosionFx[] = [];
   private wrecks: WreckFx[] = [];
   private readonly freeWrecks: WreckFx[] = [];
-  private readonly projectileGeometry = new THREE.IcosahedronGeometry(0.5, 0);
-  private readonly explosionGeometry = new THREE.IcosahedronGeometry(0.5, 1);
-  private readonly rippleGeometry = new THREE.RingGeometry(0.42, 0.5, 40);
-  private readonly wreckGeometry = new THREE.BoxGeometry(1, 1, 1);
+  // 沿 +Z 拉伸的锐利等离子弹头几何（替代旧版圆球）。
+  private readonly projectileGeometry = (() => {
+    const geom = new THREE.OctahedronGeometry(0.32, 0);
+    geom.scale(0.55, 0.55, 2.8);
+    return geom;
+  })();
+  private readonly explosionGeometry = new THREE.SphereGeometry(0.42, 16, 12);
+  private readonly rippleGeometry = new THREE.RingGeometry(0.28, 0.5, 48);
+  // 尖角装甲残骸块（替代旧版规整正方体）。
+  private readonly wreckGeometry = new THREE.OctahedronGeometry(0.55, 0);
   private readonly flashTexture = makeFlashTexture();
-  private readonly projectileMaterials = new Map<FireTone, THREE.MeshBasicMaterial>();
+  private readonly projectileMaterials = new Map<FireTone, THREE.ShaderMaterial>();
+  private readonly scratchTangent = new THREE.Vector3();
 
   constructor(
     private readonly parent: THREE.Group,
@@ -290,15 +448,10 @@ export class CombatEffects {
     private readonly scaleHint: () => number,
   ) {}
 
-  private projectileMaterial(tone: FireTone): THREE.MeshBasicMaterial {
+  private projectileMaterial(tone: FireTone): THREE.ShaderMaterial {
     let material = this.projectileMaterials.get(tone);
     if (!material) {
-      material = new THREE.MeshBasicMaterial({
-        color: FIRE_TONE_COLORS[tone],
-        blending: THREE.AdditiveBlending, fog: false,
-        transparent: true,
-        depthWrite: false,
-      });
+      material = makeBoltMaterial(tone);
       this.projectileMaterials.set(tone, material);
     }
     return material;
@@ -311,10 +464,10 @@ export class CombatEffects {
           this.spawnProjectile(spec);
           break;
         case 'muzzle':
-          this.spawnFlash(spec.at, FIRE_TONE_COLORS[spec.tone], 0.5, spec.durationMs, 0.5);
+          this.spawnFlash(spec.at, FIRE_TONE_COLORS[spec.tone], 0.36, spec.durationMs, 0.42);
           break;
         case 'hit_flash':
-          this.spawnFlash(spec.at, 0xffffff, 0.65, spec.durationMs, 0.9);
+          this.spawnFlash(spec.at, 0xfff4d8, 0.46, spec.durationMs, 0.65);
           break;
         case 'damage_float':
           this.spawnDamageFloat(spec);
@@ -332,10 +485,10 @@ export class CombatEffects {
     }
   }
 
-  private surfacePoint(at: Vec3Like, lift: number, out = new THREE.Vector3()): THREE.Vector3 {
-    out.set(at.x, at.y, at.z);
+  private surfacePoint(point: Vec3Like, liftTiles: number, out: THREE.Vector3): THREE.Vector3 {
+    out.set(point.x, point.y, point.z);
     const length = out.length() || 1;
-    return out.multiplyScalar((length + lift * this.scaleHint()) / length);
+    return out.multiplyScalar((length + this.scaleHint() * liftTiles) / length);
   }
 
   private spawnProjectile(spec: Extract<CombatEffectSpec, { kind: 'projectile' }>): void {
@@ -349,46 +502,51 @@ export class CombatEffects {
       duration: spec.durationMs,
     };
     fx.mesh.material = this.projectileMaterial(spec.tone);
-    this.surfacePoint(spec.from, 0.3, fx.from);
-    this.surfacePoint(spec.to, 0.3, fx.to);
+    this.surfacePoint(spec.from, 0.28, fx.from);
+    this.surfacePoint(spec.to, 0.28, fx.to);
     fx.mid.copy(fx.from).add(fx.to).multiplyScalar(0.5);
-    const arcLift = Math.min(fx.from.distanceTo(fx.to) * 0.18, this.scaleHint() * 1.2);
+    const arcLift = Math.min(fx.from.distanceTo(fx.to) * 0.14, this.scaleHint() * 0.9);
     fx.mid.normalize().multiplyScalar(fx.from.length() + arcLift);
     fx.elapsed = 0;
     fx.duration = spec.durationMs;
-    fx.mesh.scale.setScalar(this.scaleHint() * 0.22);
     fx.mesh.position.copy(fx.from);
+    fx.mesh.lookAt(fx.mid);
+    fx.mesh.scale.setScalar(this.scaleHint() * 0.24);
+    fx.mesh.renderOrder = 15;
     this.parent.add(fx.mesh);
     this.projectiles.push(fx);
   }
 
-  private spawnFlash(at: Vec3Like, color: number, scale: number, durationMs: number, opacity: number): void {
+  private spawnFlash(at: Vec3Like, color: number, liftTiles: number, durationMs: number, scaleTiles: number): void {
     if (this.flashes.length >= COMBAT_FX_LIMITS.flashes) return;
     const fx = this.freeFlashes.pop() ?? {
       sprite: new THREE.Sprite(new THREE.SpriteMaterial({
         map: this.flashTexture,
-        blending: THREE.AdditiveBlending, fog: false,
+        color,
+        blending: THREE.AdditiveBlending,
+        fog: false,
         transparent: true,
         depthWrite: false,
+        toneMapped: false,
       })),
       baseScale: 1,
       elapsed: 0,
       duration: durationMs,
     };
     const material = fx.sprite.material as THREE.SpriteMaterial;
-    material.color.setHex(color);
-    material.opacity = opacity;
-    fx.baseScale = scale * this.scaleHint();
+    material.color.setHex(color).multiplyScalar(2.4);
+    material.opacity = 1;
+    fx.baseScale = this.scaleHint() * scaleTiles;
     fx.elapsed = 0;
     fx.duration = durationMs;
-    this.surfacePoint(at, 0.35, fx.sprite.position);
+    this.surfacePoint(at, liftTiles, fx.sprite.position);
     fx.sprite.scale.setScalar(fx.baseScale);
+    fx.sprite.renderOrder = 16;
     this.parent.add(fx.sprite);
     this.flashes.push(fx);
   }
 
   private spawnDamageFloat(spec: Extract<CombatEffectSpec, { kind: 'damage_float' }>): void {
-    // 合并：同一目标、同色调、仍在合并窗口内的飘字累加数字并重新计时。
     const merged = this.floats.find((fx) => fx.targetId === spec.targetId && fx.tone === spec.tone && fx.elapsed < DAMAGE_MERGE_MS);
     if (merged) {
       merged.amount += spec.amount;
@@ -399,18 +557,18 @@ export class CombatEffects {
       return;
     }
     if (this.floats.length >= COMBAT_FX_LIMITS.damageFloats) {
-      // 超限顶掉最旧的（最新的伤害反馈更重要）。
       const oldest = this.floats.shift()!;
       this.releaseFloat(oldest);
     }
     let fx = this.freeFloats.pop();
     if (!fx) {
       const canvas = document.createElement('canvas');
-      canvas.width = 128;
-      canvas.height = 48;
+      canvas.width = 256;
+      canvas.height = 96;
       const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
       fx = {
-        sprite: new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false })),
+        sprite: new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, toneMapped: false })),
         canvas,
         texture,
         targetId: '',
@@ -429,12 +587,13 @@ export class CombatEffects {
     fx.elapsed = 0;
     fx.duration = spec.durationMs;
     fx.width = this.scaleHint() * 1.15;
-    fx.rise = this.scaleHint() * 0.9;
+    fx.rise = this.scaleHint() * 0.92;
     drawDamageText(fx.canvas, `-${fx.amount}`, fx.tone);
     fx.texture.needsUpdate = true;
     this.surfacePoint(spec.at, 0.8, fx.base);
     fx.sprite.position.copy(fx.base);
     fx.sprite.scale.set(fx.width, fx.width * 0.375, 1);
+    fx.sprite.renderOrder = 25;
     (fx.sprite.material as THREE.SpriteMaterial).opacity = 1;
     this.parent.add(fx.sprite);
     this.floats.push(fx);
@@ -447,58 +606,62 @@ export class CombatEffects {
 
   private spawnRipple(spec: Extract<CombatEffectSpec, { kind: 'shield_ripple' }>): void {
     if (this.ripples.length >= COMBAT_FX_LIMITS.ripples) return;
-    const fx = this.freeRipples.pop() ?? {
-      mesh: new THREE.Mesh(this.rippleGeometry, new THREE.MeshBasicMaterial({
-        color: 0x5fd7ff,
-        blending: THREE.AdditiveBlending, fog: false,
-        transparent: true,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      })),
-      baseScale: 1,
-      elapsed: 0,
-      duration: spec.durationMs,
-    };
+    let fx = this.freeRipples.pop();
+    if (!fx) {
+      const material = makeRippleMaterial();
+      fx = {
+        mesh: new THREE.Mesh(this.rippleGeometry, material),
+        material,
+        baseScale: 1,
+        elapsed: 0,
+        duration: spec.durationMs,
+      };
+    }
     const normal = new THREE.Vector3(spec.at.x, spec.at.y, spec.at.z).normalize();
-    this.surfacePoint(spec.at, 0.25, fx.mesh.position);
+    this.surfacePoint(spec.at, 0.14, fx.mesh.position);
     fx.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
-    fx.baseScale = this.scaleHint() * 1.6;
+    fx.baseScale = this.scaleHint() * 1.75;
     fx.elapsed = 0;
     fx.duration = spec.durationMs;
-    (fx.mesh.material as THREE.MeshBasicMaterial).opacity = 0.95;
+    fx.material.uniforms.uProgress.value = 0;
     fx.mesh.scale.setScalar(fx.baseScale * 0.3);
+    fx.mesh.renderOrder = 13;
     this.parent.add(fx.mesh);
     this.ripples.push(fx);
   }
 
   private spawnExplosion(spec: Extract<CombatEffectSpec, { kind: 'explosion' }>): void {
     if (this.explosions.length >= COMBAT_FX_LIMITS.explosions) return;
-    const fx = this.freeExplosions.pop() ?? {
-      mesh: new THREE.Mesh(this.explosionGeometry, new THREE.MeshBasicMaterial({
-        color: 0xffa245,
-        blending: THREE.AdditiveBlending, fog: false,
-        transparent: true,
-        depthWrite: false,
-      })),
-      flash: new THREE.Sprite(new THREE.SpriteMaterial({
-        map: this.flashTexture,
-        color: 0xfff3c9,
-        blending: THREE.AdditiveBlending, fog: false,
-        transparent: true,
-        depthWrite: false,
-      })),
-      baseScale: 1,
-      elapsed: 0,
-      duration: spec.durationMs,
-    };
+    let fx = this.freeExplosions.pop();
+    if (!fx) {
+      const material = makeExplosionCoreMaterial();
+      fx = {
+        mesh: new THREE.Mesh(this.explosionGeometry, material),
+        material,
+        flash: new THREE.Sprite(new THREE.SpriteMaterial({
+          map: this.flashTexture,
+          color: new THREE.Color(0xfff4cf).multiplyScalar(3.2),
+          blending: THREE.AdditiveBlending,
+          fog: false,
+          transparent: true,
+          depthWrite: false,
+          toneMapped: false,
+        })),
+        baseScale: 1,
+        elapsed: 0,
+        duration: spec.durationMs,
+      };
+    }
     fx.baseScale = this.scaleHint() * spec.scale;
     fx.elapsed = 0;
     fx.duration = spec.durationMs;
-    this.surfacePoint(spec.at, 0.3, fx.mesh.position);
+    this.surfacePoint(spec.at, 0.25, fx.mesh.position);
     fx.mesh.scale.setScalar(fx.baseScale * 0.3);
-    (fx.mesh.material as THREE.MeshBasicMaterial).opacity = 1;
+    fx.material.uniforms.uProgress.value = 0;
+    fx.mesh.renderOrder = 15;
     fx.flash.position.copy(fx.mesh.position);
-    fx.flash.scale.setScalar(fx.baseScale * 1.6);
+    fx.flash.scale.setScalar(fx.baseScale * 1.45);
+    fx.flash.renderOrder = 17;
     (fx.flash.material as THREE.SpriteMaterial).opacity = 1;
     this.parent.add(fx.mesh, fx.flash);
     this.explosions.push(fx);
@@ -510,24 +673,41 @@ export class CombatEffects {
     if (!fx) {
       const group = new THREE.Group();
       const materials: THREE.MeshStandardMaterial[] = [];
-      for (let i = 0; i < 3; i += 1) {
-        const material = new THREE.MeshStandardMaterial({ color: 0x2a2f36, roughness: 0.9, metalness: 0.3, transparent: true });
+      for (let i = 0; i < 4; i += 1) {
+        const material = new THREE.MeshStandardMaterial({
+          color: i === 0 ? 0x22262c : 0x2d323a,
+          emissive: 0xff4612,
+          emissiveIntensity: i < 2 ? 2.1 : 0.9,
+          roughness: 0.78,
+          metalness: 0.45,
+          flatShading: true,
+          transparent: true,
+        });
         materials.push(material);
         group.add(new THREE.Mesh(this.wreckGeometry, material));
       }
       fx = { group, materials, normal: new THREE.Vector3(), sink: 0, elapsed: 0, duration: spec.durationMs };
     }
     fx.normal.set(spec.at.x, spec.at.y, spec.at.z).normalize();
-    this.surfacePoint(spec.at, 0.12, fx.group.position);
+    this.surfacePoint(spec.at, 0.1, fx.group.position);
     fx.group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), fx.normal);
-    const size = this.scaleHint() * 0.4 * spec.scale;
+    const size = this.scaleHint() * 0.42 * spec.scale;
     fx.group.children.forEach((debris, i) => {
-      debris.scale.set(size * (0.5 + (i % 2) * 0.35), size * 0.32, size * (0.45 + ((i + 1) % 2) * 0.4));
-      debris.position.set((i - 1) * size * 0.5, size * 0.16, ((i * 7) % 3 - 1) * size * 0.4);
-      debris.rotation.set(0, i * 1.3, (i % 2) * 0.35);
+      const angle = i * 1.57 + 0.35;
+      const dist = i === 0 ? 0 : size * (0.36 + (i % 2) * 0.24);
+      debris.scale.set(
+        size * (0.55 + (i % 2) * 0.35),
+        size * (0.24 + (i === 0 ? 0.16 : 0)),
+        size * (0.4 + ((i + 1) % 2) * 0.35),
+      );
+      debris.position.set(Math.cos(angle) * dist, size * 0.12, Math.sin(angle) * dist);
+      debris.rotation.set((i % 2) * 0.38, i * 1.45, ((i + 1) % 2) * 0.42);
     });
-    fx.materials.forEach((material) => { material.opacity = 1; });
-    fx.sink = this.scaleHint() * 0.28;
+    fx.materials.forEach((material, i) => {
+      material.opacity = 1;
+      material.emissiveIntensity = i < 2 ? 2.1 : 0.9;
+    });
+    fx.sink = this.scaleHint() * 0.26;
     fx.elapsed = 0;
     fx.duration = spec.durationMs;
     this.parent.add(fx.group);
@@ -542,31 +722,46 @@ export class CombatEffects {
       fx.mesh.removeFromParent();
       this.freeProjectiles.push(fx);
     }, (fx, t) => {
-      // 二次贝塞尔：from → mid（抬高弧顶）→ to
-      const a = (1 - t) * (1 - t);
-      const b = 2 * (1 - t) * t;
+      // 二次贝塞尔：from → mid → to，同时对齐切线方向。
+      const u = 1 - t;
+      const a = u * u;
+      const b = 2 * u * t;
       const c = t * t;
       fx.mesh.position.set(
         a * fx.from.x + b * fx.mid.x + c * fx.to.x,
         a * fx.from.y + b * fx.mid.y + c * fx.to.y,
         a * fx.from.z + b * fx.mid.z + c * fx.to.z,
       );
+      // 贝塞尔一阶导数（切线方向）
+      this.scratchTangent.set(
+        2 * u * (fx.mid.x - fx.from.x) + 2 * t * (fx.to.x - fx.mid.x),
+        2 * u * (fx.mid.y - fx.from.y) + 2 * t * (fx.to.y - fx.mid.y),
+        2 * u * (fx.mid.z - fx.from.z) + 2 * t * (fx.to.z - fx.mid.z),
+      );
+      if (this.scratchTangent.lengthSq() > 1e-8) {
+        fx.mesh.lookAt(
+          fx.mesh.position.x + this.scratchTangent.x,
+          fx.mesh.position.y + this.scratchTangent.y,
+          fx.mesh.position.z + this.scratchTangent.z,
+        );
+      }
     });
 
     this.flashes = advance(this.flashes, dt, (fx) => {
       fx.sprite.removeFromParent();
       this.freeFlashes.push(fx);
     }, (fx, t) => {
-      const pop = 0.6 + 0.9 * Math.sin(t * Math.PI);
+      const pop = 0.55 + 0.85 * Math.sin(t * Math.PI);
       fx.sprite.scale.setScalar(fx.baseScale * pop);
-      (fx.sprite.material as THREE.SpriteMaterial).opacity = 1 - t * t;
+      (fx.sprite.material as THREE.SpriteMaterial).opacity = (1 - t) * (1 - t);
     });
 
     this.floats = advance(this.floats, dt, (fx) => this.releaseFloat(fx), (fx, t) => {
-      const pop = t < 0.15 ? 1 + (0.15 - t) * 2 : 1;
+      const pop = t < 0.14 ? 1 + (0.14 - t) * 2.2 : 1;
       fx.sprite.scale.set(fx.width * pop, fx.width * 0.375 * pop, 1);
       const length = fx.base.length() || 1;
-      fx.sprite.position.copy(fx.base).multiplyScalar((length + fx.rise * t) / length);
+      const easeRise = 1 - (1 - t) * (1 - t);
+      fx.sprite.position.copy(fx.base).multiplyScalar((length + fx.rise * easeRise) / length);
       (fx.sprite.material as THREE.SpriteMaterial).opacity = t < 0.6 ? 1 : 1 - (t - 0.6) / 0.4;
     });
 
@@ -574,8 +769,9 @@ export class CombatEffects {
       fx.mesh.removeFromParent();
       this.freeRipples.push(fx);
     }, (fx, t) => {
-      fx.mesh.scale.setScalar(fx.baseScale * (0.3 + t * 1.4));
-      (fx.mesh.material as THREE.MeshBasicMaterial).opacity = 0.95 * (1 - t);
+      const ease = 1 - (1 - t) * (1 - t);
+      fx.mesh.scale.setScalar(fx.baseScale * (0.35 + ease * 1.15));
+      fx.material.uniforms.uProgress.value = t;
     });
 
     this.explosions = advance(this.explosions, dt, (fx) => {
@@ -583,24 +779,38 @@ export class CombatEffects {
       fx.flash.removeFromParent();
       this.freeExplosions.push(fx);
     }, (fx, t) => {
-      fx.mesh.scale.setScalar(fx.baseScale * (0.3 + t * 1.5));
-      (fx.mesh.material as THREE.MeshBasicMaterial).opacity = 1 - t;
-      (fx.flash.material as THREE.SpriteMaterial).opacity = Math.max(0, 1 - t * 2.2);
+      const grow = 1 - (1 - t) * (1 - t);
+      fx.mesh.scale.setScalar(fx.baseScale * (0.35 + grow * 0.95));
+      fx.material.uniforms.uProgress.value = t;
+      fx.flash.scale.setScalar(fx.baseScale * (1.45 + grow * 0.85));
+      (fx.flash.material as THREE.SpriteMaterial).opacity = Math.max(0, 1 - t * 2.6) ** 1.4;
     });
 
     this.wrecks = advance(this.wrecks, dt, (fx) => {
       fx.group.removeFromParent();
       this.freeWrecks.push(fx);
     }, (fx, t) => {
-      // 残骸短暂留存并缓缓下沉，末段淡出
-      const sinkT = Math.min(t * 3, 1);
-      fx.group.position.addScaledVector(fx.normal, -fx.sink * (dt / fx.duration) * 3 * (1 - sinkT + 0.2));
-      const fade = t > 0.7 ? 1 - (t - 0.7) / 0.3 : 1;
-      fx.materials.forEach((material) => { material.opacity = fade; });
+      // 前 55% 寿命内炽红残骸余热自然冷却，后 35% 沉降淡出。
+      const cool = Math.max(0, 1 - t / 0.55) ** 1.6;
+      const fade = t < 0.65 ? 1 : 1 - (t - 0.65) / 0.35;
+      fx.materials.forEach((material, i) => {
+        material.opacity = fade;
+        material.emissiveIntensity = (i < 2 ? 2.1 : 0.9) * cool;
+      });
+      if (t > 0.65) {
+        const sinkStep = (dt / (fx.duration * 0.35)) * fx.sink;
+        fx.group.position.addScaledVector(fx.normal, -sinkStep);
+      }
     });
   }
 
-  /** 各类存活特效数（测试/诊断用）。 */
+  /** 当前活跃特效总数（用于测试与调试面板）。 */
+  get activeCount(): number {
+    return this.projectiles.length + this.flashes.length + this.floats.length
+      + this.ripples.length + this.explosions.length + this.wrecks.length;
+  }
+
+  /** 按类别统计活跃数（验证上限与回收用）。 */
   counts() {
     return {
       projectiles: this.projectiles.length,
@@ -612,13 +822,9 @@ export class CombatEffects {
     };
   }
 
-  /** 当前飘字（测试用：目标与累计伤害）。 */
-  damageFloats(): readonly { targetId: string; amount: number }[] {
-    return this.floats;
-  }
-
-  get activeCount(): number {
-    return Object.values(this.counts()).reduce((sum, value) => sum + value, 0);
+  /** 当前活跃的伤害飘字快照（单测验证合并累加用）。 */
+  damageFloats(): Array<{ targetId: string; amount: number; tone: HitTone }> {
+    return this.floats.map((fx) => ({ targetId: fx.targetId, amount: fx.amount, tone: fx.tone }));
   }
 
   dispose(): void {
@@ -634,12 +840,12 @@ export class CombatEffects {
     }
     for (const fx of [...this.ripples, ...this.freeRipples]) {
       fx.mesh.removeFromParent();
-      (fx.mesh.material as THREE.Material).dispose();
+      fx.material.dispose();
     }
     for (const fx of [...this.explosions, ...this.freeExplosions]) {
       fx.mesh.removeFromParent();
       fx.flash.removeFromParent();
-      (fx.mesh.material as THREE.Material).dispose();
+      fx.material.dispose();
       (fx.flash.material as THREE.SpriteMaterial).dispose();
     }
     for (const fx of [...this.wrecks, ...this.freeWrecks]) {

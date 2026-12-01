@@ -1,5 +1,5 @@
 /**
- * 镜头震动（3A 画质 vfx 分支）。
+ * 镜头震动（3A 画质 vfx 分支 · Trauma-Squared 噪声升级）。
  *
  * 契约（plan.md 步骤 5）：
  * - 接口 `add(strength 0..1, durationMs)` + `apply(camera) → restore()`；
@@ -7,8 +7,10 @@
  * - 爆炸按距画面中心的距离与规模触发；
  * - freeze / reduced-motion 下无效（`add` 直接返回，`apply` 是空操作）。
  *
- * 相机本体归光照分支：这里只在渲染前平移/微转相机，渲染后立刻还原，
- * 不写相机状态（`camera.position/quaternion` 由场景维护，下一帧照常计算）。
+ * AAA 升级点：
+ * - Trauma² 阻尼包络 + 45ms 初瞬冲击脉冲（impact punch），更有爆炸钝击感；
+ * - 确定性多倍频 1D 平滑值噪声（零 Math.random），取代机械周期正弦晃动；
+ * - 按相机离地高度自动缩放位移幅度（近景不穿模、高空依然有冲击力），无需改调用签名。
  */
 
 import * as THREE from 'three';
@@ -24,10 +26,45 @@ interface ShakeSource {
   seed: number;
 }
 
-/** 最大位移（世界单位）：远景相机高度约 16 格时，0.06 世界单位约等于 0.06 格。 */
-export const SHAKE_TRANSLATION = 0.09;
-/** 最大旋转（弧度）。 */
-export const SHAKE_ROTATION = 0.0035;
+/** 基准最大位移（世界单位）：参考高度约 16 单位；实际随相机离地高度自适应缩放。 */
+export const SHAKE_TRANSLATION = 0.095;
+/** 基准最大旋转（弧度）：含轻微滚转（roll）增强冲击重量感。 */
+export const SHAKE_ROTATION = 0.0042;
+/** 行星参考半径（与 planet-three-scene RADIUS=100 对齐，用于从 camera.position 推导离地高度）。 */
+const PLANET_RADIUS_REF = 100;
+
+function hashInt(n: number): number {
+  let h = Math.imul((n | 0) ^ 0x9e3779b9, 374761393) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  return (((h ^ (h >>> 16)) >>> 0) / 4294967296) * 2 - 1;
+}
+
+/** 确定性 1D 平滑值噪声（[-1, 1]，Hermite 三次插值，无随机）。 */
+export function shakeNoise1D(x: number): number {
+  const i = Math.floor(x);
+  const f = x - i;
+  const u = f * f * (3 - 2 * f);
+  return hashInt(i) * (1 - u) + hashInt(i + 1) * u;
+}
+
+/** 两倍频确定性震动噪声：低频厚重余震 + 高频爆裂碎震。 */
+function shakeFbm(t: number, seed: number): number {
+  const low = shakeNoise1D(t * 14 + seed * 31.7);
+  const high = shakeNoise1D(t * 37 + seed * 97.3 + 11.4);
+  return low * 0.65 + high * 0.35;
+}
+
+/**
+ * 离地高度自适应缩放：从 `camera.position.length()` 推导相机高度，
+ * 让近景（altitude≈3）克制不穿地、战术高度（altitude≈18）干脆有力、高空（altitude≈80）依然可感知。
+ * 退化/测试相机（距离原点远小于球半径）保持 1.0。
+ */
+export function altitudeShakeScale(cameraDistance: number, planetRadius = PLANET_RADIUS_REF): number {
+  if (!Number.isFinite(cameraDistance) || cameraDistance <= planetRadius * 0.5) return 1;
+  const altitude = Math.max(0.6, cameraDistance - planetRadius);
+  // 参考高度 16 处为 1.0；按 sqrt 比例缩放并夹取在 [0.28, 3.6]。
+  return THREE.MathUtils.clamp(Math.sqrt(altitude / 16), 0.28, 3.6);
+}
 
 /**
  * 镜头震动。`enabled()` 由场景提供（freeze / reduced-motion 时为 false）。
@@ -37,6 +74,7 @@ export class CameraShake {
   private seed = 1;
   private readonly offset = new THREE.Vector3();
   private readonly rotation = new THREE.Euler();
+  private readonly shakeQuat = new THREE.Quaternion();
   private savedPosition = new THREE.Vector3();
   private savedQuaternion = new THREE.Quaternion();
   private saved = false;
@@ -51,11 +89,13 @@ export class CameraShake {
     if (this.sources.length >= SHAKE_SOURCES) {
       // 顶掉最弱的（同等时最旧的）。
       let weakest = 0;
-      for (let i = 1; i < this.sources.length; i++) if (this.sources[i].strength < this.sources[weakest].strength) weakest = i;
+      for (let i = 1; i < this.sources.length; i++) {
+        if (this.sources[i].strength < this.sources[weakest].strength) weakest = i;
+      }
       if (this.sources[weakest].strength >= clamped) return;
       this.sources.splice(weakest, 1);
     }
-    this.sources.push({ strength: clamped, duration: durationMs / 1000, elapsed: 0, seed: this.seed++ * 1.618 });
+    this.sources.push({ strength: clamped, duration: durationMs / 1000, elapsed: 0, seed: this.seed++ * 1.6180339 });
   }
 
   /** 推进一帧（秒）。 */
@@ -87,24 +127,38 @@ export class CameraShake {
     this.savedPosition.copy(camera.position);
     this.savedQuaternion.copy(camera.quaternion);
     this.saved = true;
-    const strength = this.intensity;
-    // 确定性抖动：由各源的 seed 与进度合成，不用随机数（冻结下也不会漂）。
+
+    // Trauma² 曲线：大爆炸非线性增强、尾段干净利落。
+    const rawIntensity = this.intensity;
+    const traumaGain = 0.35 * rawIntensity + 0.65 * rawIntensity * rawIntensity;
+    const altScale = altitudeShakeScale(camera.position.length());
+
     let x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0;
     for (const source of this.sources) {
       const t = Math.min(source.elapsed / source.duration, 1);
-      const envelope = (1 - t) * (1 - t) * source.strength;
-      const phase = source.elapsed * 46 + source.seed;
-      x += Math.sin(phase * 1.7) * envelope;
-      y += Math.cos(phase * 2.3) * envelope;
-      z += Math.sin(phase * 0.9 + 1.3) * envelope;
-      rx += Math.sin(phase * 1.1 + 0.4) * envelope;
-      ry += Math.cos(phase * 1.5 + 2.1) * envelope;
-      rz += Math.sin(phase * 2.7 + 3.3) * envelope;
+      const decay = (1 - t) * (1 - t);
+      // 初瞬 45ms 冲击脉冲：让击毁瞬间有「顿一下」的爆炸重量感。
+      const punch = Math.exp(-source.elapsed / 0.028) * 0.55;
+      const envelope = (decay + punch) * source.strength;
+      const et = source.elapsed;
+      const s = source.seed;
+      x += shakeFbm(et, s + 1.1) * envelope;
+      y += shakeFbm(et, s + 2.7) * envelope;
+      z += shakeFbm(et, s + 4.3) * envelope * 0.65;
+      rx += shakeFbm(et, s + 6.1) * envelope;
+      ry += shakeFbm(et, s + 8.3) * envelope;
+      rz += shakeFbm(et, s + 11.7) * envelope * 1.45;
     }
-    this.offset.set(x, y, z).multiplyScalar(SHAKE_TRANSLATION * strength);
-    this.rotation.set(rx * SHAKE_ROTATION * strength, ry * SHAKE_ROTATION * strength, rz * SHAKE_ROTATION * strength);
+
+    // 限制叠加后的单轴位移，保证多爆炸同发时画面仍可读且绝不穿地。
+    const clampAxis = (v: number) => THREE.MathUtils.clamp(v, -1.35, 1.35);
+    const transScale = SHAKE_TRANSLATION * altScale * traumaGain;
+    const rotScale = SHAKE_ROTATION * traumaGain;
+    this.offset.set(clampAxis(x), clampAxis(y), clampAxis(z)).multiplyScalar(transScale);
+    this.rotation.set(clampAxis(rx) * rotScale, clampAxis(ry) * rotScale, clampAxis(rz) * rotScale);
     camera.position.add(this.offset);
-    camera.quaternion.multiply(new THREE.Quaternion().setFromEuler(this.rotation));
+    this.shakeQuat.setFromEuler(this.rotation);
+    camera.quaternion.multiply(this.shakeQuat);
     camera.updateMatrixWorld();
     return () => this.restore(camera);
   }
@@ -127,11 +181,11 @@ export class CameraShake {
 
 /**
  * 爆炸 → 震动强度：规模越大、离画面中心越近越强（屏幕外/背后的爆炸不震）。
- * `distance` 与 `radius` 为世界单位；`falloff` 内满强度、之外线性衰减到 0。
+ * `distance` 与 `radius` 为世界单位；`falloff` 内满强度、之外平方衰减到 0。
  */
 export function shakeFromExplosion(scale: number, distance: number, radius = 18): number {
   if (!(scale > 0) || !(radius > 0)) return 0;
   if (distance >= radius) return 0;
   const proximity = 1 - distance / radius;
-  return Math.min(1, Math.max(0, 0.25 + scale * 0.35) * proximity * proximity);
+  return Math.min(1, Math.max(0, 0.28 + scale * 0.36) * proximity * proximity);
 }

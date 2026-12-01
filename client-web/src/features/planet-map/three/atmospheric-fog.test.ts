@@ -92,4 +92,20 @@ describe('空气透视雾（审查 P2-6 / P2-7 / P2-8）', () => {
     expect(uniforms.density.value).toBe(FOG_TUNING.density);
     expect(standard.userData.swFog).toBe(fog.uniforms);
   });
+
+  it('云影开关与冻结确定性：low 档关闭，balanced/high 按高度同步时间与逆旋转', () => {
+    const fog = new AtmosphericFog('high');
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.3, -0.5, 0.2));
+    fog.setCloudShadows(12.5, 80, q);
+    expect(fog.uniforms.cloudShadowTime.value).toBe(12.5);
+    expect(fog.uniforms.cloudShadowStrength.value).toBeGreaterThan(0.7);
+    // 冻结：传 0 即固定相位。
+    fog.setCloudShadows(0, 7.7, q);
+    expect(fog.uniforms.cloudShadowTime.value).toBe(0);
+    expect(fog.uniforms.cloudShadowStrength.value).toBeCloseTo(0.45, 3);
+    // low / 软渲染：云影强度归零。
+    fog.setQuality('low', false);
+    fog.setCloudShadows(5, 80, q);
+    expect(fog.uniforms.cloudShadowStrength.value).toBe(0);
+  });
 });

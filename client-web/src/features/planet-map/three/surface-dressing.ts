@@ -32,17 +32,28 @@ function hash(x: number, y: number, salt: number) {
   return ((value ^ (value >>> 16)) >>> 0) / 4294967296;
 }
 
-/** 五片锥形叶片组成一簇草；顶点色由实例色调制，风摆用世界位置相位。 */
+/** 六片弧弯双段叶片组成一簇草；根部暗化 AO 接地、叶尖风摆（世界位置相位）。 */
 export function grassGeometry() {
   const vertices: number[] = [];
   const bladeLength: number[] = [];
-  for (let blade = 0; blade < 5; blade++) {
-    const angle = blade * 2.399963;
-    const x = Math.cos(angle) * 0.15, z = Math.sin(angle) * 0.15;
-    const sideX = Math.cos(angle + Math.PI / 2) * 0.075;
-    const sideZ = Math.sin(angle + Math.PI / 2) * 0.075;
-    vertices.push(x - sideX, 0, z - sideZ, x + sideX, 0, z + sideZ, x * 2.8, 0.6 + blade * 0.07, z * 2.8);
-    bladeLength.push(0, 0, 1);
+  for (let blade = 0; blade < 6; blade++) {
+    const angle = blade * 2.399963 + 0.21;
+    const radial = 0.09 + (blade % 3) * 0.05;
+    const x = Math.cos(angle) * radial, z = Math.sin(angle) * radial;
+    const dirX = Math.cos(angle), dirZ = Math.sin(angle);
+    const sideX = -dirZ * 0.068, sideZ = dirX * 0.068;
+    const height = 0.56 + (blade % 4) * 0.085;
+    // 下段（根 → 中段，轻微外展）
+    const midX = x + dirX * 0.12, midY = height * 0.52, midZ = z + dirZ * 0.12;
+    const midSX = sideX * 0.58, midSZ = sideZ * 0.58;
+    // 叶尖（自然弧弯）
+    const tipX = x + dirX * 0.34, tipY = height, tipZ = z + dirZ * 0.34;
+    vertices.push(
+      x - sideX, -0.02, z - sideZ, x + sideX, -0.02, z + sideZ, midX + midSX, midY, midZ + midSZ,
+      x - sideX, -0.02, z - sideZ, midX + midSX, midY, midZ + midSZ, midX - midSX, midY, midZ - midSZ,
+      midX - midSX, midY, midZ - midSZ, midX + midSX, midY, midZ + midSZ, tipX, tipY, tipZ,
+    );
+    bladeLength.push(0, 0, 0.5, 0, 0.5, 0.5, 0.5, 0.5, 1);
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
@@ -51,24 +62,35 @@ export function grassGeometry() {
   return geometry;
 }
 
-/** 草丛材质：双面、alpha 不透明、顶点风摆（uSwTime = 0 时静止，冻结帧逐帧一致）。 */
+/** 草丛材质：双面、根部 AO 接地 + 叶尖暖阳微透、顶点风摆（swTime = 0 时静止，冻结帧逐帧一致）。 */
 export function grassMaterial(time: { value: number }) {
-  const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, metalness: 0, side: THREE.DoubleSide });
+  const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.84, metalness: 0, side: THREE.DoubleSide });
   material.onBeforeCompile = (shader) => {
     shader.uniforms.swTime = time;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float bladeTip;\nuniform float swTime;')
+      .replace('#include <common>', '#include <common>\nattribute float bladeTip;\nvarying float vBladeTip;\nuniform float swTime;')
       .replace('#include <begin_vertex>', /* glsl */`
         #include <begin_vertex>
-        // 世界位置相位 + 顶点高度权重：只弯叶尖，根部不动。
+        vBladeTip = bladeTip;
+        // 世界位置相位 + 顶点高度二次方权重：根部锚死地面，叶尖随风轻摆。
         vec4 swWorld = modelMatrix * instanceMatrix * vec4(position, 1.0);
         float swPhase = swWorld.x * 0.35 + swWorld.z * 0.27;
-        float swSway = sin(swTime * 1.6 + swPhase) * 0.10 + sin(swTime * 2.7 + swPhase * 1.7) * 0.04;
-        transformed.x += swSway * bladeTip;
-        transformed.z += swSway * 0.6 * bladeTip;
+        float swSway = sin(swTime * 1.6 + swPhase) * 0.11 + sin(swTime * 2.7 + swPhase * 1.7) * 0.045;
+        float swBend = bladeTip * bladeTip;
+        transformed.x += swSway * swBend;
+        transformed.z += swSway * 0.6 * swBend;
+      `);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vBladeTip;')
+      .replace('#include <color_fragment>', /* glsl */`
+        #include <color_fragment>
+        // 根部环境遮蔽压暗接地，叶尖略暖提亮模拟薄叶透光感。
+        float swRootAo = mix(0.48, 1.16, pow(clamp(vBladeTip, 0.0, 1.0), 0.72));
+        diffuseColor.rgb *= swRootAo;
+        diffuseColor.rgb += vec3(0.035, 0.045, 0.012) * (vBladeTip * vBladeTip);
       `);
   };
-  material.customProgramCacheKey = () => 'terrain-grass-sway-v1';
+  material.customProgramCacheKey = () => 'terrain-grass-sway-v2';
   return material;
 }
 
@@ -192,14 +214,14 @@ export function createSurfaceDressing({ planet, fog }: PlanetSurfaceData, radius
   const time = options.time ?? { value: 0 };
   const addInstanced = (
     transforms: THREE.Matrix4[], colors: THREE.Color[], geometry: THREE.BufferGeometry,
-    material: THREE.Material, name: string, castShadow: boolean,
+    material: THREE.Material, name: string, castShadow: boolean, receiveShadow = false,
   ) => {
     if (!transforms.length) { return; }
     const mesh = new THREE.InstancedMesh(geometry, material, transforms.length);
     mesh.name = name;
     transforms.forEach((matrix, index) => { mesh.setMatrixAt(index, matrix); mesh.setColorAt(index, colors[index] ?? new THREE.Color(1, 1, 1)); });
     mesh.castShadow = castShadow;
-    mesh.receiveShadow = false;
+    mesh.receiveShadow = receiveShadow;
     mesh.computeBoundingSphere();
     mesh.raycast = () => {};
     group.add(mesh);
@@ -213,19 +235,21 @@ export function createSurfaceDressing({ planet, fog }: PlanetSurfaceData, radius
       const asset = rockAssets[index];
       const subset = rocks.transforms.filter((_, i) => (i % rockAssets.length) === index);
       const subsetColors = rockColors.filter((_, i) => (i % rockAssets.length) === index);
-      addInstanced(subset, subsetColors, asset.geometry, asset.material, `scanned-rocks-${index}`, true);
+      addInstanced(subset, subsetColors, asset.geometry, asset.material, `scanned-rocks-${index}`, true, true);
     }
   } else if (rocks.transforms.length) {
-    addInstanced(rocks.transforms, rockColors, new THREE.DodecahedronGeometry(1, 0), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.98, metalness: 0, flatShading: true }), 'weathered-stones', true);
+    addInstanced(rocks.transforms, rockColors, new THREE.DodecahedronGeometry(1, 0), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86, metalness: 0.04, flatShading: true }), 'weathered-stones', true, true);
   }
   if (pebbles.transforms.length) {
-    // 冰原：用扁平碎冰（低多面体，顶点色偏冷白/淡蓝）；温带：普通卵石。
+    // 冰原：棱角晶状碎冰（高光冷蓝）；温带：低平风化卵石。
+    const pebbleGeom = ice ? new THREE.CylinderGeometry(0.16, 0.72, 1.35, 5) : new THREE.IcosahedronGeometry(1, 0);
+    if (ice) pebbleGeom.translate(0, 0.48, 0);
     addInstanced(pebbles.transforms, ice
-      ? pebbleColors.map((_, index) => new THREE.Color('#cfe4ea').lerp(new THREE.Color('#8fb6c4'), ((index * 0.61803398875) % 1) * 0.8))
+      ? pebbleColors.map((_, index) => new THREE.Color('#d8f0fa').lerp(new THREE.Color('#7db4cc'), ((index * 0.61803398875) % 1) * 0.85))
       : pebbleColors,
-      new THREE.IcosahedronGeometry(1, 0),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: ice ? 0.32 : 0.96, metalness: ice ? 0.05 : 0, flatShading: true }),
-      ice ? 'ice-shards' : 'surface-pebbles', false);
+      pebbleGeom,
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: ice ? 0.20 : 0.88, metalness: ice ? 0.14 : 0.03, flatShading: true }),
+      ice ? 'ice-shards' : 'surface-pebbles', false, false);
   }
   const relief = createTerrainRelief({ planet, fog }, radius);
   if (relief) group.add(relief);

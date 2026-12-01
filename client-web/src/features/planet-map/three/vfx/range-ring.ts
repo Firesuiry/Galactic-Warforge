@@ -1,12 +1,10 @@
 /**
- * 范围圈重画（3A 画质 vfx 分支）：补给光环 / 射程圈统一为
- * 「≤ .06 格宽虚线环（沿圆周缓慢流动，freeze 定格）+ 内部极淡径向渐变（中心 0 → 边缘 .05）」。
+ * 范围圈重画（3A 画质 vfx 分支 · 全息雷达扫描盘 + HDR 虚线环升级）。
  *
- * 旧补给光环是一条很粗的实心薄荷绿环（半宽 ≈ .32 格、不透明 .85 × 呼吸），抢画面；
- * 这里改成细虚线 + 极淡填充，运行/停机颜色语义不变（运行薄荷绿、停机暗红）。
- *
- * 虚线「流动」不重建几何：`setFlow(phase)` 把环整体绕自身轴旋转一个小于一个 dash 周期的
- * 角度——视觉上虚线沿圆周缓慢滑动，冻结时相位固定。
+ * 补给光环 / 射程圈统一为：
+ * - ≤ 0.06 格宽的 HDR 微发光虚线环（沿圆周缓慢流动，freeze 定格）；
+ * - 内部全息雷达渐变盘（边缘菲涅尔亮边 + 50%/75% 精密同心刻度 + 柔和旋转雷达扫描扇面，
+ *   停机态关闭扫描扇面，freeze 定格在确定性相位）。
  */
 
 import * as THREE from 'three';
@@ -28,12 +26,12 @@ export const DASH_RING = {
   flow: 0.06,
 } as const;
 
+/** 雷达扫描速度（弧度/秒）；freeze 下定格在固定角。 */
+export const RADAR_SWEEP_SPEED = 0.72;
+export const RADAR_FROZEN_ANGLE = 0.85;
+
 /**
  * 虚线环几何（贴球面）：按弧长把环切成「dash + gap」的周期，每段虚线单独一条细带。
- *
- * 采样密度由**虚线段数**决定（每段至少 5 个点），不能固定 128 点：
- * 30 格半径的环周长约 188 格、周期 0.68 格 → 277 段虚线，128 个采样点连一段都放不下。
- * 参数用「圆心 + 东/南基底 + 角半径」的规范系（圆心 +Z、东 +X、南 −Y），与 `circleQuaternion` 一致。
  */
 export function dashedRingGeometry(
   center: THREE.Vector3, east: THREE.Vector3, south: THREE.Vector3, angle: number,
@@ -62,7 +60,6 @@ export function dashedRingGeometry(
     const ribbon = ribbonGeometry(segment, radius, halfWidth);
     const array = ribbon.getAttribute('position') as THREE.BufferAttribute;
     for (let i = 0; i < array.count; i++) positions.push(array.getX(i), array.getY(i), array.getZ(i));
-    // 开放段：每对相邻点一个四边形（ribbonGeometry 的索引按闭合环写，这里重建）。
     for (let i = 0; i < segment.length - 1; i++) {
       const a = base + i * 2, b = base + (i + 1) * 2;
       indices.push(a, a + 1, b, b, a + 1, b + 1);
@@ -76,29 +73,37 @@ export function dashedRingGeometry(
   return geometry;
 }
 
-/** 径向渐变盘：中心 alpha 0 → 边缘 `edgeAlpha`（顶点色）。 */
+/** 径向渐变盘：中心 alpha 0 → 边缘 `edgeAlpha`，同时写入极坐标 UV 供雷达扫描着色器使用。 */
 export function radialDiscGeometry(loop: THREE.Vector3[], center: THREE.Vector3, radius: number, edgeAlpha: number): THREE.BufferGeometry {
   const positions: number[] = [];
   const colors: number[] = [];
+  const uvs: number[] = [];
   positions.push(...center.clone().setLength(radius).toArray());
   colors.push(1, 1, 1, 0);
-  loop.forEach((normal) => {
+  uvs.push(0, 0);
+  const count = loop.length;
+  loop.forEach((normal, i) => {
+    const a = (i / Math.max(1, count)) * Math.PI * 2;
     positions.push(...normal.clone().setLength(radius).toArray());
     colors.push(1, 1, 1, edgeAlpha);
+    uvs.push(Math.cos(a), Math.sin(a));
   });
   const indices: number[] = [];
-  for (let i = 0; i < loop.length; i++) indices.push(0, i + 1, ((i + 1) % loop.length) + 1);
+  for (let i = 0; i < count; i++) indices.push(0, i + 1, ((i + 1) % count) + 1);
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geometry.setIndex(indices);
   return geometry;
 }
 
 export function createDashRingMaterial(color: string, opacity: number = DASH_RING.opacity): THREE.MeshBasicMaterial {
+  // 适度提升线性亮度（~1.35×）使细虚线环在强日照与深色地表上都具有清脆的全息辉光边缘。
+  const boosted = new THREE.Color(color).multiplyScalar(1.35);
   return new THREE.MeshBasicMaterial({
-    color, transparent: true, opacity, depthWrite: false,
-    side: THREE.DoubleSide, toneMapped: false,
+    color: boosted, transparent: true, opacity, depthWrite: false,
+    blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false,
   });
 }
 
@@ -106,6 +111,61 @@ export function createRadialFillMaterial(color: string): THREE.MeshBasicMaterial
   return new THREE.MeshBasicMaterial({
     color, transparent: true, opacity: 1, depthWrite: false,
     side: THREE.DoubleSide, vertexColors: true, toneMapped: false,
+  });
+}
+
+/**
+ * 全息雷达渐变盘着色器：柔和指数边缘提亮 + 同心 50%/75% 战术刻度 + 旋转雷达扫描扇面。
+ * 保持极低中心填充，绝不遮挡地形与建筑可读性。
+ */
+export function createRadarFillMaterial(color: string, edgeAlpha: number = DASH_RING.fillEdge, sweepStrength = 1): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: new THREE.Color(color).multiplyScalar(1.28) },
+      uEdgeAlpha: { value: edgeAlpha },
+      uSweepAngle: { value: RADAR_FROZEN_ANGLE },
+      uSweepStrength: { value: sweepStrength },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vPolar;
+      void main() {
+        vPolar = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uEdgeAlpha;
+      uniform float uSweepAngle;
+      uniform float uSweepStrength;
+      varying vec2 vPolar;
+
+      void main() {
+        float r = length(vPolar);
+        if (r > 1.0) discard;
+        // 指数渐变外缘 + 紧贴外圈的细亮晕。
+        float grad = pow(r, 2.2) * uEdgeAlpha;
+        float rimGlow = exp(-pow((r - 0.985) * 32.0, 2.0)) * (uEdgeAlpha * 2.2);
+        // 50% / 75% 极克制的战术距离刻度圈。
+        float tick50 = exp(-pow((r - 0.5) * 95.0, 2.0)) * (uEdgeAlpha * 0.55);
+        float tick75 = exp(-pow((r - 0.75) * 95.0, 2.0)) * (uEdgeAlpha * 0.55);
+        // 柔和旋转雷达扫描尾迹（顺时针衰减扇面）。
+        float angle = atan(vPolar.y, vPolar.x);
+        float delta = mod(uSweepAngle - angle + 6.2831853, 6.2831853);
+        float wedge = exp(-delta * 2.6) * smoothstep(0.08, 0.25, r) * (uEdgeAlpha * 1.65) * uSweepStrength;
+        float leadLine = exp(-delta * 42.0) * smoothstep(0.12, 0.25, r) * (uEdgeAlpha * 2.1) * uSweepStrength;
+
+        float alpha = grad + rimGlow + tick50 + tick75 + wedge + leadLine;
+        if (alpha <= 0.002) discard;
+        vec3 col = mix(uColor, vec3(0.95, 1.0, 1.0), clamp(leadLine * 3.5 + rimGlow * 2.0, 0.0, 0.6));
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.42));
+      }
+    `,
   });
 }
 
@@ -119,4 +179,9 @@ export const SUPPLY_AURA_COLORS = {
 /** 虚线流动相位（0..1，冻结时由调用方给固定值）。 */
 export function dashFlowPhase(seconds: number, frozen: boolean): number {
   return frozen ? 0.25 : (seconds * DASH_RING.flow) % 1;
+}
+
+/** 雷达扫描角度（弧度，冻结时定格在确定性角度）。 */
+export function radarSweepAngle(seconds: number, frozen: boolean): number {
+  return frozen ? RADAR_FROZEN_ANGLE : (seconds * RADAR_SWEEP_SPEED) % (Math.PI * 2);
 }

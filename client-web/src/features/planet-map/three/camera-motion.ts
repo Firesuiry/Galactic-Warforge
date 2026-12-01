@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 /**
- * 镜头手感（第 23 轮 3A §9）：**只服务用户输入路径**的阻尼与补间。
+ * 镜头手感（第 23 轮 3A §9 + AAA 阻尼扩展）：**只服务用户输入路径**的阻尼与补间。
  *
  * 测试钩子（`focus/setTilt/zoom/setAltitude/orbit/rotateView`）与夹具/深链仍走立即生效的
  * 场景方法——截图与 e2e 依赖「调用后状态立刻是目标值」。这里的补间只由 UI 路径调用
@@ -16,6 +16,8 @@ import * as THREE from 'three';
 export const EASING = {
   /** 滚轮缩放：快出慢收。 */
   outCubic: (t: number) => 1 - (1 - t) ** 3,
+  /** 连续滚轮重定目标：更丝滑的尾部阻尼。 */
+  outQuart: (t: number) => 1 - (1 - t) ** 4,
   /** 全球 ↔ 地面：两头慢、中间快。 */
   inOutCubic: (t: number) => (t < .5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2),
 };
@@ -26,7 +28,40 @@ export const MOTION = {
   view: 600,
   /** 惯性的指数衰减时间常数（秒）：300ms 后残余 < 5%。 */
   inertiaTau: 0.1,
+  /** 近地俯仰曲线参数（格高阈值与最大俯仰增量，保证电影感近景同时不遮挡地面操作）。 */
+  pitchCurveStartTiles: 22,
+  pitchCurveEndTiles: 3.5,
+  pitchCurveBoost: 0.24,
+  pitchCurveMax: 1.02,
 };
+
+/** 帧率无关指数阻尼插值（dt 秒，lambda 为响应速率 1/s）。 */
+export function dampValue(current: number, target: number, lambda: number, dt: number): number {
+  if (!(dt > 0) || !(lambda > 0)) return current;
+  return current + (target - current) * (1 - Math.exp(-lambda * dt));
+}
+
+/**
+ * 近地俯仰曲线：战术高度（≥ 22 格）保持 `baseTilt` 不变；
+ * 缩放靠近地表（22 → 3.5 格）时平滑压低仰角（增大 tilt，最高 `maxTilt`），
+ * 获得类似 DSP / Homeworld 的低角景深与地平线构图。纯函数、确定性。
+ */
+export function cinematicTiltForAltitude(
+  altitude: number,
+  baseTilt: number,
+  tileScale: number,
+  maxTilt = MOTION.pitchCurveMax,
+): number {
+  const safeBase = THREE.MathUtils.clamp(Number.isFinite(baseTilt) ? baseTilt : 0.65, 0, maxTilt);
+  if (!(tileScale > 0) || !Number.isFinite(altitude)) return safeBase;
+  const hi = tileScale * MOTION.pitchCurveStartTiles;
+  const lo = tileScale * MOTION.pitchCurveEndTiles;
+  if (altitude >= hi) return safeBase;
+  const raw = THREE.MathUtils.clamp((hi - altitude) / Math.max(hi - lo, 1e-4), 0, 1);
+  const smooth = raw * raw * (3 - 2 * raw);
+  const ceiling = Math.min(maxTilt, Math.max(safeBase, safeBase + MOTION.pitchCurveBoost));
+  return safeBase + (ceiling - safeBase) * smooth;
+}
 
 /** 本帧要写回的镜头字段（只含本帧被运动驱动的字段）。 */
 export interface MotionOutput {
@@ -70,6 +105,11 @@ export class CameraMotion {
     return Boolean(this.altitude || this.tilt || this.rotation || this.inertia);
   }
 
+  /** 当前正在逼近的目标高度（无补间时返回 null）。 */
+  get pendingAltitudeTarget(): number | null {
+    return this.altitude ? this.altitude.to : null;
+  }
+
   /** 绝对高度的补间（滚轮 / 缩放按钮）。 */
   tweenAltitude(from: number, to: number, now: number, duration = MOTION.wheel, ease = EASING.outCubic): void {
     if (Math.abs(to - from) < 1e-6) {
@@ -79,7 +119,29 @@ export class CameraMotion {
     this.altitude = { from, to, start: now, duration, ease };
   }
 
-  /** 俯仰补间（缩放跨过地面/全球阈值时，视线抬起/放下与高度一起走）。 */
+  /**
+   * 累积式滚轮缩放重定目标：在已有高度补间未结束时，基于 `pendingAltitudeTarget`
+   * 乘倍率累积新目标（而非丢弃剩余行程），让快速连续滚轮手感顺滑连贯。
+   * 返回夹取后的最终目标高度，供场景侧同步计算 groundView 与俯仰补间。
+   */
+  retargetAltitude(
+    currentAltitude: number,
+    factor: number,
+    minAltitude: number,
+    maxAltitude: number,
+    now: number,
+    duration = MOTION.wheel,
+  ): number {
+    const base = this.altitude ? this.altitude.to : currentAltitude;
+    const target = THREE.MathUtils.clamp(base / factor, minAltitude, maxAltitude);
+    this.inertia = null;
+    this.rotation = null;
+    this.groundView = null;
+    this.tweenAltitude(currentAltitude, target, now, duration, EASING.outQuart);
+    return target;
+  }
+
+  /** 俯仰补间（缩放跨过地面/全球阈值或近地俯仰曲线时，视线抬起/放下与高度一起走）。 */
   tweenTilt(from: number, to: number, now: number, duration = MOTION.wheel, ease = EASING.outCubic): void {
     if (Math.abs(to - from) < 1e-6) {
       this.tilt = null;

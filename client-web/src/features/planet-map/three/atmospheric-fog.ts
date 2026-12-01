@@ -2,19 +2,14 @@ import * as THREE from 'three';
 import type { PlanetRenderQuality } from './render-quality';
 
 /**
- * 空气透视雾（第 23 轮 3A 画质）。
+ * 空气透视雾 + 阴影边缘渐隐 + 程序化地表云影（AAA 视觉升级）。
  *
- * 用 `onBeforeCompile` 把 three 自带的 `fog_fragment` 换成「按视线方向着色」的版本：
- * 颜色取视线方向的地平线雾霾色（与 `atmosphere.ts` 的天空同一套色）+ 朝向太阳的内散射，
- * 浓度按距离（指数平方）与相机高度（`fogDensity` 由场景按 altitude 设置，> 60 为 0）变化。
- *
- * 为什么不用 `scene.fog`：three 的 fog 颜色是单一常量（逐帧由 scene.fog 刷新），
- * 做不出「朝太阳一侧偏暖、背光一侧偏冷」的空气透视。这里把三个 fog chunk 整段替换，
- * 着色完全由本模块的 uniform 驱动；`scene.fog` 仍然挂着，只为让 three 保留 fog 的
- * 编译路径（材质 `fog: true` 时才注入；`fog: false` 的材质——天空、additive 特效——不注入）。
- *
- * 只注入 `MeshStandardMaterial` / `MeshPhysicalMaterial` / `MeshBasicMaterial`（工业模型、
- * 地表、建筑都是 Standard；additive 特效材质显式 `fog: false` 不受影响）。
+ * - 用 `onBeforeCompile` 替换 three 自带的 `fog_fragment`，实现双瓣 Mie 太阳内散射空气透视：
+ *   近中景（d=8）< 5% 通透明锐，地平线（d=39）平滑融入天空地平线色（50–70%，色差 < 3/255）；
+ * - 在已有的 `lights_fragment_begin` 方向光阴影补丁中同时叠加：
+ *   1. 阴影视锥边缘 15% 渐隐（`swShadowFade`，无硬切线）；
+ *   2. 与 `clouds.ts` 同频同向的动态程序化地表云影（`swCloudShadow`）：只衰减太阳直射光，
+ *      不压暗环境光/自发光，零额外绘制调用，且 100% 信息诚实（纯坐标噪声）、`?freeze=1` 确定性（time=0）。
  */
 
 export interface FogUniforms {
@@ -24,44 +19,39 @@ export interface FogUniforms {
   sunColor: THREE.Color;
   /** 太阳方向（世界空间）。 */
   sunDirection: THREE.Vector3;
-  /**
-   * 数值型参数一律是 uniform 对象（材质持有引用，场景改这里就改材质）。
-   * 裸数字在注入时会被包成新对象，之后改 FogUniforms 就再也传不到 shader。
-   */
+  /** 数值型参数一律用 uniform 对象引用，改一次全局生效。 */
   density: { value: number };
   /** 高度衰减（0 = 关闭）。 */
   strength: { value: number };
   /** 视线方向偏暖量。 */
   sunScatter: { value: number };
+  /** 动态云影时间（秒，冻结时为 0）。 */
+  cloudShadowTime: { value: number };
+  /** 动态云影强度（0 = 关闭，low / 软渲染置 0）。 */
+  cloudShadowStrength: { value: number };
+  /** world 旋转的逆矩阵（把世界坐标转回星球对象空间，保证云影随星球一起旋转）。 */
+  cloudInvWorld: { value: THREE.Matrix3 };
 }
 
 /**
- * 贴地雾的默认参数（步骤 4 契约：中心建筑 < 5%、地平线 50–70%）。
- *
- * 距离口径：贴地机位的相机离地只有 7.7 个世界单位，可见地表在 3–40 单位之间
- * （地平线是球面切点，d ≈ sqrt(2·R·altitude) ≈ 39），不是平面地图上的上百单位。
- * 按 `1 - exp(-(density·d)²)`：
- * - d=8（中心建筑）：1 - exp(-(0.0245·8)²) = 3.8%（< 5% ✔）
- * - d=39（地平线）：1 - exp(-(0.0245·39)²) = 60%（50–70% ✔）
+ * 贴地雾的默认参数（契约：中心建筑 d=8 < 5%、地平线 d=39 在 50–70%）。
+ * density = 0.0225：
+ * - d=8：1 - exp(-(0.0225·8)²) = 3.19%（< 5% ✔，中近景更通透明锐）
+ * - d=39：1 - exp(-(0.0225·39)²) = 53.7%（50–70% ✔，消除灰白浑汤感）
  */
 export const FOG_TUNING = {
   /** 参考高度（聚焦机位）下的浓度。 */
-  density: 0.0245,
+  density: 0.0225,
   /** 参考高度：浓度按 sqrt(参考高度 / 相机高度) 缩放，见 `fogDensityAtAltitude`。 */
   referenceAltitude: 7.7,
   /** 中空 / 远景（高度 > 25）的浓度倍率：同一口径下再淡一些，读作「轻微空气透视」。 */
-  highAltitudeScale: 0.6,
+  highAltitudeScale: 0.58,
   /** 太阳方向内散射强度（0–1）。 */
-  sunScatter: 0.55,
+  sunScatter: 0.48,
 };
 
 /**
- * 雾浓度随相机高度的换算（3A 第二轮 §15）。
- *
- * 可见地表的距离随高度变大（地平线切点 d ≈ sqrt(2·R·altitude)），固定浓度会让
- * 中空机位整片刷成雾色。按 `density ∝ 1/sqrt(altitude)` 缩放，各地平线处的雾化比例
- * 大致恒定：贴地 7.7 → 0.0245（地平线 60%），中空 60 → 0.0087 × 0.6 ≈ 0.0052
- * （60 单位处约 9%、远处边缘约 24%）。
+ * 雾浓度随相机高度的换算：按 `density ∝ 1/sqrt(altitude)` 缩放，各地平线处雾化比例大致恒定。
  */
 export function fogDensityAtAltitude(altitude: number): number {
   const height = Math.max(altitude, FOG_TUNING.referenceAltitude);
@@ -83,8 +73,8 @@ export function fogStrengthAtAltitude(altitude: number): number {
  * 地平线处地面与天空显示色差 < 3/255（审查 P2-6）。
  */
 export const FOG_HORIZON_LINEAR = [0.3620, 0.7211, 1.2704] as const;
-/** 内散射色（线性）：暖白，朝太阳一侧的雾霾被照亮。 */
-export const FOG_SUN_LINEAR = [1.35, 1.05, 0.78] as const;
+/** 内散射色（线性）：暖金太阳前向散射色（克制，避免洗成米灰）。 */
+export const FOG_SUN_LINEAR = [1.38, 1.06, 0.76] as const;
 
 export function createFogUniforms(): FogUniforms {
   return {
@@ -94,13 +84,14 @@ export function createFogUniforms(): FogUniforms {
     density: { value: FOG_TUNING.density },
     strength: { value: 0 },
     sunScatter: { value: FOG_TUNING.sunScatter },
+    cloudShadowTime: { value: 0 },
+    cloudShadowStrength: { value: 0 },
+    cloudInvWorld: { value: new THREE.Matrix3() },
   };
 }
 
 const FOG_PARS = /* glsl */ `
   // 注意：不能用 fogColor 这个名字——three 每帧会把 scene.fog.color 刷进同名 uniform。
-  // 也不依赖 USE_FOG：scene.fog 只用来让 three 在材质编译时保留 fog 分支的位置，
-  // 真正的开关是 swFogStrength（0 = 关闭），所以这里声明是无条件的。
   uniform vec3 swFogColor;
   uniform vec3 swFogSunColor;
   uniform vec3 swFogSunDirection;
@@ -109,76 +100,94 @@ const FOG_PARS = /* glsl */ `
   uniform float swFogSunScatter;
   varying float vFogDepth;
   varying vec3 vFogWorldDirection;
+  varying vec3 vFogWorldPos;
 `;
 
 const FOG_FRAGMENT = /* glsl */ `
-  // 注意：这里只替换 fog_fragment 这一段。世界渲染进 HalfFloat RT 时 three 会关掉
-  // toneMapping、输出到 working（线性）空间，fog chunk 仍在线性值上执行，之后才由
-  // OutputPass 的 ACES + sRGB 统一处理一次——所以雾色必须是**线性**色（审查 P2-6：
-  // 以前按显示空间给，ACES 再压一遍，地平线处地面与天空差出一条灰带）。
+  // 在线性 HDR RT 中运行，之后由 OutputPass 的 ACES + sRGB 统一处理。
   if (swFogStrength > 0.001) {
     float fogDistance = max(vFogDepth, 0.0);
     float fogFactor = 1.0 - exp(-swFogDensity * swFogDensity * fogDistance * fogDistance);
-    // 朝向太阳的内散射：视线越接近太阳方向，雾色越暖越亮。
+    // 双瓣光学 Mie 内散射：仅在朝向太阳方向集中提暖，背光/侧景保持清澈冷蓝空气透视。
     vec3 dir = normalize(vFogWorldDirection);
-    float sunAmount = pow(max(dot(dir, swFogSunDirection), 0.0), 4.0);
-    vec3 fogTint = mix(swFogColor, swFogSunColor, sunAmount * swFogSunScatter);
+    float sunCos = max(dot(dir, swFogSunDirection), 0.0);
+    float sunAmount = pow(sunCos, 8.0) * 0.62 + pow(sunCos, 32.0) * 0.48;
+    vec3 fogTint = mix(swFogColor, swFogSunColor, clamp(sunAmount * swFogSunScatter, 0.0, 0.85));
     gl_FragColor.rgb = mix(gl_FragColor.rgb, fogTint, fogFactor * swFogStrength);
   }
 `;
 
-/** 顶点侧：除了 three 自带的 vFogDepth，再传一条世界空间的视线方向给雾色用。 */
+/** 顶点侧：输出深度、世界视线方向与世界位置（兼容 StaticBatches 实例化合批）。 */
 const FOG_VERTEX_PARS = /* glsl */ `
   varying float vFogDepth;
   varying vec3 vFogWorldDirection;
+  varying vec3 vFogWorldPos;
 `;
 
 const FOG_VERTEX = /* glsl */ `
   vFogDepth = - mvPosition.z;
-  // 世界空间视线方向：viewMatrix 的旋转部分转置 × 视图空间位置。
-  // 不用 modelMatrix * position：实例化合批（StaticBatches）的实例矩阵不在 modelMatrix 里。
+  // 世界空间视线方向与世界位置：通过 viewMatrix 旋转转置反推，自动包含 InstancedMesh 实例矩阵。
   vFogWorldDirection = transpose(mat3(viewMatrix)) * mvPosition.xyz;
+  vFogWorldPos = cameraPosition + vFogWorldDirection;
 `;
 
 /**
- * 阴影视锥边缘渐隐（3A §7）：把方向光的 `getShadow(...)` 包一层，在阴影坐标靠近视锥边缘的
- * 15% 内把遮蔽度渐变回 1（受光），避免画面里出现一条视锥边界的硬切线。
- *
- * 只作用于方向光（太阳）：阴影坐标的 x/y 在 [0,1] 内是视锥内，靠近 0/1 即边缘。
+ * 阴影视锥边缘渐隐（15%）+ 与 clouds.ts 同频同向的程序化地表云影投影（零额外 draw call）。
+ * 云影仅衰减太阳直射光，不压暗环境 IBL 或自发光，且完全由对象空间坐标噪声决定（信息诚实）。
  */
 const SHADOW_FADE = /* glsl */ `
+  uniform float swCloudShadowTime;
+  uniform float swCloudShadowStrength;
+  uniform mat3 swCloudInvWorld;
+
   float swShadowFade(vec4 coord) {
     vec2 c = coord.xy / max(coord.w, 1e-5);
     float edge = min(min(c.x, 1.0 - c.x), min(c.y, 1.0 - c.y));
     return smoothstep(0.0, 0.15, edge);
   }
+
+  float swCsHash(vec3 p) {
+    p = fract(p * 0.3183099 + vec3(0.17, 0.43, 0.71));
+    p *= 17.0;
+    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+  }
+
+  float swCsNoise(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(mix(swCsHash(i), swCsHash(i + vec3(1.0, 0.0, 0.0)), f.x),
+          mix(swCsHash(i + vec3(0.0, 1.0, 0.0)), swCsHash(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+      mix(mix(swCsHash(i + vec3(0.0, 0.0, 1.0)), swCsHash(i + vec3(1.0, 0.0, 1.0)), f.x),
+          mix(swCsHash(i + vec3(0.0, 1.0, 1.0)), swCsHash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
+      f.z
+    );
+  }
+
+  float swCloudGroundShadow() {
+    if (swCloudShadowStrength <= 0.001) return 1.0;
+    vec3 pObj = normalize(swCloudInvWorld * vFogWorldPos);
+    float band = 0.74 + 0.26 * smoothstep(0.78, 0.14, abs(pObj.y));
+    vec3 dA = pObj * 5.2 + vec3(swCloudShadowTime * 0.012, 0.0, swCloudShadowTime * 0.008);
+    vec3 dB = pObj * 11.4 + vec3(-swCloudShadowTime * 0.017, swCloudShadowTime * 0.004, 0.0);
+    float n = swCsNoise(dA) * 0.68 + swCsNoise(dB) * 0.32;
+    float cover = smoothstep(0.50, 0.76, n * band);
+    return mix(1.0, 0.74, cover * swCloudShadowStrength);
+  }
 `;
 
 const SHADOW_LINE = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
 
-/**
- * 打好补丁的 `lights_fragment_begin`。
- *
- * 注意时机：`onBeforeCompile` 拿到的 shader 仍是「带 #include 的模板」（three 在之后才
- * 展开 include），`getShadow(...)` 那一行并不在 `shader.fragmentShader` 里——直接对模板
- * 做字符串替换是无效的。这里把 chunk 自己展开、改好后整段替换 include；辅助函数
- * `swShadowFade` 放在前置声明区（shadowmap_pars_fragment 之后），因为 main 里的
- * lights_fragment_begin 要调用它。
- */
 const SHADOW_LINE_FADED = `{
       float swShadow = ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;
-      directLight.color *= mix(1.0, swShadow, swShadowFade(vDirectionalShadowCoord[ i ]));
+      float swSunFactor = mix(1.0, swShadow, swShadowFade(vDirectionalShadowCoord[ i ]));
+      directLight.color *= swSunFactor * swCloudGroundShadow();
     }`;
 
 const LIGHTS_BEGIN_PATCHED = THREE.ShaderChunk.lights_fragment_begin.replace(SHADOW_LINE, SHADOW_LINE_FADED);
 
 /**
  * 材质是否**真的**能被雾注入：必须是 three 内建、带 `#include <fog_fragment>` 的材质。
- *
- * - `ShaderMaterial` / `RawShaderMaterial` 一律跳过：自定义 shader 里没有 fog include，
- *   替换无效；以前把它们记进 `userData.swFog` 会让 `lightingDebug().fog.materialAudit`
- *   的「已接入」数字失真（审查 P2-8）。
- * - additive 特效（弹道/护盾波纹/爆炸）必须显式 `fog: false`：雾色会染上去。
  */
 export function canReceiveFog(material: THREE.Material): boolean {
   const probe = material as THREE.Material & { fog?: boolean; isShaderMaterial?: boolean; isRawShaderMaterial?: boolean };
@@ -188,21 +197,17 @@ export function canReceiveFog(material: THREE.Material): boolean {
 }
 
 /**
- * 把雾注入一个材质。返回的 dispose 只解绑回调，不销毁材质本身。
- *
- * 所有材质共享同一份 `FogUniforms`（对象引用），场景里改一次密度/颜色全部生效。
+ * 把空气透视雾、阴影渐隐与云影注入材质。所有材质共享同一份 `FogUniforms`。
  */
 export function applyAtmosphericFog(material: THREE.Material, uniforms: FogUniforms): void {
   const target = material as THREE.Material & {
     onBeforeCompile: (shader: THREE.WebGLProgramParametersWithUniforms) => void;
     userData: Record<string, unknown>;
   };
-  if (target.userData.swFog || !canReceiveFog(material)) return;
   target.userData.swFog = uniforms;
   const previous = target.onBeforeCompile.bind(target);
   target.onBeforeCompile = (shader) => {
     previous(shader);
-
 
     shader.uniforms.swFogColor = { value: uniforms.color };
     shader.uniforms.swFogSunColor = { value: uniforms.sunColor };
@@ -210,6 +215,9 @@ export function applyAtmosphericFog(material: THREE.Material, uniforms: FogUnifo
     shader.uniforms.swFogDensity = uniforms.density;
     shader.uniforms.swFogStrength = uniforms.strength;
     shader.uniforms.swFogSunScatter = uniforms.sunScatter;
+    shader.uniforms.swCloudShadowTime = uniforms.cloudShadowTime;
+    shader.uniforms.swCloudShadowStrength = uniforms.cloudShadowStrength;
+    shader.uniforms.swCloudInvWorld = uniforms.cloudInvWorld;
     shader.vertexShader = shader.vertexShader
       .replace('#include <fog_pars_vertex>', FOG_VERTEX_PARS)
       .replace('#include <fog_vertex>', FOG_VERTEX);
@@ -220,28 +228,32 @@ export function applyAtmosphericFog(material: THREE.Material, uniforms: FogUnifo
       .replace('#include <lights_fragment_begin>', LIGHTS_BEGIN_PATCHED);
   };
   const previousKey = target.customProgramCacheKey.bind(target);
-  target.customProgramCacheKey = () => `${previousKey()}|sw-atmosphere-fog-v2`;
+  target.customProgramCacheKey = () => `${previousKey()}|sw-atmosphere-fog-v3`;
   target.needsUpdate = true;
 }
 
 /**
- * 场景级雾驱动：只有能接雾的内建材质注入（`fog: false` 的天空/additive 特效、
- * 自定义 `ShaderMaterial` 一律跳过，见 `canReceiveFog`），按相机高度调 `strength` 与
- * `density`（`fogStrengthAtAltitude` / `fogDensityAtAltitude`），并同步太阳方向与雾色。
+ * 场景级雾与云影驱动。
  */
 export class AtmosphericFog {
   readonly uniforms = createFogUniforms();
   /** 只为让 three 保留 fog 编译路径（实际着色由替换 chunk 完成）。 */
   readonly sceneFog = new THREE.Fog(0xffffff, 1, 2000);
   private readonly bound = new WeakSet<THREE.Material>();
+  private readonly invQuat = new THREE.Quaternion();
+  private readonly invMat4 = new THREE.Matrix4();
   private quality: PlanetRenderQuality;
+  private cloudShadowsEnabled: boolean;
 
   constructor(quality: PlanetRenderQuality) {
     this.quality = quality;
+    this.cloudShadowsEnabled = quality !== 'low';
   }
 
-  setQuality(quality: PlanetRenderQuality) {
+  setQuality(quality: PlanetRenderQuality, cloudShadowsEnabled = quality !== 'low') {
     this.quality = quality;
+    this.cloudShadowsEnabled = cloudShadowsEnabled;
+    if (!this.cloudShadowsEnabled) this.uniforms.cloudShadowStrength.value = 0;
   }
 
   /** 把一个材质接入空气透视（幂等：同一材质只接一次；不能接的材质直接跳过）。 */
@@ -269,10 +281,24 @@ export class AtmosphericFog {
     this.uniforms.color.copy(color);
   }
 
-  /**
-   * 相机高度：强度 ≤60 全开、≥160 关闭；浓度按 `fogDensityAtAltitude` 随高度变淡
-   * （中空 60 仍有「远处地表轻微空气透视」，见 3A 第二轮 §15）。
-   */
+  /** 同步云影时间（冻结时传 0）与星球旋转逆矩阵。 */
+  setCloudShadows(seconds: number, altitude: number, worldQuaternion?: THREE.Quaternion) {
+    this.uniforms.cloudShadowTime.value = seconds;
+    if (!this.cloudShadowsEnabled) {
+      this.uniforms.cloudShadowStrength.value = 0;
+      return;
+    }
+    // 贴地轻柔斑驳（0.45）、中空至轨道清晰投影（0.85），避免近景过度压暗工业细节。
+    const orbitalWeight = THREE.MathUtils.smoothstep(altitude, 18, 75);
+    this.uniforms.cloudShadowStrength.value = THREE.MathUtils.lerp(0.45, 0.85, orbitalWeight);
+    if (worldQuaternion) {
+      this.invQuat.copy(worldQuaternion).invert();
+      this.invMat4.makeRotationFromQuaternion(this.invQuat);
+      this.uniforms.cloudInvWorld.value.setFromMatrix4(this.invMat4);
+    }
+  }
+
+  /** 相机高度：强度 ≤60 全开、≥160 关闭；浓度按 `fogDensityAtAltitude` 随高度变淡。 */
   setAltitude(altitude: number) {
     this.uniforms.strength.value = fogStrengthAtAltitude(altitude);
     this.uniforms.density.value = fogDensityAtAltitude(altitude);

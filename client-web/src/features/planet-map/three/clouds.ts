@@ -1,33 +1,41 @@
 /**
- * 云层（第 23 轮 3A 画质地表分支）。
+ * 双层行星云壳（积云层 + 高空卷云层，含对象空间太阳光照、单步体自阴影与明暗交界晚霞色）。
  *
- * 半径 101.2 的云壳（大气壳 ≈ 102.5 在外，见光照分支），fbm 云 + 缓慢旋转。
- *
+ * 半径 101.2（位于地表 100 与大气壳 102.4–102.8 之间）。
  * 约束：
- * - **不泄露信息**：云覆盖率只由世界坐标噪声决定，与探索/迷雾/地形无关，未探索区上方的云
- *   和已探索区一样，不暗示任何隐藏地形；
- * - **冻结确定性**：云只依赖 `swCloudTime`，冻结时写 0（固定相位、固定形状）；
- * - 相机高度：贴地（altitude < 30）完全透明，升到 90 以上满显——地面视角不会被云盖住，
- *   中空/全球视角才看到云层；
- * - 纯装饰：禁用 `raycast`，不参与拾取。
+ * - **信息诚实**：覆盖率只由世界/对象坐标确定性噪声决定，与探索/迷雾/地形无关；
+ * - **冻结确定性**：仅依赖 `swCloudTime`，冻结时传 0（固定相位）；
+ * - **相机高度淡入**：贴地（altitude < 30）全透明，中空至全球（90 以上）满显；
+ * - **对象空间光照修复**：法线取 `normalize(position)`（对象空间），与 `swCloudSun` 同空间，
+ *   夜面沉入深蓝夜影不再泛灰白，采用 `FrontSide` 消除背面浪费。
  */
 import * as THREE from 'three';
 
 /** 云壳半径（相对行星半径 100）。 */
 export const CLOUD_RADIUS = 101.2;
 
+/** 与 atmospheric-fog.ts 地表云影共享的漂移速度常数，保证轨道云层与地表投影同向同频。 */
+export const CLOUD_DRIFT_A = [0.012, 0.0, 0.008] as const;
+export const CLOUD_DRIFT_B = [-0.017, 0.004, 0.0] as const;
+
 export interface CloudOptions {
-  /** 太阳方向（对象空间，场景每帧写入）：只影响云的明暗面。 */
+  /** 太阳方向（对象空间，场景每帧写入）：控制向阳面、自阴影、晚霞交界与夜面衰减。 */
   sun?: THREE.Vector3;
 }
 
 const VERTEX = /* glsl */`
   varying vec3 swCloudPosition;
-  varying vec3 swCloudNormal;
+  varying vec3 swCloudObjectNormal;
+  varying vec3 swCloudViewNormal;
+  varying vec3 swCloudViewPos;
   void main() {
     swCloudPosition = position;
-    swCloudNormal = normalize(normalMatrix * normal);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    // 对象空间单位法线：与 swCloudSun（对象空间）严格同空间，旋转星球/俯仰相机光照绝不漂移。
+    swCloudObjectNormal = normalize(position);
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    swCloudViewNormal = normalize(normalMatrix * normal);
+    swCloudViewPos = -mv.xyz;
+    gl_Position = projectionMatrix * mv;
   }
 `;
 
@@ -36,7 +44,9 @@ const FRAGMENT = /* glsl */`
   uniform float swCloudAltitude;
   uniform vec3 swCloudSun;
   varying vec3 swCloudPosition;
-  varying vec3 swCloudNormal;
+  varying vec3 swCloudObjectNormal;
+  varying vec3 swCloudViewNormal;
+  varying vec3 swCloudViewPos;
 
   float swCloudHash(vec3 p) {
     p = fract(p * 0.3183099 + vec3(0.17, 0.43, 0.71));
@@ -56,27 +66,67 @@ const FRAGMENT = /* glsl */`
       + swCloudNoise(p * 4.11 + 27.9) * 0.14 + swCloudNoise(p * 8.3) * 0.06;
   }
 
+  float swCloudDensityAt(vec3 p, float band) {
+    // 域扭曲涡旋：模拟行星级信风与气旋云带，不携带任何地形/迷雾信息。
+    vec3 swirl = vec3(
+      swCloudNoise(p * 3.1 + vec3(swCloudTime * 0.005, 1.7, 0.0)),
+      swCloudNoise(p * 3.1 + vec3(0.0, 5.3, -swCloudTime * 0.005)),
+      swCloudNoise(p * 3.1 + vec3(9.2, 0.0, swCloudTime * 0.004))
+    ) - 0.5;
+    vec3 pw = p + swirl * 0.16;
+    vec3 driftA = pw * 5.2 + vec3(swCloudTime * 0.012, 0.0, swCloudTime * 0.008);
+    vec3 driftB = pw * 11.4 + vec3(-swCloudTime * 0.017, swCloudTime * 0.004, 0.0);
+    float cumulus = swCloudFbm(driftA) * 0.68 + swCloudFbm(driftB) * 0.32;
+    return smoothstep(0.47, 0.74, cumulus * band);
+  }
+
   void main() {
-    // 世界坐标（云壳只绕行星旋转，不缩放）：覆盖率与地形/探索完全无关。
     vec3 p = normalize(swCloudPosition);
+    vec3 nObj = normalize(swCloudObjectNormal);
+    vec3 sun = normalize(swCloudSun);
     float latitude = p.y;
-    // 纬度带：赤道与中纬多云、两极少云（只影响观感，不携带任何隐藏数据）。
-    float band = 0.72 + 0.28 * smoothstep(0.75, 0.15, abs(latitude));
-    // 两层缓慢漂移的 fbm（时间只在 swCloudTime；冻结 = 0 即固定相位）。
-    vec3 driftA = p * 5.4 + vec3(swCloudTime * 0.012, 0.0, swCloudTime * 0.008);
-    vec3 driftB = p * 11.7 + vec3(-swCloudTime * 0.017, swCloudTime * 0.004, 0.0);
-    float density = swCloudFbm(driftA) * 0.68 + swCloudFbm(driftB) * 0.32;
-    float coverage = smoothstep(0.48, 0.74, density * band);
-    // 边缘细碎：把覆盖率再乘一层高频噪声，避免整片「奶油壳」。
-    coverage *= 0.55 + 0.45 * smoothstep(0.35, 0.8, swCloudFbm(p * 23.0 + 3.7));
+    // 纬度带：热带辐合带与中纬气旋多云、两极稀薄。
+    float band = 0.74 + 0.26 * smoothstep(0.78, 0.14, abs(latitude));
+
+    // 低层积云 + 单步朝向太阳的体自阴影采样（云顶受光发亮、云底偏冷灰蓝）。
+    float cumulus = swCloudDensityAt(p, band);
+    cumulus *= 0.58 + 0.42 * smoothstep(0.32, 0.80, swCloudFbm(p * 24.0 + 3.7));
+    vec3 sunTangent = sun - nObj * dot(sun, nObj);
+    float sunTanLen = length(sunTangent);
+    vec3 shadowOffset = sunTanLen > 0.001 ? (sunTangent / sunTanLen) * 0.016 : vec3(0.0);
+    float litSample = swCloudDensityAt(normalize(p + shadowOffset), band);
+    float selfShadow = clamp(1.0 - max(litSample - cumulus, 0.0) * 1.45, 0.42, 1.0);
+
+    // 高层喷流卷云：细长拉丝、更快顺风漂移，赋予双层视差层次。
+    vec3 cirrusP = vec3(p.x * 9.5 + swCloudTime * 0.022, p.y * 22.0, p.z * 9.5 + swCloudTime * 0.015);
+    float cirrus = smoothstep(0.56, 0.82, swCloudFbm(cirrusP)) * 0.45 * band;
+
+    float coverage = clamp(cumulus + cirrus * (1.0 - cumulus * 0.65), 0.0, 1.0);
+
     // 相机高度淡入：贴地全透明，中空以上满显。
     float altitude = smoothstep(30.0, 90.0, swCloudAltitude);
-    // 明暗：朝太阳的一侧亮，背面偏冷灰（只做体积感，不采样场景光照）。
-    float light = clamp(dot(normalize(swCloudNormal), normalize(swCloudSun)) * 0.5 + 0.62, 0.0, 1.0);
-    vec3 color = mix(vec3(0.55, 0.61, 0.68), vec3(0.97, 0.98, 1.0), light);
-    float alpha = coverage * altitude;
+
+    // 物理日夜光照：向阳暖白、云底冷蓝、明暗交界暖橘晚霞、夜面深邃暗夜（不再泛灰）。
+    float ndl = dot(nObj, sun);
+    float day = smoothstep(-0.14, 0.34, ndl);
+    float terminator = smoothstep(0.30, 0.0, abs(ndl - 0.02)) * smoothstep(-0.20, 0.14, ndl);
+    float directLit = clamp(ndl * 0.65 + 0.35, 0.0, 1.0) * selfShadow;
+
+    vec3 shadowCol = vec3(0.28, 0.38, 0.54);
+    vec3 sunCol = vec3(1.02, 0.98, 0.93);
+    vec3 sunsetCol = vec3(1.04, 0.54, 0.32);
+    vec3 nightCol = vec3(0.012, 0.020, 0.036);
+
+    vec3 dayColor = mix(shadowCol, sunCol, directLit);
+    dayColor = mix(dayColor, sunsetCol, terminator * 0.68);
+    vec3 color = mix(nightCol, dayColor, day);
+
+    // 球面轮廓边缘微微增厚并衰减过硬截断，柔和贴合大气壳。
+    float viewFacing = max(dot(normalize(swCloudViewNormal), normalize(swCloudViewPos)), 0.0);
+    float limbSoft = smoothstep(0.02, 0.22, viewFacing);
+    float alpha = coverage * altitude * limbSoft * (0.28 + 0.72 * day);
     if (alpha < 0.004) discard;
-    gl_FragColor = vec4(color, alpha * 0.86);
+    gl_FragColor = vec4(color, alpha * 0.88);
   }
 `;
 
@@ -92,7 +142,7 @@ export function createClouds(radius: number, options: CloudOptions = {}) {
     fragmentShader: FRAGMENT,
     transparent: true,
     depthWrite: false,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide,
   });
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius * CLOUD_RADIUS / 100, 128, 96), material);
   mesh.name = 'planet-clouds';

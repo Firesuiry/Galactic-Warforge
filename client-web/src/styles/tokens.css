@@ -1,50 +1,86 @@
-/* 设计 token：色板 / 字体 / 尺寸 / 动效（DSP 全息风） */
+/* 设计 token：统一硬科幻战略美学（Obsidian Telemetry Glass + Brushed Titanium + Cyan/Amber） */
 
 :root {
-  /* 字体 */
-  --font-display: "Orbitron", "PingFang SC", sans-serif; /* 标题/数值 */
-  --font-body: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
-  /* 色板（DSP 全息） */
-  --bg-0: #060912;
-  --bg-1: #0a1428;
-  --panel-bg: rgba(12, 22, 44, 0.72);
-  --panel-bg-solid: #0c162c;
-  --border: rgba(120, 180, 255, 0.14);
-  --border-glow: rgba(57, 230, 208, 0.35);
-  --accent: #39e6d0; /* teal 主色（己方/激活） */
-  --accent-2: #5fb0ff; /* blue 次色 */
-  --amber: #ffb454; /* 能量/警告 */
-  --danger: #ff5757; /* 敌方/错误 */
-  --good: #6ee7b7; /* 正向反馈 */
-  --text: #e8f1ff;
-  --text-muted: #8fa3c8;
-  --text-dim: #5e7191;
-  /* 表面层级（白色半透明底） */
-  --surface-1: rgba(255, 255, 255, 0.03);
-  --surface-2: rgba(255, 255, 255, 0.04);
-  --surface-3: rgba(255, 255, 255, 0.05);
-  /* 白色描边层级 */
-  --line-1: rgba(255, 255, 255, 0.06);
-  --line-2: rgba(255, 255, 255, 0.08);
-  --line-3: rgba(255, 255, 255, 0.12);
-  /* accent 弱底（激活态/计数 pill） */
-  --accent-soft: rgba(57, 230, 208, 0.16);
-  /* 发光 */
-  --glow-accent: 0 0 16px rgba(57, 230, 208, 0.35);
-  --glow-amber: 0 0 14px rgba(255, 180, 84, 0.32);
-  /* HUD 浮层统一投影（地图工具条/小地图/建造栏/选中条）：teal 微光 + 深阴影 */
-  --shadow-hud: 0 0 0 1px rgba(57, 230, 208, 0.08), 0 0 18px rgba(57, 230, 208, 0.16), 0 10px 26px rgba(0, 0, 0, 0.5);
-  /* 弹层底（toast / 铃铛历史 / 设置弹层等浮层） */
-  --popover-bg: rgba(10, 18, 34, 0.95);
-  /* 尺寸 */
-  --radius-sm: 6px;
-  --radius: 12px;
-  --radius-lg: 18px;
-  /* 动效 */
+  /* 字体层级 */
+  --font-display: "Orbitron", "PingFang SC", "Noto Sans SC", sans-serif; /* 标题 / 指标 / 坐标 */
+  --font-body: "Inter", "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+
+  /* 基底色阶（深空黑曜石 / 舰桥冷灰蓝） */
+  --bg-0: #04070d;
+  --bg-1: #080f1a;
+  --bg-2: #0d1726;
+
+  /* 玻璃浮层体系（在明亮 3D 地表与深空背景下保持清晰层次与通透感） */
+  --panel-bg: rgba(9, 15, 26, 0.80);
+  --panel-bg-solid: #0a1220;
+  --glass-hud: rgba(7, 13, 22, 0.76);
+  --glass-hud-strong: rgba(8, 14, 24, 0.86);
+  --glass-card: rgba(13, 22, 36, 0.72);
+  --popover-bg: rgba(8, 14, 25, 0.94);
+
+  /* 表面层级（可辨识的冷金属微提亮阶梯） */
+  --surface-1: rgba(176, 214, 255, 0.045);
+  --surface-2: rgba(176, 214, 255, 0.08);
+  --surface-3: rgba(176, 214, 255, 0.125);
+
+  /* 描边与高光发丝线 */
+  --line-1: rgba(154, 198, 232, 0.09);
+  --line-2: rgba(154, 198, 232, 0.15);
+  --line-3: rgba(154, 198, 232, 0.24);
+  --border: rgba(132, 182, 218, 0.18);
+  --border-strong: rgba(148, 206, 240, 0.30);
+  --border-glow: rgba(56, 226, 208, 0.42);
+  --specular-top: rgba(220, 244, 255, 0.14);
+  --specular-top-accent: rgba(112, 248, 234, 0.26);
+  --keyline-dark: rgba(2, 6, 12, 0.88);
+
+  /* 战术语义色板（克制、高辨识度） */
+  --accent: #38e2d0;        /* 战术青（己方 / 激活 / 主焦） */
+  --accent-2: #62b6ff;      /* 轨道冷蓝（次级交互 / 航线 / 链接） */
+  --amber: #f2b857;         /* 工业琥珀（电力 / 能源 / 恒星系 / 警示） */
+  --amber-soft: rgba(242, 184, 87, 0.16);
+  --danger: #ff5c66;        /* 战术绯红（敌方 / 缺料 / 危险） */
+  --danger-soft: rgba(255, 92, 102, 0.15);
+  --good: #5ee6a8;          /* 遥测翠绿（正常 / 盈余 / 完成） */
+  --good-soft: rgba(94, 230, 168, 0.15);
+  --accent-soft: rgba(56, 226, 208, 0.15);
+
+  /* 文字色阶 */
+  --text: #edf4fc;
+  --text-muted: #93abc6;
+  --text-dim: #627a96;
+  --text-3: var(--text-dim); /* 兼容历史引用 */
+
+  /* 发光与层级投影（外黑键线 + 顶镜面发丝线 + 深层环境影） */
+  --glow-accent: 0 0 14px rgba(56, 226, 208, 0.28);
+  --glow-amber: 0 0 14px rgba(242, 184, 87, 0.28);
+  --glow-danger: 0 0 14px rgba(255, 92, 102, 0.30);
+  --shadow-hud:
+    0 0 0 1px var(--keyline-dark),
+    inset 0 1px 0 var(--specular-top),
+    0 12px 32px rgba(0, 0, 0, 0.56);
+  --shadow-panel:
+    0 0 0 1px var(--keyline-dark),
+    inset 0 1px 0 var(--specular-top),
+    0 18px 46px rgba(0, 0, 0, 0.48);
+  --shadow-popover:
+    0 0 0 1px var(--keyline-dark),
+    inset 0 1px 0 var(--specular-top-accent),
+    0 20px 52px rgba(0, 0, 0, 0.68);
+  --focus-ring: 0 0 0 2px rgba(4, 7, 13, 0.92), 0 0 0 4px rgba(56, 226, 208, 0.72);
+
+  /* 紧凑硬朗几何圆角 */
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius: 8px;
+  --radius-lg: 11px;
+
+  /* 动效曲线与节拍 */
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-fast: 120ms;
-  --dur: 220ms;
-  --dur-slow: 360ms;
+  --dur: 210ms;
+  --dur-slow: 340ms;
 
   color-scheme: dark;
   font-family: var(--font-body);

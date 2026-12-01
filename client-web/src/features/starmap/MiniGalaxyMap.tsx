@@ -1,8 +1,8 @@
 /**
- * MiniGalaxyMap：总览页左栏的 mini 星图（纯 Canvas2D，不嵌 Pixi）。
+ * MiniGalaxyMap：总览页左栏的 mini 星图（纯 Canvas2D，不嵌 Pixi · 3A 战术星图升级版）。
  *
  * - 数据复用星图模型（galaxyWorldRect / computeSystemLanes / starColorOf），
- *   把恒星系画成发光点阵 + 星座连线，活跃行星所在恒星系加 accent 环。
+ *   渲染深空暗角星云底、极坐标战术网格、双层发光超空间航线、衍射微芒恒星点阵与活跃星系准星环。
  * - 纯静态绘制：无动画、无随机（布局由确定性哈希/近邻规则决定），截图稳定。
  * - 画布随容器尺寸与 DPR 重绘；jsdom 等无布局环境下（clientWidth=0）静默跳过。
  */
@@ -59,51 +59,127 @@ export function drawMiniGalaxy(
     return;
   }
   const project = projectGalaxyPoint(galaxy, width, height);
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const diag = Math.hypot(width, height);
 
-  // 星座连线（与星图同一 k 近邻规则）
-  ctx.strokeStyle = 'rgba(57, 230, 208, 0.12)';
-  ctx.lineWidth = 1;
-  computeSystemLanes(systems).forEach((lane) => {
+  // 1. 深空星云径向底色（与 Obsidian Glass 视觉统一）
+  const bg = ctx.createRadialGradient(cx, cy, 0, cx, cy, diag * 0.58);
+  bg.addColorStop(0, 'rgba(20, 44, 76, 0.34)');
+  bg.addColorStop(0.55, 'rgba(9, 19, 36, 0.22)');
+  bg.addColorStop(1, 'rgba(3, 7, 15, 0.08)');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+
+  // 2. 极柔和战术极坐标刻度（同心圈 + 细微十字轴线）
+  const maxRing = Math.min(width, height) * 0.44;
+  ctx.strokeStyle = 'rgba(100, 178, 224, 0.085)';
+  ctx.lineWidth = 0.8;
+  for (const frac of [0.5, 0.95]) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, maxRing * frac, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(cx - maxRing, cy);
+  ctx.lineTo(cx + maxRing, cy);
+  ctx.moveTo(cx, cy - maxRing);
+  ctx.lineTo(cx, cy + maxRing);
+  ctx.stroke();
+
+  // 3. 星座超空间航线（双层：柔晕 + 精细航道，区分已探明与边境）
+  const discoveredIds = new Set(systems.filter((s) => s.discovered).map((s) => s.system_id));
+  const lanes = computeSystemLanes(systems);
+  lanes.forEach((lane) => {
     const [x1, y1] = project(lane.from.x, lane.from.y);
     const [x2, y2] = project(lane.to.x, lane.to.y);
+    const explored = discoveredIds.has(lane.fromId) && discoveredIds.has(lane.toId);
+    ctx.strokeStyle = explored ? 'rgba(66, 176, 255, 0.10)' : 'rgba(72, 118, 168, 0.05)';
+    ctx.lineWidth = explored ? 2.6 : 1.6;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    ctx.strokeStyle = explored ? 'rgba(126, 222, 255, 0.30)' : 'rgba(104, 152, 198, 0.13)';
+    ctx.lineWidth = explored ? 0.95 : 0.7;
     ctx.beginPath();
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
     ctx.stroke();
   });
 
-  // 恒星发光点阵：radial 光晕 + 实心星点；未探明星系压暗
+  // 4. 恒星发光点阵：光谱晕 + 精致十字微芒 + 白热星核；未探明星系压暗
   systems.forEach((system) => {
     const position = system.position!;
     const [x, y] = project(position.x, position.y);
     const color = starCssColor(system);
-    ctx.globalAlpha = system.discovered ? 1 : 0.35;
+    const glowR = system.discovered ? 8.5 : 5.5;
+    ctx.globalAlpha = system.discovered ? 1 : 0.34;
 
-    const glow = ctx.createRadialGradient(x, y, 0, x, y, 7);
+    const glow = ctx.createRadialGradient(x, y, 0, x, y, glowR);
     glow.addColorStop(0, color);
+    glow.addColorStop(0.45, color);
     glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(x, y, 7, 0, Math.PI * 2);
+    ctx.arc(x, y, glowR, 0, Math.PI * 2);
     ctx.fill();
+
+    if (system.discovered) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.75;
+      ctx.globalAlpha = 0.45;
+      ctx.beginPath();
+      ctx.moveTo(x - 5.2, y);
+      ctx.lineTo(x + 5.2, y);
+      ctx.moveTo(x, y - 5.2);
+      ctx.lineTo(x, y + 5.2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
 
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(x, y, system.discovered ? 2.4 : 1.8, 0, Math.PI * 2);
+    ctx.arc(x, y, system.discovered ? 2.4 : 1.6, 0, Math.PI * 2);
     ctx.fill();
+
+    if (system.discovered) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(x, y, 1.05, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.globalAlpha = 1;
   });
 
-  // 活跃行星所在恒星系：accent 定位环
+  // 5. 活跃行星所在恒星系：发光定位环 + 4 向战术刻度线
   if (activeSystemId) {
     const active = systems.find((system) => system.system_id === activeSystemId);
     if (active?.position) {
       const [x, y] = project(active.position.x, active.position.y);
-      ctx.strokeStyle = ACCENT_CSS;
-      ctx.lineWidth = 1.4;
+      const halo = ctx.createRadialGradient(x, y, 6, x, y, 14);
+      halo.addColorStop(0, 'rgba(57, 230, 208, 0.24)');
+      halo.addColorStop(1, 'rgba(57, 230, 208, 0)');
+      ctx.fillStyle = halo;
       ctx.beginPath();
-      ctx.arc(x, y, 9, 0, Math.PI * 2);
+      ctx.arc(x, y, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = ACCENT_CSS;
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      ctx.arc(x, y, 9.5, 0, Math.PI * 2);
       ctx.stroke();
+
+      ctx.lineWidth = 1.1;
+      for (let q = 0; q < 4; q += 1) {
+        const a = q * (Math.PI / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + Math.cos(a) * 7.5, y + Math.sin(a) * 7.5);
+        ctx.lineTo(x + Math.cos(a) * 12.2, y + Math.sin(a) * 12.2);
+        ctx.stroke();
+      }
     }
   }
 }

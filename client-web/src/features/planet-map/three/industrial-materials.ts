@@ -148,26 +148,22 @@ export function applyTriplanar(material: THREE.MeshStandardMaterial, set: Loaded
       .replace('#include <common>', `#include <common>
         varying vec3 vTriPosition;
         varying vec3 vTriNormal;
-        varying vec3 vTriViewNormal;
-        varying vec3 vTriViewTangent;
-        varying vec3 vTriViewBitangent;`)
+        varying vec3 vTriViewX;
+        varying vec3 vTriViewY;
+        varying vec3 vTriViewZ;`)
       .replace('#include <project_vertex>', `#include <project_vertex>
-        // 对象坐标（含实例矩阵）：三平面映射的采样空间，保证同类实例纹理相位一致。
+        // 对象/图层坐标与法线（同步乘 instanceMatrix），三平面采样空间与法线朝向严格一致。
         vTriPosition = transformed;
+        vec3 triObjNormal = objectNormal;
         #ifdef USE_INSTANCING
           vTriPosition = (instanceMatrix * vec4(transformed, 1.0)).xyz;
+          triObjNormal = mat3(instanceMatrix) * triObjNormal;
         #endif
-        vTriNormal = objectNormal;
-        // 解析切线基：主法线轴决定另外两轴（不依赖 UV/tangent 属性）。
-        vec3 an = abs(objectNormal);
-        vec3 triTangent, triBitangent;
-        if (an.x > an.y && an.x > an.z) { triTangent = vec3(0.0, 1.0, 0.0); triBitangent = vec3(0.0, 0.0, 1.0); }
-        else if (an.y > an.z) { triTangent = vec3(1.0, 0.0, 0.0); triBitangent = vec3(0.0, 0.0, 1.0); }
-        else { triTangent = vec3(1.0, 0.0, 0.0); triBitangent = vec3(0.0, 1.0, 0.0); }
-        // 法线贴图在视图空间求解：normalMatrix 只在顶点着色器可用。
-        vTriViewNormal = normalize(normalMatrix * objectNormal);
-        vTriViewTangent = normalize(normalMatrix * triTangent);
-        vTriViewBitangent = normalize(normalMatrix * triBitangent);`);
+        vTriNormal = normalize(triObjNormal);
+        // 连续三轴视图空间基：消除 45° 倒角/圆柱面的切线跳变。
+        vTriViewX = normalize(normalMatrix * vec3(1.0, 0.0, 0.0));
+        vTriViewY = normalize(normalMatrix * vec3(0.0, 1.0, 0.0));
+        vTriViewZ = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));`);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
         uniform sampler2D uTriAlbedo;
@@ -177,9 +173,9 @@ export function applyTriplanar(material: THREE.MeshStandardMaterial, set: Loaded
         uniform vec3 uTriTint;
         varying vec3 vTriPosition;
         varying vec3 vTriNormal;
-        varying vec3 vTriViewNormal;
-        varying vec3 vTriViewTangent;
-        varying vec3 vTriViewBitangent;
+        varying vec3 vTriViewX;
+        varying vec3 vTriViewY;
+        varying vec3 vTriViewZ;
         vec4 triplanarSample(sampler2D tex, vec3 weights) {
           vec3 p = vTriPosition * uTriScale;
           vec4 x = texture2D(tex, p.zy);
@@ -188,22 +184,37 @@ export function applyTriplanar(material: THREE.MeshStandardMaterial, set: Loaded
           return x * weights.x + y * weights.y + z * weights.z;
         }`)
       .replace('#include <map_fragment>', `
-        vec3 triWeights = pow(abs(normalize(vTriNormal)), vec3(4.0));
-        triWeights /= (triWeights.x + triWeights.y + triWeights.z);
+        vec3 triGeoN = normalize(vTriNormal);
+        vec3 triWeights = pow(abs(triGeoN), vec3(4.5));
+        triWeights /= max(triWeights.x + triWeights.y + triWeights.z, 1e-4);
         vec4 triAlbedo = triplanarSample(uTriAlbedo, triWeights);
         vec4 triOrm = triplanarSample(uTriOrm, triWeights);
-        diffuseColor.rgb *= triAlbedo.rgb * uTriTint;`)
+        // 启用 ORM.R 通道的环境光遮蔽（面板缝、铆钉、花纹钢板凹槽立体感）。
+        float triOcclusion = mix(0.58, 1.0, clamp(triOrm.r, 0.0, 1.0));
+        diffuseColor.rgb *= triAlbedo.rgb * uTriTint * mix(0.76, 1.0, triOcclusion);`)
       .replace('#include <roughnessmap_fragment>', `
-        float roughnessFactor = roughness * triOrm.g;`)
+        float roughnessFactor = clamp(roughness * mix(0.72, 1.15, triOrm.g), 0.16, 0.96);`)
       .replace('#include <metalnessmap_fragment>', `
-        float metalnessFactor = metalness * triOrm.b;`)
+        float metalnessFactor = clamp(metalness * mix(0.82, 1.12, triOrm.b), 0.0, 0.96);`)
       .replace('#include <normal_fragment_maps>', `
-        vec3 triN = triplanarSample(uTriNormal, triWeights).xyz * 2.0 - 1.0;
-        vec3 triMapped = normalize(vTriViewTangent * triN.x + vTriViewBitangent * triN.y + vTriViewNormal * triN.z);
+        vec3 triP = vTriPosition * uTriScale;
+        vec2 triNX = texture2D(uTriNormal, triP.zy).xy * 2.0 - 1.0;
+        vec2 triNY = texture2D(uTriNormal, triP.xz).xy * 2.0 - 1.0;
+        vec2 triNZ = texture2D(uTriNormal, triP.xy).xy * 2.0 - 1.0;
+        // 连续三轴切线空间扰动并投影到几何切平面，避免倒角/圆面 45° 接缝硬跳变。
+        vec3 triPert = vec3(0.0, triNX.y, triNX.x) * triWeights.x
+          + vec3(triNY.x, 0.0, triNY.y) * triWeights.y
+          + vec3(triNZ.x, triNZ.y, 0.0) * triWeights.z;
+        triPert -= triGeoN * dot(triPert, triGeoN);
+        vec3 triObjMapped = normalize(triGeoN + triPert * 0.85);
+        vec3 triMapped = normalize(vTriViewX * triObjMapped.x + vTriViewY * triObjMapped.y + vTriViewZ * triObjMapped.z);
         #ifdef DOUBLE_SIDED
           triMapped *= faceDirection;
         #endif
-        normal = triMapped;`);
+        normal = triMapped;`)
+      .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+        reflectedLight.indirectDiffuse *= triOcclusion;
+        reflectedLight.indirectSpecular *= mix(0.65, 1.0, triOcclusion);`);
   };
   material.customProgramCacheKey = () => 'industrial-triplanar';
 }

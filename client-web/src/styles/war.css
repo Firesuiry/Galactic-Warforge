@@ -1,15 +1,15 @@
-/* 战争页：war 面板卡片 / 战场态势 HUD / 战争抽屉 */
+/* 战争页：战情卡片 / 全屏战场态势黑曜石 HUD / 战争工作台抽屉 */
 
 .war-panel {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
 .war-panel__header {
   display: flex;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   align-items: flex-start;
 }
 
@@ -20,28 +20,27 @@
 
 .war-panel__controls {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
-/* 抽屉内恒单列（战争页全屏化后，war-section-grid 只存在于右侧抽屉） */
 .war-section-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
+  gap: 12px;
 }
 
 .war-card {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 16px;
-  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  border-radius: var(--radius);
   border: 1px solid var(--border);
   background:
-    linear-gradient(180deg, rgba(57, 230, 208, 0.05), transparent 32%),
-    var(--surface-1);
-  box-shadow: inset 0 1px 0 rgba(57, 230, 208, 0.06);
+    linear-gradient(180deg, rgba(164, 214, 255, 0.05), transparent 36%),
+    var(--glass-card);
+  box-shadow: inset 0 1px 0 var(--specular-top);
 }
 
 .war-field {
@@ -49,15 +48,13 @@
   flex-direction: column;
   gap: 6px;
   color: var(--text);
-  font-size: 0.92rem;
+  font-size: 0.88rem;
 }
 
 .war-field span {
   color: var(--text-muted);
+  font-size: 0.8rem;
 }
-
-/* war 表单控件统一走全息控件库（src/common/controls/，皮肤见 components.css 控件库区），
-   此处不再保留裸元素 input/select 皮肤。 */
 
 .war-field--compact {
   flex: 1;
@@ -65,7 +62,7 @@
 
 .war-kv-list {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   margin: 0;
 }
 
@@ -73,31 +70,36 @@
   display: grid;
   grid-template-columns: 96px minmax(0, 1fr);
   gap: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line-1);
 }
 
 .war-kv-list dt {
   color: var(--text-muted);
+  font-size: 0.82rem;
 }
 
 .war-kv-list dd {
   margin: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .war-chip-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .war-chip {
   display: inline-flex;
   align-items: center;
-  padding: 6px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line-3);
+  padding: 4px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
-  font-size: 0.82rem;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .war-list {
@@ -115,7 +117,7 @@
 .war-slot-row,
 .war-action-row {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   align-items: flex-end;
   flex-wrap: wrap;
 }
@@ -128,25 +130,29 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line-3);
+  padding: 10px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent-2);
   background: var(--surface-2);
 }
 
 .status-banner--success {
-  border-color: rgba(110, 231, 183, 0.28);
-  background: rgba(110, 231, 183, 0.12);
+  border-color: rgba(94, 230, 168, 0.30);
+  border-left-color: var(--good);
+  background: var(--good-soft);
 }
 
 .status-banner--warning {
-  border-color: rgba(255, 180, 84, 0.28);
-  background: rgba(255, 180, 84, 0.12);
+  border-color: rgba(242, 184, 87, 0.32);
+  border-left-color: var(--amber);
+  background: var(--amber-soft);
 }
 
 .status-banner--error {
-  border-color: rgba(255, 87, 87, 0.28);
-  background: rgba(255, 87, 87, 0.12);
+  border-color: rgba(255, 92, 102, 0.36);
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
 }
 
 .status-banner a {
@@ -155,12 +161,9 @@
 }
 
 /* ============================================================
- * V3 战争页全屏化 HUD（期6a）：战场图即主界面 + 悬浮标题片 + 右侧抽屉
- * 外壳/标题片/抽屉复用 .planet-map-shell / .planet-title-chip /
- * .planet-drawer 体系（含共用组件 MapDrawer），这里只补战争页特有样式。
+ * 全屏战场态势 HUD
  * ============================================================ */
 
-/* 战场态势 Pixi 画布：吃满地图壳（场景内部按 640×440 逻辑视口等比缩放居中） */
 .battlefield-stage {
   position: absolute;
   inset: 0;
@@ -169,7 +172,7 @@
 .battlefield-canvas {
   position: absolute;
   inset: 0;
-  background: var(--bg-1);
+  background: var(--bg-0);
 }
 
 .battlefield-canvas canvas {
@@ -178,7 +181,6 @@
   height: 100%;
 }
 
-/* 图上 HUD：战场标题 + 制空权/接触摘要（右上，避开左上标题片与右缘抽屉把手） */
 .battlefield-hud {
   position: absolute;
   top: 16px;
@@ -189,12 +191,13 @@
   align-items: flex-end;
   gap: 4px;
   max-width: min(460px, calc(100% - 32px));
-  padding: 8px 14px;
+  padding: 9px 14px;
   border-radius: var(--radius);
-  border: 1px solid var(--border-glow);
-  background: rgba(8, 14, 28, 0.6);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--border-strong);
+  border-right: 2.5px solid var(--accent);
+  background: var(--glass-hud);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   box-shadow: var(--shadow-hud);
   text-align: right;
   pointer-events: none;
@@ -203,33 +206,37 @@
 .battlefield-hud h3 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 0.95rem;
-  letter-spacing: 0.06em;
-  text-shadow: 0 0 16px rgba(57, 230, 208, 0.28);
+  font-size: 0.92rem;
+  letter-spacing: 0.08em;
+  text-shadow: 0 0 14px rgba(56, 226, 208, 0.22);
 }
 
 .battlefield-hud p {
   margin: 0;
   font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
 }
 
-/* 图例（左下悬浮片，覆盖式不挡标记点击） */
 .battlefield-legend {
   position: absolute;
   left: 16px;
   bottom: 16px;
   z-index: 5;
-  gap: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   margin: 0;
   padding: 8px 12px;
   list-style: none;
   border-radius: var(--radius);
-  border: 1px solid var(--border-glow);
-  background: rgba(8, 14, 28, 0.66);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--border);
+  background: var(--glass-hud);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   box-shadow: var(--shadow-hud);
-  font-size: 0.74rem;
+  font-size: 0.72rem;
+  color: var(--text-muted);
   pointer-events: none;
 }
 
@@ -239,7 +246,6 @@
   gap: 6px;
 }
 
-/* 选中回显（底部居中胶囊） */
 .battlefield-selection {
   position: absolute;
   left: 50%;
@@ -249,27 +255,27 @@
   max-width: calc(100% - 32px);
   margin: 0;
   padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--border-glow);
-  background: rgba(8, 14, 28, 0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  border-left: 2.5px solid var(--amber);
+  background: var(--glass-hud-strong);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   box-shadow: var(--shadow-hud);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
   pointer-events: none;
 }
 
-/* 标题片内的「战场态势」节标签（图上 HUD 另带星系名） */
 .war-title-chip__scene {
   margin: 2px 0 0;
   font-family: var(--font-display);
-  font-size: 0.72rem;
-  letter-spacing: 0.22em;
+  font-size: 0.68rem;
+  letter-spacing: 0.20em;
   color: var(--accent);
   opacity: 0.92;
 }
 
-/* 战争抽屉：比行星抽屉宽以承载蓝图/军工表单 */
 .planet-drawer__body.war-drawer__body {
   width: min(430px, 92vw);
 }
@@ -278,9 +284,6 @@
   flex: 1;
 }
 
-/* 战争抽屉 Tab 走全息 Tabs 控件（.sw-tabs，皮肤见 components.css 控件库区） */
-
-/* 窄屏：隐藏图上 HUD（标题片已承载星系名/计数），抽屉保持覆盖式 */
 @media (max-width: 900px) {
   .battlefield-hud {
     display: none;
@@ -293,13 +296,13 @@
 }
 
 /* ============================================================
- * C4 军事 UI 地图化：生产队列面板 / 蓝图卡片 / 单位卡片
+ * 军事生产队列 / 蓝图选择卡片 / 单位情报卡
  * ============================================================ */
 
 .production-queue {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .production-queue__lines,
@@ -309,26 +312,30 @@
   gap: 10px;
 }
 
-.production-line {
-  border: 1px solid var(--line-3);
-  border-radius: var(--radius);
+.production-line,
+.deployment-hub {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
   padding: 10px 12px;
-  background: var(--surface-2);
+  background: rgba(8, 14, 24, 0.72);
+  box-shadow: inset 0 1px 0 var(--specular-top);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
-.production-line__head {
+.production-line__head,
+.deployment-hub__head {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.production-line__orders {
+.production-line__orders,
+.deployment-hub__payloads {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -349,46 +356,23 @@
 
 .production-order__meta {
   color: var(--text-muted);
-  font-size: 0.82rem;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .production-order__progress {
   height: 6px;
-  border-radius: 999px;
-  background: var(--surface-1);
-  border: 1px solid var(--line-3);
+  border-radius: var(--radius-xs);
+  background: rgba(4, 8, 15, 0.85);
+  border: 1px solid var(--line-2);
   overflow: hidden;
 }
 
 .production-order__progress > div {
   height: 100%;
-  background: linear-gradient(90deg, var(--accent), #6ee7b7);
-  transition: width 0.3s ease;
-}
-
-.deployment-hub {
-  border: 1px solid var(--line-3);
-  border-radius: var(--radius);
-  padding: 10px 12px;
-  background: var(--surface-2);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.deployment-hub__head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.deployment-hub__payloads {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+  background: linear-gradient(90deg, var(--accent-2), var(--accent), var(--good));
+  box-shadow: 0 0 8px rgba(56, 226, 208, 0.42);
+  transition: width 0.3s var(--ease);
 }
 
 .deployment-hub__payloads li {
@@ -399,10 +383,9 @@
   flex-wrap: wrap;
 }
 
-/* 蓝图/世界单位卡片选择网格 */
 .blueprint-pick-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
   gap: 8px;
 }
 
@@ -413,55 +396,62 @@
   align-items: flex-start;
   text-align: left;
   padding: 10px 12px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line-3);
-  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(18, 30, 48, 0.70), rgba(10, 18, 30, 0.82));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.07);
   color: var(--text);
   cursor: pointer;
   font: inherit;
+  transition: border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 
 .blueprint-pick:hover:not(:disabled) {
-  border-color: var(--accent);
+  border-color: var(--border-glow);
+  transform: translateY(-1px);
 }
 
 .blueprint-pick--selected {
   border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent), 0 0 18px rgba(57, 230, 208, 0.18);
+  background: linear-gradient(180deg, rgba(56, 226, 208, 0.16), rgba(12, 26, 36, 0.88));
+  box-shadow: inset 0 1px 0 var(--specular-top-accent), 0 0 0 1px var(--accent), 0 0 16px rgba(56, 226, 208, 0.16);
 }
 
 .blueprint-pick--disabled,
 .blueprint-pick:disabled {
-  opacity: 0.55;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
 .blueprint-pick__name {
   font-weight: 600;
+  font-size: 0.88rem;
 }
 
 .blueprint-pick__meta {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
 .blueprint-pick__lock {
-  color: var(--text-muted);
-  font-size: 0.78rem;
+  color: var(--amber);
+  font-size: 0.74rem;
 }
 
-/* 单位卡片 */
+/* 单位情报卡片 */
 .unit-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
   padding: 12px 14px;
   border-radius: var(--radius);
-  border: 1px solid var(--border-glow);
+  border: 1px solid var(--border-strong);
+  border-top: 2px solid var(--accent);
   background:
-    linear-gradient(180deg, rgba(57, 230, 208, 0.06), transparent 40%),
-    var(--surface-2);
+    linear-gradient(180deg, rgba(56, 226, 208, 0.06), transparent 42%),
+    var(--glass-card);
+  box-shadow: inset 0 1px 0 var(--specular-top);
 }
 
 .unit-card__head {
@@ -472,13 +462,15 @@
 }
 
 .unit-card__title {
-  font-size: 0.98rem;
+  font-family: var(--font-display);
+  font-size: 0.94rem;
+  letter-spacing: 0.04em;
 }
 
 .unit-card__subtitle {
   margin: 0;
   color: var(--text-muted);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
 }
 
 .unit-card__stats {
@@ -492,16 +484,24 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-1);
+  border: 1px solid var(--line-1);
 }
 
 .unit-card__stats dt {
-  color: var(--text-muted);
-  font-size: 0.76rem;
+  color: var(--text-dim);
+  font-size: 0.70rem;
+  letter-spacing: 0.04em;
 }
 
 .unit-card__stats dd {
   margin: 0;
+  font-family: var(--font-display);
+  font-size: 0.84rem;
   font-variant-numeric: tabular-nums;
+  color: var(--text);
 }
 
 .unit-card__stats--classes {
@@ -510,35 +510,27 @@
 
 .unit-card__tech {
   margin: 0;
-  font-size: 0.82rem;
+  font-size: 0.80rem;
 }
 
-.unit-card__tech--ok {
-  color: #6ee7b7;
-}
+.unit-card__tech--ok { color: var(--good); }
+.unit-card__tech--locked { color: var(--amber); }
 
-.unit-card__tech--locked {
-  color: #ffb454;
-}
-
-.unit-card__counters {
-  margin: 0;
-}
-
+.unit-card__counters,
 .unit-card__stats-pending {
   margin: 0;
 }
 
-/* 高级入口折叠块 */
 .war-advanced {
   border: 1px dashed var(--line-3);
-  border-radius: var(--radius);
-  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
 }
 
 .war-advanced > summary {
   cursor: pointer;
   color: var(--text-muted);
+  font-size: 0.84rem;
 }
 
 .war-advanced[open] > summary {

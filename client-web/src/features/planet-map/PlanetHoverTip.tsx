@@ -54,7 +54,7 @@ export function PlanetHoverTip({ info, containerRef }: PlanetHoverTipProps) {
 
   if (!info) return null;
   return (
-    <div className="planet-hover-tip" ref={tipRef} role="tooltip">
+    <div className={`planet-hover-tip planet-hover-tip--${info.faction}`} ref={tipRef} role="tooltip">
       <strong>{info.title}</strong>
       {info.ownerLabel ? <span className={`planet-hover-tip__owner planet-hover-tip__owner--${info.faction}`}>{info.ownerLabel}</span> : null}
       {info.detail ? <small>{info.detail}</small> : null}

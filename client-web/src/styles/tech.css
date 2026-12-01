@@ -1,4 +1,4 @@
-/* 科技树页（/tech）——对标文明6/群星科技树：分支泳道 + 四态节点 + 右侧详情。 */
+/* 科技树页（/tech）——硬科幻蓝图网格 + 状态色条节点 + 右侧工程检视器 */
 
 .tech-page {
   display: flex;
@@ -12,20 +12,21 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 16px 24px;
+  gap: 14px 24px;
+  padding: 14px 18px;
 }
 
 .tech-header__title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
 }
 
 .tech-header__title h2 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 18px;
-  letter-spacing: 0.06em;
+  font-size: 17px;
+  letter-spacing: 0.08em;
 }
 
 .tech-header__stats {
@@ -41,45 +42,52 @@
 }
 
 .tech-header__stats dt {
-  font-size: 11px;
+  font-family: var(--font-display);
+  font-size: 10px;
   color: var(--text-dim);
-  letter-spacing: 0.08em;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
 }
 
 .tech-header__stats dd {
   margin: 0;
   font-family: var(--font-display);
   font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 
 .tech-header__lanes {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
   margin-left: auto;
 }
 
 .tech-lane-chip {
-  padding: 4px 12px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
   background: var(--surface-1);
   color: var(--text-muted);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .tech-lane-chip:hover {
-  border-color: var(--border-glow);
+  border-color: var(--border-strong);
   color: var(--text);
+  background: var(--surface-2);
 }
 
 .tech-lane-chip.is-active {
   background: var(--accent-soft);
   border-color: var(--border-glow);
   color: var(--accent);
+  box-shadow: inset 0 1px 0 var(--specular-top-accent);
 }
 
 .tech-body {
@@ -90,20 +98,32 @@
   min-height: 0;
 }
 
+/* 蓝图点阵底纹画布 */
 .tech-canvas {
   overflow: auto;
-  padding: 4px 8px 16px;
+  padding: 14px 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 22px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background-color: rgba(4, 8, 15, 0.62);
+  background-image:
+    radial-gradient(rgba(132, 182, 218, 0.15) 1px, transparent 1px),
+    linear-gradient(180deg, rgba(56, 226, 208, 0.03), transparent 28%);
+  background-size: 24px 24px, 100% 100%;
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.06), inset 0 0 32px rgba(0, 0, 0, 0.42);
 }
 
 .tech-lane__title {
-  margin: 0 0 8px;
+  margin: 0 0 10px;
+  padding-left: 8px;
+  border-left: 2px solid var(--accent-2);
   font-family: var(--font-display);
-  font-size: 12px;
-  letter-spacing: 0.14em;
-  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  color: var(--text-muted);
   text-transform: uppercase;
   position: sticky;
   left: 0;
@@ -120,21 +140,28 @@
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr);
   grid-template-rows: auto auto;
-  gap: 2px 8px;
+  gap: 3px 8px;
   align-items: center;
   padding: 8px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm, 6px);
-  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--line-3);
+  border-radius: var(--radius-sm);
+  background: linear-gradient(180deg, rgba(16, 27, 42, 0.86), rgba(8, 14, 24, 0.92));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.36);
   color: var(--text-muted);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
 
 .tech-node:hover {
   transform: translateY(-1px);
-  border-color: var(--border-glow);
+  border-color: var(--border-strong);
+  background: linear-gradient(180deg, rgba(22, 36, 56, 0.92), rgba(10, 18, 30, 0.96));
 }
 
 .tech-node > :first-child {
@@ -142,7 +169,8 @@
 }
 
 .tech-node__name {
-  font-size: 13px;
+  font-size: 12.5px;
+  font-weight: 600;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -150,14 +178,17 @@
 }
 
 .tech-node__status {
-  font-size: 10px;
-  letter-spacing: 0.08em;
+  font-family: var(--font-display);
+  font-size: 9.5px;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
   color: var(--text-dim);
 }
 
 .tech-node.is-completed {
-  border-color: rgba(110, 231, 183, 0.45);
-  background: rgba(110, 231, 183, 0.08);
+  border-color: rgba(94, 230, 168, 0.36);
+  border-left-color: var(--good);
+  background: linear-gradient(180deg, rgba(18, 44, 38, 0.78), rgba(9, 22, 22, 0.88));
 }
 
 .tech-node.is-completed .tech-node__status {
@@ -166,7 +197,9 @@
 
 .tech-node.is-researching {
   border-color: var(--border-glow);
-  box-shadow: var(--glow-accent);
+  border-left-color: var(--accent);
+  background: linear-gradient(180deg, rgba(16, 52, 60, 0.84), rgba(8, 24, 32, 0.92));
+  box-shadow: inset 0 1px 0 var(--specular-top-accent), var(--glow-accent);
 }
 
 .tech-node.is-researching .tech-node__status {
@@ -174,7 +207,9 @@
 }
 
 .tech-node.is-available {
-  border-color: rgba(255, 180, 84, 0.4);
+  border-color: rgba(242, 184, 87, 0.38);
+  border-left-color: var(--amber);
+  background: linear-gradient(180deg, rgba(44, 34, 18, 0.72), rgba(18, 15, 12, 0.88));
 }
 
 .tech-node.is-available .tech-node__status {
@@ -182,12 +217,13 @@
 }
 
 .tech-node.is-locked {
-  opacity: 0.5;
+  opacity: 0.52;
+  border-left-color: var(--text-dim);
 }
 
 .tech-node.is-selected {
   border-color: var(--accent);
-  box-shadow: var(--glow-accent);
+  box-shadow: 0 0 0 1px var(--accent), var(--glow-accent);
 }
 
 .tech-detail {
@@ -209,25 +245,31 @@
   display: flex;
   align-items: flex-start;
   gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-1);
 }
 
 .tech-detail__head h3 {
   margin: 0;
   font-family: var(--font-display);
   font-size: 15px;
+  letter-spacing: 0.05em;
 }
 
 .tech-detail__meta {
-  margin: 2px 0 0;
-  font-size: 11px;
+  margin: 3px 0 0;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-dim);
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
 }
 
 .tech-detail__section h4 {
   margin: 0 0 6px;
-  font-size: 11px;
-  letter-spacing: 0.1em;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
   color: var(--text-dim);
   text-transform: uppercase;
 }
@@ -237,8 +279,9 @@
   padding-left: 16px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 
@@ -265,4 +308,8 @@
     max-height: 320px;
   }
 }
-.tech-scope-toggle { border-style:dashed; margin-right:8px; }
+
+.tech-scope-toggle {
+  border-style: dashed;
+  margin-right: 6px;
+}

@@ -4,7 +4,8 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 
 import type { UnitFaction } from '../rts-commands';
 
-import { FACTION, GLOW, UNIT_PAINT } from './palette';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { EMISSIVE_TIERS, FACTION, GLOW, UNIT_PAINT } from './palette';
 
 /**
  * 现成 3D 模型库：两批素材。
@@ -169,18 +170,14 @@ type TintKey = UnitFaction | 'own-building' | 'enemy-building';
  * 所以己方建筑再叠一个亮度下限（`MIN_BRIGHTNESS`），把深灰抬到中灰偏白，同时保留明暗层次。
  */
 const TINT: Record<TintKey, { body: [number, number, number]; accent: number }> = {
-  'own-building': { body: [1.5, 1.5, 1.52], accent: 0x2fc4e8 },
-  'enemy-building': { body: [1.3, 1.02, 0.9], accent: 0xff720d },
-  own: { body: [1.18, 1.18, 1.2], accent: 0x2fc4e8 },
-  enemy: { body: [1.14, 0.86, 0.78], accent: 0xff720d },
-  fog_neutral: { body: [0.72, 0.66, 0.88], accent: 0x7d5cff },
-  fog_hostile: { body: [0.72, 0.4, 0.4], accent: 0xff2a2a },
+  'own-building': { body: [1.34, 1.36, 1.40], accent: 0x3fe6ff },
+  'enemy-building': { body: [1.26, 0.98, 0.88], accent: 0xff5a36 },
+  own: { body: [1.16, 1.18, 1.22], accent: 0x3fe6ff },
+  enemy: { body: [1.26, 0.94, 0.84], accent: 0xff5a36 },
+  fog_neutral: { body: [0.76, 0.70, 0.92], accent: 0x8b6dff },
+  fog_hostile: { body: [0.98, 0.52, 0.52], accent: 0xff3b6e },
 };
 const FACTION_KEYS: TintKey[] = ['own', 'enemy', 'fog_neutral', 'fog_hostile'];
-/** 己方建筑暗部抬升：材质带 colormap 时 `color` 是白的，暗度全来自贴图，
- * 光乘系数压不住深灰屋顶（俯视时主视觉面就是屋顶）。这里给己方建筑加一层很弱的
- * 常量自发光，把最暗的一档抬到中灰，白墙不变——只是把「黑块」变成「深灰块」。 */
-const OWN_LIFT = 0x565e68;
 
 interface Prepared {
   /** 已居中、底部贴 Y=0、按阵营上色的模板。 */
@@ -189,14 +186,33 @@ interface Prepared {
 }
 
 const templates = new Map<string, Map<TintKey, Prepared>>();
-/** 阵营识别件：建筑正面的窄发光条（不是地面圆环——地面环会被读成选中框）。 */
-const accentGeometry = new THREE.BoxGeometry(1, 1, 1);
+/** 标准化单几何属性为非交错 Float32（与 GLB 同口径，便于 StaticBatches 合并）。 */
+function normalizeStaticGeometry(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
+  for (const name of Object.keys(geometry.attributes)) {
+    if (name !== 'position' && name !== 'normal' && name !== 'uv') geometry.deleteAttribute(name);
+  }
+  if (!geometry.getAttribute('uv')) {
+    geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(geometry.getAttribute('position').count * 2), 2));
+  }
+  return geometry;
+}
+
+/** 阵营识别件与接地地基共享几何（全场复用于合批）。 */
+const accentGeometry = normalizeStaticGeometry(new THREE.BoxGeometry(1, 1, 1));
+const padBevelGeometry = normalizeStaticGeometry(new RoundedBoxGeometry(1, 1, 1, 1, 0.08));
 /** 士兵步枪：全场共用一个几何/材质（合批后只多 1 个绘制调用）。 */
-const rifleGeometry = new THREE.BoxGeometry(1, 1, 1);
+const rifleGeometry = normalizeStaticGeometry(new THREE.BoxGeometry(1, 1, 1));
 let rifleShared: THREE.MeshStandardMaterial | undefined;
 function rifleMaterial() {
-  rifleShared ??= new THREE.MeshStandardMaterial({ color: 0x26363e, roughness: 0.5, metalness: 0.6 });
+  rifleShared ??= new THREE.MeshStandardMaterial({ color: 0x26363e, roughness: 0.34, metalness: 0.78 });
   return rifleShared;
+}
+let padSkirtShared: THREE.MeshStandardMaterial | undefined;
+let padDeckShared: THREE.MeshStandardMaterial | undefined;
+function padMaterials() {
+  padSkirtShared ??= new THREE.MeshStandardMaterial({ color: FACTION.own.graphite, roughness: 0.62, metalness: 0.42 });
+  padDeckShared ??= new THREE.MeshStandardMaterial({ color: FACTION.own.alloy, roughness: 0.36, metalness: 0.82 });
+  return { skirt: padSkirtShared, deck: padDeckShared };
 }
 const accentMaterials = new Map<number, THREE.MeshStandardMaterial>();
 let loading: Promise<void> | undefined;
@@ -204,7 +220,16 @@ let loading: Promise<void> | undefined;
 function accentMaterial(color: number): THREE.MeshStandardMaterial {
   let material = accentMaterials.get(color);
   if (!material) {
-    material = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 3.2, roughness: 0.3, metalness: 0.2 });
+    const c = new THREE.Color(color);
+    const cool = c.b > c.r * 1.15;
+    const warmRed = c.r > c.g * 1.45 && c.r > c.b * 1.45;
+    // 纯蓝青与深绯红在 Rec.709 亮度权重都偏低，同步补偿让敌我识别件在中景同等清晰。
+    const boost = cool ? EMISSIVE_TIERS.coolLuminanceBoost : warmRed ? 1.45 : 1;
+    material = new THREE.MeshStandardMaterial({
+      color, emissive: color,
+      emissiveIntensity: EMISSIVE_TIERS.indicator * boost,
+      roughness: 0.28, metalness: 0.25,
+    });
     accentMaterials.set(color, material);
   }
   return material;
@@ -291,8 +316,12 @@ function hatMaterial(color: number): THREE.MeshStandardMaterial {
  */
 export function isGlowMaterial(source: THREE.MeshStandardMaterial, mean?: number): boolean {
   if (source.emissiveMap) {
-    const sampled = mean ?? emissiveMean(source.emissiveMap);
-    return sampled > EMISSIVE_MEAN_THRESHOLD;
+    if (mean !== undefined) return mean > EMISSIVE_MEAN_THRESHOLD;
+    const stats = emissiveStats(source.emissiveMap);
+    // 1. 整体较亮（反应堆/灯箱）→ 真发光件；
+    // 2. 局部高亮点（机甲目镜/能量核/推进器喷口：高 max + 占比 0.2%–42%，过滤掉暗淡整张 albedo 误塞）。
+    return stats.mean > EMISSIVE_MEAN_THRESHOLD
+      || (stats.max >= 115 && stats.brightFraction >= 0.002 && stats.brightFraction <= 0.42);
   }
   const { r, g, b } = source.emissive;
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.05;
@@ -301,42 +330,42 @@ export function isGlowMaterial(source: THREE.MeshStandardMaterial, mean?: number
 /** 发光判定缓存（源材质 → 是否发光件）。同一 GLB 的 4 个阵营模板共用，只采样一次。 */
 const glowingSourceMaterials = new WeakMap<THREE.Material, boolean>();
 
-const PALETTE_TINT: Record<TintKey, { armor: string; glow: string; lift?: number; floor?: number }> = {
-  'own-building': { armor: FACTION.own.ceramic, glow: GLOW.own },
-  'enemy-building': { armor: FACTION.enemy.ceramic, glow: GLOW.enemy },
-  // 单位装甲从 UNIT_PAINT 读（单位小、俯视远，装甲色单独比建筑亮一档）；
-  // 建筑行继续用 FACTION（敌方建筑就是要暗壳橙灯）。
-  // `lift` multiplica el armor >1: las texturas vienen desaturadas a gris medio,
-  // sin lift el modelo queda gris oscuro y se funde con el suelo a distancia
-  // de juego — el mismo problema que TINT resolvió para edificios Kenney.
-  own: { armor: UNIT_PAINT.own.armor, glow: UNIT_PAINT.own.light, lift: 1.45, floor: 0.26 },
-  enemy: { armor: UNIT_PAINT.enemy.armor, glow: UNIT_PAINT.enemy.light, lift: 1.4, floor: 0.2 },
-  fog_neutral: { armor: UNIT_PAINT.fog_neutral.armor, glow: UNIT_PAINT.fog_neutral.light },
-  fog_hostile: { armor: UNIT_PAINT.fog_hostile.armor, glow: UNIT_PAINT.fog_hostile.light },
+const PALETTE_TINT: Record<TintKey, { armor: string; glow: string; lift?: number }> = {
+  'own-building': { armor: FACTION.own.ceramic, glow: GLOW.own, lift: 1.12 },
+  'enemy-building': { armor: FACTION.enemy.ceramic, glow: GLOW.enemy, lift: 1.22 },
+  // 去掉旧版全机自发光 floor（会抹平方向光阴影与 GTAO），靠接地 PMREM IBL + 适度漫反射抬升保层次。
+  // 敌方绯红（fog_hostile #6e2228）与橙灰（enemy）按 Rec.709 亮度差异分别校准，中景背光面清晰可读且不破 Bloom。
+  own: { armor: UNIT_PAINT.own.armor, glow: UNIT_PAINT.own.light, lift: 1.24 },
+  enemy: { armor: UNIT_PAINT.enemy.armor, glow: UNIT_PAINT.enemy.light, lift: 1.28 },
+  fog_neutral: { armor: UNIT_PAINT.fog_neutral.armor, glow: UNIT_PAINT.fog_neutral.light, lift: 1.14 },
+  fog_hostile: { armor: UNIT_PAINT.fog_hostile.armor, glow: UNIT_PAINT.fog_hostile.light, lift: 1.56 },
 };
 
-/** 发光件判定阈值：emissive 贴图 **8×8 采样**的平均亮度 > 20 才算真发光件。
- * 很多作者把整张 albedo 塞进 emissive 槽（整张全黑或整张全亮），只按 `emissiveFactor > 0`
- * 判会把整机染成发光色（画廊里 accumulator / gauss_turret / missile_turret 踩过）；
- * 阈值从 8 提到 20 是因为 dark_fog 躯体贴图均值 13.7，阈值 8 会把整台人形染成阵营发光色。 */
 const EMISSIVE_MEAN_THRESHOLD = 20;
 
-/** 8×8 采样 emissive 贴图的平均亮度（0–255）。跨域/未解码的贴图返回 0。 */
-function emissiveMean(map: THREE.Texture): number {
+/** 32×32 采样 emissive 贴图的均值、峰值与高亮像素占比（保留机甲目镜/反应堆等局部真发光件）。 */
+function emissiveStats(map: THREE.Texture): { mean: number; max: number; brightFraction: number } {
   const image = map.image as (HTMLImageElement | ImageBitmap | undefined);
-  if (!image || typeof document === 'undefined') return 0;
+  if (!image || typeof document === 'undefined') return { mean: 0, max: 0, brightFraction: 0 };
   try {
+    const size = 32;
     const canvas = document.createElement('canvas');
-    canvas.width = 8; canvas.height = 8;
+    canvas.width = size; canvas.height = size;
     const context = canvas.getContext('2d');
-    if (!context) return 0;
-    context.drawImage(image as CanvasImageSource, 0, 0, 8, 8);
-    const { data } = context.getImageData(0, 0, 8, 8);
-    let sum = 0;
-    for (let i = 0; i < data.length; i += 4) sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-    return sum / (data.length / 4);
+    if (!context) return { mean: 0, max: 0, brightFraction: 0 };
+    context.drawImage(image as CanvasImageSource, 0, 0, size, size);
+    const { data } = context.getImageData(0, 0, size, size);
+    let sum = 0, max = 0, bright = 0;
+    const pixels = data.length / 4;
+    for (let i = 0; i < data.length; i += 4) {
+      const luma = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      sum += luma;
+      if (luma > max) max = luma;
+      if (luma >= 96) bright++;
+    }
+    return { mean: sum / pixels, max, brightFraction: bright / pixels };
   } catch {
-    return 0;
+    return { mean: 0, max: 0, brightFraction: 0 };
   }
 }
 
@@ -352,14 +381,16 @@ function preparePalette(scene: THREE.Object3D, faction: TintKey, spec: GltfModel
   const host = new THREE.Box3().setFromObject(root);
   const size = host.getSize(new THREE.Vector3());
   const center = host.getCenter(new THREE.Vector3());
-  const { armor, lift, floor } = PALETTE_TINT[faction];
+  const { armor, lift } = PALETTE_TINT[faction];
   const glow = spec.glow ?? PALETTE_TINT[faction].glow;
   const armorColor = new THREE.Color(armor);
+  if (faction === 'fog_hostile') armorColor.offsetHSL(0, 0.06, 0.06);
   if (lift) armorColor.multiplyScalar(lift);
-  // 贴图均值中灰偏暗：armor 乘不上去时（lift 已顶到 1.0），用低强度自发光
-  // 把整体亮度抬到「装甲色 × texture」的线性口径，背光面不至于黑成一坨。
-  const armorFloor = floor ? new THREE.Color(armor).multiplyScalar(floor) : null;
   const glowColor = new THREE.Color(glow);
+  const coolGlow = glowColor.b > glowColor.r * 1.1;
+  const warmRedGlow = glowColor.r > glowColor.g * 1.45 && glowColor.r > glowColor.b * 1.45;
+  const glowBoost = coolGlow ? EMISSIVE_TIERS.coolLuminanceBoost : warmRedGlow ? 1.58 : 1;
+  const isHostileCrimson = faction === 'fog_hostile' || faction === 'enemy';
   const materials = new Map<THREE.Material, THREE.Material>();
   root.traverse((object) => {
     if (!(object instanceof THREE.Mesh)) return;
@@ -370,31 +401,33 @@ function preparePalette(scene: THREE.Object3D, faction: TintKey, spec: GltfModel
     if (!material) {
       material = source.clone();
       if (material instanceof THREE.MeshStandardMaterial) {
-        // 底色一律是阵营装甲色：发光件只额外点亮自发光。整机换成发光色的话，
-        // 贴图把发光面铺满全身的模型（dark_fog 的躯体、accumulator 的罐体）会整台变色。
         material.color.copy(armorColor);
-        // 发光判定按**源材质**记忆化：同一材质在 4 个阵营里各跑一次 canvas 采样的话，
-        // executor 的 15 个材质会做 60 次 `getImageData`（同步阻塞首帧）。
         const glowing = glowingSourceMaterials.has(source) ? glowingSourceMaterials.get(source)! : (() => {
           const value = isGlowMaterial(source as THREE.MeshStandardMaterial);
           glowingSourceMaterials.set(source, value);
           return value;
         })();
         if (glowing) {
+          // 发光件走共享 HDR core 档位（纯青/品红/深红按视觉亮度补偿），有 emissiveMap 时仅局部发光。
           material.emissive.copy(glowColor);
-          material.emissiveIntensity = 2.2;
-        } else if (armorFloor) {
-          // 非发光件抬一点装甲色自发光：贴图暗、armour lift 顶到 1.0 时
-          // 仍然背光全黑；floor≈0.26 只补亮度、不改变色相，避免泛白成塑料。
-          material.emissive.copy(armorFloor);
-          material.emissiveIntensity = 0.55;
+          material.emissiveIntensity = EMISSIVE_TIERS.core * glowBoost;
         } else {
           material.emissive.setRGB(0, 0, 0);
           material.emissiveIntensity = 0;
         }
-        // 规整阶段已把 roughness 压到 0.45–0.75、metalness ≤ 0.35；这里只保证不出现全金属黑块。
-        material.metalness = Math.min(material.metalness, 0.35);
-        material.roughness = Math.max(0.45, Math.min(material.roughness, 0.75));
+        // 解锁 Sketchfab 规整阶段压扁的金属/粗糙动态范围：接地 PMREM IBL 下金属倒角与装甲面拉开质感层次；
+        // 敌方绯红/暗红单位略收金属度，让背光面吃进更多半球漫反射而不发黑。
+        const metalScale = faction === 'fog_hostile' ? 0.78 : isHostileCrimson ? 0.88 : 1;
+        if (material.metalnessMap) {
+          material.metalness = Math.min(0.82, Math.max(0.42, material.metalness * 1.95)) * metalScale;
+        } else {
+          material.metalness = Math.min(0.68, Math.max(0.18, material.metalness * 1.35)) * metalScale;
+        }
+        if (material.roughnessMap) {
+          material.roughness = Math.max(0.28, Math.min(0.76, material.roughness * 0.78));
+        } else {
+          material.roughness = Math.max(0.32, Math.min(0.66, material.roughness * 0.85));
+        }
       }
       if (material instanceof THREE.MeshStandardMaterial) {
         for (const map of [material.map, material.emissiveMap]) {
@@ -440,7 +473,7 @@ function floatify(attribute: THREE.BufferAttribute | THREE.InterleavedBufferAttr
   return new THREE.BufferAttribute(array, itemSize, false);
 }
 
-function prepare(scene: THREE.Object3D, tint: readonly [number, number, number], raiseDark: boolean): Prepared {
+function prepare(scene: THREE.Object3D, tint: readonly [number, number, number], _raiseDark: boolean): Prepared {
   const root = scene.clone(true);
   // 先量主体：附挂件不参与归一化，否则一把枪会把整个人缩小。
   const host = new THREE.Box3().setFromObject(root);
@@ -455,21 +488,19 @@ function prepare(scene: THREE.Object3D, tint: readonly [number, number, number],
     let material = materials.get(source);
     if (!material) {
       if (source instanceof THREE.MeshBasicMaterial) {
-        material = new THREE.MeshStandardMaterial({ color: source.color.clone(), map: source.map, side: source.side, roughness: 0.55, metalness: 0.2 });
+        material = new THREE.MeshStandardMaterial({ color: source.color.clone(), map: source.map, side: source.side, roughness: 0.42, metalness: 0.34 });
       } else {
         material = source.clone();
         if (material instanceof THREE.MeshStandardMaterial) {
-          // 城市包 roughness 缺省 1（全哑光），压到接近现有工业件的高光。
-          material.roughness = Math.max(0.5, Math.min(material.roughness, 0.68));
-          material.metalness = Math.min(material.metalness, 0.3);
+          // 解锁工业涂装与金属件的粗糙/金属对比，去掉旧版全机自发光 OWN_LIFT（恢复真实阴影与 AO 层次）。
+          material.roughness = Math.max(0.32, Math.min(material.roughness * 0.62, 0.58));
+          material.metalness = Math.max(0.18, Math.min(material.metalness + 0.16, 0.58));
         }
       }
       if (material instanceof THREE.MeshStandardMaterial) {
         material.color.multiply(new THREE.Color(...tint));
-        if (raiseDark) {
-          material.emissive.setHex(OWN_LIFT);
-          material.emissiveIntensity = 1;
-        }
+        material.emissive.setRGB(0, 0, 0);
+        material.emissiveIntensity = 0;
       }
       materials.set(source, material);
     }
@@ -585,21 +616,66 @@ export function instantiateBuilding(type: string, width: number, depth: number, 
   const spec = BUILDING_GLTF[type];
   const prepared = spec && templates.get(templateKey(spec))?.get(own ? 'own' : 'enemy');
   if (!spec || !prepared) return null;
-  const group = fit(prepared, spec, width * 0.86, depth * 0.86);
-  group.name = `gltf-${type}`;
-  // 阵营识别：正面的窄发光条（不是地面圆环——圆环会被读成选中框）。几何与材质全场共用，
-  // 静态合批后每阵营只多 1 个绘制调用。
-  // accent 挂在**已缩放**的组下，所以尺寸用模板自身的局部包围盒，不能用占地（占地已被 group.scale 吃掉）。
-  const accent = new THREE.Mesh(accentGeometry, accentMaterial(TINT[own ? 'own-building' : 'enemy-building'].accent));
-  accent.scale.set(prepared.size.x * 0.26, prepared.size.y * 0.05, prepared.size.z * 0.04);
-  accent.position.set(0, prepared.size.y * 0.42, prepared.size.z * 0.51);
-  accent.castShadow = false;
-  accent.receiveShadow = false;
-  group.add(accent);
-  return group;
+  const wrapper = new THREE.Group();
+  wrapper.name = `gltf-${type}`;
+  const model = fit(prepared, spec, width * 0.88, depth * 0.88);
+  const padHeight = Math.min(0.08, Math.max(0.045, Math.min(width, depth) * 0.045));
+  model.position.y = padHeight * 0.85;
+  wrapper.add(model);
+
+  // 接地底座裙边（倒角石墨基座 + 拉丝合金台面 + 四角锚固压块 + 嵌入式阵营发光饰条），
+  // 向下探入地表 -0.04 格以吃掉球面弧度，杜绝建筑悬空感；全部使用共享几何/材质，StaticBatches 自动合批。
+  const { skirt, deck } = padMaterials();
+  const padW = width * 0.94;
+  const padD = depth * 0.94;
+  const skirtMesh = new THREE.Mesh(padBevelGeometry, skirt);
+  skirtMesh.scale.set(padW, padHeight + 0.04, padD);
+  skirtMesh.position.set(0, (padHeight - 0.04) * 0.5, 0);
+  skirtMesh.castShadow = true;
+  skirtMesh.receiveShadow = true;
+  wrapper.add(skirtMesh);
+
+  const deckMesh = new THREE.Mesh(padBevelGeometry, deck);
+  deckMesh.scale.set(padW * 0.91, padHeight * 0.36, padD * 0.91);
+  deckMesh.position.set(0, padHeight * 0.88, 0);
+  deckMesh.castShadow = false;
+  deckMesh.receiveShadow = true;
+  wrapper.add(deckMesh);
+
+  const anchorW = Math.min(0.14, padW * 0.14);
+  const anchorD = Math.min(0.14, padD * 0.14);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    const anchor = new THREE.Mesh(padBevelGeometry, skirt);
+    anchor.scale.set(anchorW, padHeight * 1.25, anchorD);
+    anchor.position.set(sx * (padW * 0.44), padHeight * 0.62, sz * (padD * 0.44));
+    anchor.castShadow = true;
+    anchor.receiveShadow = true;
+    wrapper.add(anchor);
+  }
+
+  const trimMat = accentMaterial(TINT[own ? 'own-building' : 'enemy-building'].accent);
+  for (const sz of [-1, 1]) {
+    const trim = new THREE.Mesh(accentGeometry, trimMat);
+    trim.scale.set(padW * 0.34, padHeight * 0.24, Math.min(0.032, padD * 0.03));
+    trim.position.set(0, padHeight * 0.72, sz * (padD * 0.485));
+    trim.castShadow = false;
+    trim.receiveShadow = false;
+    wrapper.add(trim);
+  }
+  return wrapper;
 }
 
 /** 同步实例化单位模型：涂装按阵营取材质变体，同样不写共享材质。 */
+/** 飞行器/舰船尾部推进器发光核（与阵营色同步，提供航行辨识与 HDR 辉光）。 */
+function thrusterMesh(size: THREE.Vector3, faction: UnitFaction): THREE.Mesh {
+  const mesh = new THREE.Mesh(accentGeometry, accentMaterial(TINT[faction].accent));
+  mesh.scale.set(size.x * 0.24, size.y * 0.18, size.z * 0.10);
+  mesh.position.set(0, size.y * 0.48, -size.z * 0.50);
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  return mesh;
+}
+
 export function instantiateUnit(type: string, faction: UnitFaction): THREE.Group | null {
   const spec = UNIT_GLTF[type];
   const prepared = spec && templates.get(templateKey(spec))?.get(faction);
@@ -608,5 +684,8 @@ export function instantiateUnit(type: string, faction: UnitFaction): THREE.Group
   group.name = `gltf-unit-${type}`;
   if (spec.attach === 'rifle') group.add(rifleMesh(prepared.size));
   if (spec.attach === 'hardhat') group.add(hardHatMesh(prepared.size));
+  if (type === 'ship' || type === 'cargo_ship' || type === 'attack_drone') {
+    group.add(thrusterMesh(prepared.size, faction));
+  }
   return group;
 }

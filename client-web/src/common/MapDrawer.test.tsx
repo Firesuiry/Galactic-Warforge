@@ -35,4 +35,16 @@ describe("MapDrawer（全屏地图页共用抽屉）", () => {
     );
     expect(document.querySelector(".planet-drawer__body--reserve-bottom")).toBeNull();
   });
+
+  it("渲染装饰性战术卡扣标尺（aria-hidden，不改变把手可及名）", () => {
+    render(
+      <MapDrawer label="工作台" onToggle={() => {}} open={false}>
+        <div>抽屉内容</div>
+      </MapDrawer>,
+    );
+    const notch = document.querySelector(".planet-drawer__handle-notch");
+    expect(notch).not.toBeNull();
+    expect(notch).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByRole("button", { name: "工作台" })).toBeInTheDocument();
+  });
 });

@@ -1,41 +1,371 @@
-.page-shell:has(>.system-orbit) {padding:0;max-width:none;display:flex;}
-.system-orbit {position:relative;flex:1;height:100%;min-height:480px;overflow:hidden;background:#030710;color:#d1dde2;}
-.system-orbit__canvas {position:absolute;inset:0;touch-action:none;}
-.system-orbit__canvas canvas {width:100%;height:100%;display:block;}
-.system-orbit__heading {position:absolute;top:28px;left:30px;pointer-events:none;}
-.system-orbit__heading nav {pointer-events:auto;font-size:11px;letter-spacing:2px;color:#7e9cac;}
-.system-orbit__heading h1 {font-weight:400;font-size:30px;letter-spacing:5px;margin:14px 0 7px;}
-.system-orbit__heading p {font-size:12px;color:#8ca6b4;}
-.system-orbit__tools {position:absolute;top:28px;right:28px;display:flex;gap:8px;}
-.system-orbit .secondary-button {background:#162630dc;border:1px solid #6e8c963b;border-radius:3px;padding:9px 12px;font-size:11px;}
-.system-orbit__tools button:hover,.system-orbit__body:hover {border-color:#e3bf7677;}
-.system-orbit__telemetry {position:absolute;left:30px;bottom:178px;display:grid;gap:8px;padding:18px 20px;background:#0b18218c;border-left:2px solid #cda86c66;backdrop-filter:blur(8px);}
-.system-orbit__eyebrow {font-size:10px;letter-spacing:3px;color:#c4aa79;}
-.system-orbit__telemetry strong {font-size:24px;font-weight:400;color:#f0dfbb;}
-.system-orbit__telemetry small {font-size:10px;color:#8ea6b3;}
-.system-orbit__telemetry p {font-size:11px;margin:0;color:#8ca8b8;}
-.system-orbit__telemetry a {font-size:11px;margin-top:5px;}
-.system-orbit__selection {position:absolute;right:28px;bottom:178px;width:290px;padding:24px;background:#101f2ae8;border:1px solid #9fbac233;border-top:2px solid #dfbd7a;border-radius:3px;backdrop-filter:blur(16px);}
-.system-orbit__selection h2 {font-size:22px;margin:12px 0;font-weight:400;}
-.system-orbit__selection p {font-size:11px;color:#9bb5c0;}
-.system-orbit__selection .secondary-button {display:inline-block;margin:8px 6px 0 0;}
-.system-orbit__close {position:absolute;right:8px;top:8px;background:none;border:0;color:#aac1cc;cursor:pointer;}
-.system-orbit__bodies {position:absolute;bottom:49px;left:30px;right:30px;display:flex;gap:10px;overflow-x:auto;padding:5px 0;}
-.system-orbit__body {flex:0 0 218px;display:flex;align-items:center;gap:14px;text-align:left;border:1px solid #96bbc429;padding:16px;background:#0e202be8;border-radius:4px;cursor:pointer;color:#cbdce4;}
-.system-orbit__body[aria-pressed=true] {border-color:#d8b5758c;background:#273137e8;}
-.system-orbit__body>span:last-child {display:grid;gap:5px;min-width:0;}
-.system-orbit__body small {color:#7f9aa8;font-size:10px;letter-spacing:1px;}
-.system-orbit__body strong {font-weight:400;font-size:15px;overflow:hidden;text-overflow:ellipsis;}
-.system-orbit__planet-icon {display:block;width:40px;height:40px;border-radius:50%;background:radial-gradient(circle at 28% 25%,#d2c3a0,#708179 34%,#283a43 65%,#08121c);box-shadow:0 0 16px #729fc51a;flex-shrink:0;}
-.system-orbit__planet-icon--gas_giant {background:repeating-linear-gradient(12deg,#776044 0px,#c9a278 5px,#9d8266 9px);box-shadow:inset -10px -4px 14px #090e18;}
-.system-orbit__planet-icon--lava {background:radial-gradient(circle at 28% 25%,#f6a759,#ab593c 30%,#572c2a 65%,#171017);}
-.system-orbit__hint {position:absolute;bottom:16px;left:30px;margin:0;font-size:10px;letter-spacing:1px;color:#698391;pointer-events:none;}
-.system-orbit__hint span {margin-left:16px;color:#475f6d;}
-.system-orbit__notice {position:absolute;top:40%;left:25%;right:25%;text-align:center;padding:20px;background:#132631;border:1px solid #7996a133;}
-@media(max-width:900px) {
- .system-orbit__heading{left:18px;top:18px}.system-orbit__heading h1{font-size:22px}
- .system-orbit__tools{top:106px;right:16px}.system-orbit__telemetry{left:18px;bottom:163px;padding:10px}
- .system-orbit__selection{right:16px;bottom:163px;max-width:calc(100% - 32px)}
- .system-orbit__bodies{left:16px;right:16px;bottom:42px}.system-orbit__body{flex-basis:190px;padding:10px}.system-orbit__hint{left:16px;bottom:12px}.system-orbit__hint span{display:none}
+/* 恒星系 3D 轨道视口 HUD：统一黑曜石通透玻璃 + 恒星琥珀点缀 + 紧凑星体选择器 */
+
+.page-shell:has(> .system-orbit) {
+  padding: 0;
+  max-width: none;
+  display: flex;
 }
-@media(max-width:600px){.system-orbit__telemetry{display:none}.system-orbit__selection{width:245px}.system-orbit__body{flex-basis:175px}.system-orbit__hint{font-size:9px}}
+
+.system-orbit {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  min-height: 480px;
+  overflow: hidden;
+  background: var(--bg-0);
+  color: var(--text);
+}
+
+.system-orbit__canvas {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+}
+
+.system-orbit__canvas canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.system-orbit__heading {
+  position: absolute;
+  top: 24px;
+  left: 32px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.system-orbit__heading nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.system-orbit__heading nav a {
+  color: var(--accent-2);
+}
+
+.system-orbit__heading nav a:hover {
+  color: var(--accent);
+}
+
+.system-orbit__heading h1 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: clamp(22px, 2.4vw, 28px);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  margin: 8px 0 4px;
+  color: var(--text);
+  text-shadow: 0 2px 18px rgba(0, 0, 0, 0.8), 0 0 18px rgba(242, 184, 87, 0.22);
+}
+
+.system-orbit__heading p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.system-orbit__tools {
+  position: absolute;
+  top: 24px;
+  right: 32px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.system-orbit .secondary-button {
+  background: var(--glass-hud);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 16px;
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-hud);
+}
+
+.system-orbit__tools button:hover,
+.system-orbit__tools a:hover,
+.system-orbit__body:hover {
+  border-color: rgba(242, 184, 87, 0.52);
+}
+
+/* 左侧戴森球能源遥测卡 */
+.system-orbit__telemetry {
+  position: absolute;
+  left: 32px;
+  bottom: 136px;
+  z-index: 4;
+  display: grid;
+  gap: 7px;
+  min-width: 248px;
+  padding: 15px 22px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  border-left: 2.5px solid var(--amber);
+  background: var(--glass-hud);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-hud);
+}
+
+.system-orbit__eyebrow {
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--amber);
+}
+
+.system-orbit__telemetry strong {
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  color: #f9e6be;
+}
+
+.system-orbit__telemetry small {
+  font-family: var(--font-body);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.system-orbit__telemetry p {
+  font-size: 11.5px;
+  margin: 0;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.system-orbit__telemetry a {
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-top: 4px;
+  color: var(--accent);
+}
+
+/* 右侧星体/舰队勘测详情卡 */
+.system-orbit__selection {
+  position: absolute;
+  right: 32px;
+  bottom: 136px;
+  z-index: 5;
+  width: 296px;
+  padding: 18px 22px;
+  background: var(--glass-hud-strong);
+  border: 1px solid var(--border-strong);
+  border-top: 2px solid var(--amber);
+  border-radius: var(--radius);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-popover);
+  animation: starmap-card-in var(--dur) var(--ease);
+}
+
+.system-orbit__selection h2 {
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  margin: 8px 0 10px;
+  color: var(--text);
+}
+
+.system-orbit__selection p {
+  font-size: 11.5px;
+  margin: 4px 0;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.system-orbit__selection .secondary-button {
+  display: inline-flex;
+  margin: 10px 6px 0 0;
+}
+
+.system-orbit__close {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-2);
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.system-orbit__close:hover {
+  color: var(--text);
+  border-color: var(--border-glow);
+  background: var(--surface-2);
+}
+
+/* 底部紧凑星体选择坞：降低卡片高度，释放更多 3D 轨道画布视野 */
+.system-orbit__bodies {
+  position: absolute;
+  bottom: 38px;
+  left: 32px;
+  right: 32px;
+  z-index: 4;
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 4px 2px;
+}
+
+.system-orbit__body {
+  flex: 0 0 186px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  text-align: left;
+  border: 1px solid var(--border);
+  padding: 10px 12px;
+  background: var(--glass-hud);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-hud);
+  cursor: pointer;
+  color: var(--text);
+  transition:
+    transform var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+
+.system-orbit__body:hover {
+  transform: translateY(-2px);
+  background: rgba(14, 24, 38, 0.88);
+}
+
+.system-orbit__body[aria-pressed="true"] {
+  border-color: var(--amber);
+  background:
+    linear-gradient(180deg, rgba(242, 184, 87, 0.16), rgba(14, 22, 34, 0.90));
+  box-shadow:
+    0 0 0 1px var(--keyline-dark),
+    inset 0 1px 0 rgba(255, 232, 182, 0.30),
+    0 0 16px rgba(242, 184, 87, 0.22);
+}
+
+.system-orbit__body > span:last-child {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.system-orbit__body small {
+  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.system-orbit__body strong {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.system-orbit__planet-icon {
+  display: block;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 28% 25%, #d6c8a8, #6b8482 36%, #243742 66%, #071019);
+  box-shadow: inset -6px -4px 10px rgba(0, 0, 0, 0.55), 0 0 12px rgba(98, 182, 255, 0.18);
+  flex-shrink: 0;
+}
+
+.system-orbit__planet-icon--gas_giant {
+  background: repeating-linear-gradient(12deg, #745c42 0px, #cca57a 4px, #987c60 8px);
+  box-shadow: inset -8px -4px 12px #080d16, 0 0 12px rgba(242, 184, 87, 0.16);
+}
+
+.system-orbit__planet-icon--lava {
+  background: radial-gradient(circle at 28% 25%, #ffaf5c, #b55336 32%, #592727 66%, #140d14);
+  box-shadow: inset -6px -4px 10px rgba(0, 0, 0, 0.6), 0 0 14px rgba(255, 114, 62, 0.24);
+}
+
+.system-orbit__hint {
+  position: absolute;
+  bottom: 12px;
+  left: 32px;
+  z-index: 4;
+  margin: 0;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+  pointer-events: none;
+}
+
+.system-orbit__hint span {
+  margin-left: 14px;
+  color: rgba(98, 122, 150, 0.72);
+}
+
+.system-orbit__notice {
+  position: absolute;
+  top: 40%;
+  left: 25%;
+  right: 25%;
+  z-index: 6;
+  text-align: center;
+  padding: 18px 20px;
+  border-radius: var(--radius);
+  background: var(--popover-bg);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-popover);
+}
+
+@media (max-width: 900px) {
+  .system-orbit__heading { left: 16px; top: 16px; }
+  .system-orbit__heading h1 { font-size: 20px; }
+  .system-orbit__tools { top: 94px; right: 16px; gap: 8px; }
+  .system-orbit .secondary-button { padding: 7px 12px; }
+  .system-orbit__telemetry { left: 16px; bottom: 120px; min-width: 0; padding: 10px 14px; }
+  .system-orbit__selection { right: 16px; bottom: 120px; max-width: calc(100% - 32px); }
+  .system-orbit__bodies { left: 16px; right: 16px; bottom: 32px; gap: 8px; }
+  .system-orbit__body { flex-basis: 170px; padding: 8px 10px; }
+  .system-orbit__hint { left: 16px; bottom: 10px; }
+  .system-orbit__hint span { display: none; }
+}
+
+@media (max-width: 600px) {
+  .system-orbit__telemetry { display: none; }
+  .system-orbit__selection { width: 248px; }
+  .system-orbit__body { flex-basis: 160px; }
+  .system-orbit__hint { font-size: 9.5px; }
+}

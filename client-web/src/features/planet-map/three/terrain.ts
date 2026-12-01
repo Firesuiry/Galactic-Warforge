@@ -79,6 +79,17 @@ function sharedTerrainTextures() {
 }
 
 /** 水法线贴图（512² webp）：独立于 DataArrayTexture 的普通 2D 图。 */
+let neutralNormalTexture: THREE.DataTexture | null = null;
+function neutralWaterNormal() {
+  if (!neutralNormalTexture) {
+    neutralNormalTexture = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1, THREE.RGBAFormat);
+    neutralNormalTexture.colorSpace = THREE.NoColorSpace;
+    neutralNormalTexture.wrapS = neutralNormalTexture.wrapT = THREE.RepeatWrapping;
+    neutralNormalTexture.needsUpdate = true;
+  }
+  return neutralNormalTexture;
+}
+
 let waterNormalPromise: Promise<THREE.Texture | null> | null = null;
 function loadWaterNormal() {
   if (!waterNormalPromise) {
@@ -114,7 +125,7 @@ export function createPlanetSurface(radius: number): PlanetSurface {
     swOverviewHeat: { value: overview.heat }, swLocalHeat: { value: local.heat },
     swOverviewSdf: { value: overview.sdf }, swLocalSdf: { value: local.sdf },
     swAlbedoArray: { value: textures.albedo }, swPackedArray: { value: textures.packed },
-    swWaterNormal: { value: null as THREE.Texture | null }, swLavaEmissionMap: { value: null as THREE.Texture | null },
+    swWaterNormal: { value: neutralWaterNormal() as THREE.Texture | null }, swLavaEmissionMap: { value: null as THREE.Texture | null },
     swMapDimensions: { value: new THREE.Vector2(3, 2) }, swLocalDimensions: { value: new THREE.Vector2(1, 1) }, swOverviewDimensions: { value: new THREE.Vector2(3, 2) },
     swTime: { value: 0 }, swFog: { value: 1 },
     swSoilWeights: { value: new THREE.Vector3(0.55, 0.25, 0.2) }, swBiomeTint: { value: new THREE.Color(1, 1, 1) },
@@ -123,62 +134,61 @@ export function createPlanetSurface(radius: number): PlanetSurface {
     swDebug: { value: 0 },
     swSunObject: { value: new THREE.Vector3(0, 1, 0) }, swCameraObject: { value: new THREE.Vector3(0, 0, 200) },
   };
-  // envMapIntensity 压低：程序化房间环境图在光滑水面上会映出一大片「云状亮斑」；
-  // 水面反射由着色器里的天空渐变 + 太阳高光负责，陆地是粗糙漫反射，几乎不受影响。
-  const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.91, metalness: 0.025, envMapIntensity: 0.18 });
+  // 陆地/湿沙/冰面由天空 IBL 与打包粗糙度驱动真实物理高光；水面反射由解析本地天顶天空 + 太阳高光负责。
+  const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88, metalness: 0.0, envMapIntensity: 0.52 });
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
-    shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 swSurfacePosition;\nvarying vec3 swSurfaceWorldNormal;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nswSurfacePosition = position;\nswSurfaceWorldNormal = normal;');
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 swSurfacePosition;\nvarying vec3 swSurfaceWorldNormal;\nvarying vec3 swObjToView0;\nvarying vec3 swObjToView1;\nvarying vec3 swObjToView2;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nswSurfacePosition = position;\nswSurfaceWorldNormal = normal;\nswObjToView0 = normalize(normalMatrix * vec3(1.0, 0.0, 0.0));\nswObjToView1 = normalize(normalMatrix * vec3(0.0, 1.0, 0.0));\nswObjToView2 = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));');
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\n' + SHADER_HEADER)
       .replace('#include <map_fragment>', SHADER_COLOR)
-      // 每像素粗糙度（L14）：陆地 1.0、水 0.075（清晰的环境反射）、岩浆 0.62（硬壳）。
-      // 陆地为什么给满：苔草/碎石的 albedo 纹理逐像素就有 ±60 的明暗，任何 < 1 的粗糙度都会
-      // 把太阳镜面乘在这层明暗上，近景成一颗颗孤立亮点、远景叠成一片白斑（修前实测 5000+ 个）。
-      // 干土/草/碎石本来就是纯漫反射介质，粗糙度 1.0 + 镜面清零才是对的观感。
+      // 每像素物理粗糙度：草土 0.76–0.95、玄武岩 0.60–0.84、湿沙 0.24、蓝冰 0.20–0.38、未探索 0.94。
       .replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
-        // 陆地/未探索固定 1.0（见上），水与岩浆用逐像素值；最后一行的 mix 直接覆盖前两行。
-        roughnessFactor = mix(roughnessFactor, 1.0, 1.0 - max(swWaterMask, swLavaMask));
+        roughnessFactor = mix(0.94, swSurfaceRough, swKnown);
       `)
       .replace('#include <metalnessmap_fragment>', /* glsl */`
         #include <metalnessmap_fragment>
-        metalnessFactor = mix(mix(0.025, 0.02, swKnown), swWaterMetal, swWaterMask);
+        metalnessFactor = mix(0.0, swWaterMetal, swWaterMask);
       `)
-      // 岩浆自发光（被 bloom 吃到）：来自 lava_emissive 图与自发光底色。
+      // 岩浆 HDR 自发光 + 水面本地天顶解析天空反射与太阳高光。
       .replace('#include <emissivemap_fragment>', /* glsl */`
         #include <emissivemap_fragment>
-        // 水面：环境反射走解析式（swWaterSky），不走 scene.environment——后者在粗糙度低时
-        // 会把整片水映成程序化房间的亮斑（indirectSpecular 在 lights_fragment_end 里清零）。
         totalEmissiveRadiance += swLavaEmissive + swWaterSky * swWaterMask;
       `)
-      // 物理镜面项：陆地清零（同上，纯漫反射），水面清零（太阳高光由 map_fragment 段的
-      // 解析式 swWaterSky 提供），只有岩浆硬壳保留。
-      .replace('#include <lights_physical_fragment>', '#include <lights_physical_fragment>\nmaterial.specularColor *= swLavaMask;')
+      // 物理镜面项：陆地按材质微调（草土克制、岩/湿沙/冰面有清晰质感），水面改走 swWaterSky 解析高光。
+      .replace('#include <lights_physical_fragment>', /* glsl */`
+        #include <lights_physical_fragment>
+        float swSpecScale = mix(0.18, swLandSpecular, swKnown);
+        material.specularColor *= mix(swSpecScale, 0.0, swWaterMask);
+      `)
       .replace('#include <lights_fragment_end>', /* glsl */`
         #include <lights_fragment_end>
-        // 水面反射：用解析天空色替换环境镜面（陆地保持原环境光照）。
         reflectedLight.indirectSpecular *= mix(1.0, 0.0, swWaterMask);
         reflectedLight.indirectDiffuse *= mix(1.0, 0.55, swWaterMask);
         reflectedLight.directSpecular *= mix(1.0, 0.0, swWaterMask);
       `)
       .replace('#include <normal_fragment_maps>', /* glsl */`
         #include <normal_fragment_maps>
+        // 1. 44 MB 打包法线贴图（对象空间三平面微法线）经星球旋转基转到视图空间。
+        if (dot(swSurfaceNormalPerturb, swSurfaceNormalPerturb) > 1e-6) {
+          vec3 swObjN = normalize(swP + swSurfaceNormalPerturb * 0.65);
+          normal = normalize(swObjToView0 * swObjN.x + swObjToView1 * swObjN.y + swObjToView2 * swObjN.z);
+        }
+        // 2. 叠加宏观起伏与未探索面纱浅浮雕。
         vec3 swDx = dFdx(-vViewPosition), swDy = dFdy(-vViewPosition);
         vec3 swR1 = cross(swDy, normal), swR2 = cross(normal, swDx);
         float swDet = dot(swDx, swR1);
         vec3 swGradient = sign(swDet) * (dFdx(swHeightField) * swR1 + dFdy(swHeightField) * swR2);
-        // 远处法线强度随像素覆盖衰减：一个像素跨越多格时，bump 只是噪声。
-        swGradient *= swBumpDetail;
+        swGradient *= mix(0.65, swBumpDetail * 0.55, swKnown);
         normal = normalize(abs(swDet) * normal - swGradient);
-        // 水面：两层滚动法线在世界空间扰动球面法线（保留球面光照与太阳高光）。
+        // 3. 水面：双层三平面滚动波纹（通过星球旋转基转到视图空间，任意旋转下光照准确）。
         if (swWaterMask > 0.001) {
-          vec3 swEast = normalize(cross(vec3(0.0, 1.0, 0.0), swP) + vec3(0.0001));
-          vec3 swSouth = cross(swP, swEast);
-          float swStrength = mix(0.12, 0.55, swWaveDetailOut);
-          vec3 swWaterNormal = normalize(swP - swEast * swWaterNormalXY.x * swStrength - swSouth * swWaterNormalXY.y * swStrength);
-          // swWaterNormal 是世界空间法线；转到视图空间后替换（three 的 normal 是视图空间）。
-          normal = normalize((viewMatrix * vec4(swWaterNormal, 0.0)).xyz);
+          float swStrength = mix(0.16, 0.58, swWaveDetailOut);
+          vec3 swWaterObjN = normalize(swP + swWaterNormalPerturb * swStrength);
+          vec3 swWaterViewN = normalize(swObjToView0 * swWaterObjN.x + swObjToView1 * swWaterObjN.y + swObjToView2 * swWaterObjN.z);
+          normal = normalize(mix(normal, swWaterViewN, swWaterMask));
         }
       `);
   };
@@ -205,7 +215,7 @@ export function createPlanetSurface(radius: number): PlanetSurface {
   };
   textureListeners.add(refresh);
   mesh.userData.terrainTextureRefresh = refresh;
-  void loadWaterNormal().then((texture) => { uniforms.swWaterNormal.value = texture; });
+  void loadWaterNormal().then((texture) => { if (texture) uniforms.swWaterNormal.value = texture; });
   if (new URLSearchParams(window.location.search).get('terrainDebug') === '1') uniforms.swDebug.value = 1;
   return mesh;
 }

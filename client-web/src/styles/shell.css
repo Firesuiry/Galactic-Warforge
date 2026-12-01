@@ -1,13 +1,11 @@
-/* 全局壳：app 骨架 / page-shell / top-nav / 通知铃铛 */
+/* 全局壳：app 骨架 / page-shell / 舰桥浮层顶栏 / 警报条 / 通知铃铛 / 鸣谢 */
 
 .app-shell {
   display: flex;
   flex-direction: column;
   height: 100vh;
   min-height: 100vh;
-  /* 顶栏状态药丸在窄屏比视口宽：不裁剪的话整页 document 会横向溢出，
-     浏览器为「滚动到可见」会把整页横向滚走（地图画布随之位移，点格错位；试玩 1009 H）。
-     clip 只裁剪、不产生滚动容器，页面本身仍只纵向滚动。 */
+  /* clip 只裁剪、不产生滚动容器，防止窄屏横向滚动导致画布位移。 */
   overflow-x: clip;
 }
 
@@ -22,7 +20,7 @@
   min-width: 0;
 }
 
-/* V1 全息顶栏（归并基础定义：粘性定位/flex 来自基础，justify/gap/padding/描边/背景/阴影以 V1 为准） */
+/* 舰桥指挥顶栏：薄玻璃黑曜石带（44px 级）+ 底镜面微光发丝线 */
 .top-nav {
   position: sticky;
   top: 0;
@@ -30,52 +28,55 @@
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 12px;
-  /* 薄顶栏（§3.2）：44px 一级，行星页还要叠在地图上当半透明浮层。 */
+  gap: 10px;
   min-height: 44px;
   padding: 5px 14px;
-  border-bottom: 1px solid var(--border-glow);
+  border-bottom: 1px solid var(--border);
   background:
-    linear-gradient(180deg, rgba(5, 14, 18, 0.92), rgba(7, 18, 22, 0.82)),
-    radial-gradient(circle at 0% 0%, rgba(57, 230, 208, 0.12), transparent 42%);
-  box-shadow: 0 1px 0 rgba(57, 230, 208, 0.08), 0 8px 24px rgba(0, 0, 0, 0.4);
-  backdrop-filter: blur(12px);
+    linear-gradient(180deg, rgba(10, 18, 31, 0.92), rgba(6, 11, 20, 0.88)),
+    radial-gradient(ellipse 36% 140% at 0% 0%, rgba(56, 226, 208, 0.10), transparent 70%);
+  box-shadow:
+    inset 0 -1px 0 rgba(56, 226, 208, 0.12),
+    0 8px 26px rgba(0, 0, 0, 0.46);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
 
 .top-nav__brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
+  padding-right: 4px;
 }
 
-/* 品牌徽标：teal 发光方块 + Cpu 线稿（硅基主题） */
+/* 品牌徽标：钛金嵌青硅基核心 */
 .top-nav__brand-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-glow);
-  background: var(--accent-soft);
+  background: linear-gradient(180deg, rgba(56, 226, 208, 0.22), rgba(14, 34, 48, 0.85));
   color: var(--accent);
-  box-shadow: 0 0 12px rgba(57, 230, 208, 0.3);
+  box-shadow: inset 0 1px 0 rgba(196, 255, 248, 0.35), 0 0 12px rgba(56, 226, 208, 0.22);
 }
 
 .top-nav__title {
   font-family: var(--font-display);
-  font-size: 1.05rem;
+  font-size: 0.96rem;
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--text);
-  text-shadow: 0 0 14px rgba(57, 230, 208, 0.45);
+  text-shadow: 0 0 14px rgba(56, 226, 208, 0.28);
   white-space: nowrap;
 }
 
 .page-grid {
   display: grid;
-  gap: 20px;
+  gap: 18px;
 }
 
 /* 全屏地图页（行星页/战争页共用）：地图壳吃满 app-body，页级信息全部 HUD 悬浮 */
@@ -88,7 +89,6 @@
   overflow: hidden;
 }
 
-/* 全屏地图页：page-shell 去 padding/限宽，地图吃满剩余视口 */
 .page-shell:has(> .page-grid--map) {
   display: flex;
   flex-direction: column;
@@ -100,12 +100,12 @@
 .page-header {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .page-header h1 {
   margin: 0;
-  font-size: 2rem;
+  font-size: 1.85rem;
 }
 
 .page-header p {
@@ -117,7 +117,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 16px;
+  padding: 14px 18px;
 }
 
 .page-hero .page-header {
@@ -126,16 +126,16 @@
 
 .page-hero .page-header h1 {
   font-family: var(--font-display);
-  font-size: 1.6rem;
-  line-height: 1.1;
-  letter-spacing: 0.05em;
+  font-size: 1.5rem;
+  line-height: 1.15;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  text-shadow: 0 0 18px rgba(57, 230, 208, 0.28);
+  text-shadow: 0 0 16px rgba(56, 226, 208, 0.20);
 }
 
 .hero-actions {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
   justify-content: flex-end;
 }
@@ -171,8 +171,6 @@
   }
 }
 
-/* 归并基础定义与 V1 覆写：width/max-width/padding 以 V1 为准，flex/margin/min-height 来自基础定义；
-   块位置保持在响应式覆写之后，维持原层叠结果（≤820px 的 padding 覆写原本就不生效）。 */
 .page-shell {
   flex: 1;
   width: 100%;
@@ -180,80 +178,86 @@
   margin: 0 auto;
   min-height: 0;
   padding: 14px 16px 24px;
-  /* 路由转场：按 pathname 重挂载时重放（keyframes 见 components.css juice 区） */
   animation: page-enter var(--dur-slow) var(--ease);
 }
 
 .top-nav__status {
   display: flex;
   flex: 1;
-  /* 不换行 + 裁掉溢出：chip 是固定尺寸内容，一旦换行/溢出就会压到后面的
-     .top-nav__alerts 上，告警按钮盖住电力 chip 右端（缺电角标正好在最右侧），
-     缺电定位入口点不到（试玩 1010 F 实测）。装不下的低优先级 chip
-     （背包库存排最后）直接裁掉，电力 chip 保持在可点区域内。 */
+  align-items: center;
   flex-wrap: nowrap;
   min-width: 0;
   overflow: hidden;
-  gap: 8px;
+  gap: 6px;
 }
 
-/* 资源 chip：Icon + 文本，全息药丸 */
+/* 遥测芯片：精密倒角矩形，高对比等宽读数 */
 .top-nav__chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 10px 5px 6px;
+  gap: 5px;
+  padding: 4px 9px 4px 7px;
   border: 1px solid var(--border);
-  border-radius: 999px;
-  background: linear-gradient(135deg, rgba(57, 230, 208, 0.06), rgba(95, 176, 255, 0.03));
+  border-radius: var(--radius-sm);
+  background: linear-gradient(180deg, rgba(18, 30, 48, 0.72), rgba(9, 16, 28, 0.80));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.08);
   color: var(--text);
-  font-size: 0.78rem;
-  line-height: 1;
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  white-space: nowrap;
 }
 
-/* chip 数值：Orbitron + 等宽数字，对标群星资源栏 */
 .top-nav__chip-value {
   font-family: var(--font-display);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em;
 }
 
 .top-nav__chip--tick {
+  border-color: rgba(56, 226, 208, 0.28);
+  background: linear-gradient(180deg, rgba(16, 36, 48, 0.78), rgba(8, 20, 30, 0.84));
   font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
   letter-spacing: 0.05em;
   color: var(--accent);
 }
 
 .top-nav__chip--good {
-  border-color: rgba(110, 231, 183, 0.4);
-  box-shadow: 0 0 10px rgba(110, 231, 183, 0.18);
+  border-color: rgba(94, 230, 168, 0.36);
+  box-shadow: inset 0 1px 0 rgba(164, 255, 214, 0.14), 0 0 10px rgba(94, 230, 168, 0.12);
 }
 
 .top-nav__chip--danger {
-  border-color: rgba(255, 87, 87, 0.45);
-  color: #ffd2d2;
-  box-shadow: 0 0 10px rgba(255, 87, 87, 0.2);
+  border-color: rgba(255, 92, 102, 0.48);
+  background: linear-gradient(180deg, rgba(92, 22, 30, 0.65), rgba(48, 12, 18, 0.78));
+  color: #ffd0d4;
+  box-shadow: inset 0 1px 0 rgba(255, 164, 170, 0.16), 0 0 10px rgba(255, 92, 102, 0.18);
 }
 
-/* 电力 chip 可点击跳转（试玩报告 F：点它去当前活跃行星页查缺电建筑） */
 .top-nav__chip--button {
   cursor: pointer;
   font: inherit;
   text-align: left;
 }
 
-/* 缺电建筑角标：N 座建筑缺电 */
+.top-nav__chip--button:hover {
+  border-color: var(--border-glow);
+}
+
+/* 缺电建筑角标 */
 .top-nav__chip-alert {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 1px 6px 1px 4px;
-  border-radius: 999px;
-  background: rgba(255, 87, 87, 0.18);
-  color: #ffd2d2;
+  padding: 1px 5px 1px 4px;
+  border-radius: var(--radius-xs);
+  background: rgba(255, 92, 102, 0.24);
+  color: #ffd2d5;
   font-size: 0.68rem;
-  line-height: 1.4;
+  line-height: 1.3;
 }
 
 .top-nav__chip-alert-count {
@@ -264,7 +268,8 @@
 
 .top-nav__chip-delta {
   font-family: var(--font-display);
-  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.70rem;
   padding-left: 2px;
 }
 
@@ -276,14 +281,13 @@
   color: var(--danger);
 }
 
-/* 告警/电力缺口呼吸 */
 @keyframes sw-chip-pulse {
   0%,
   100% {
-    box-shadow: 0 0 8px rgba(255, 87, 87, 0.25);
+    box-shadow: inset 0 1px 0 rgba(255, 164, 170, 0.16), 0 0 6px rgba(255, 92, 102, 0.24);
   }
   50% {
-    box-shadow: 0 0 16px rgba(255, 87, 87, 0.55);
+    box-shadow: inset 0 1px 0 rgba(255, 164, 170, 0.24), 0 0 14px rgba(255, 92, 102, 0.52);
   }
 }
 
@@ -293,87 +297,95 @@
 
 .top-nav__chip--accent {
   border-color: var(--border-glow);
-  background: rgba(57, 230, 208, 0.14);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
 /* ============================================================
- * 群星式 HUD（期2）：图标菜单 / 警报 / 设置弹层 / Outliner
+ * 导航图标槽 / 右侧工具动作 / 设置弹层 / 通知铃铛
  * ============================================================ */
 
-/* 顶部图标菜单 */
 .top-nav__menu {
   display: flex;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 999px;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius);
   border: 1px solid var(--border);
-  background: rgba(8, 14, 28, 0.5);
+  background: rgba(4, 9, 16, 0.72);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
 }
 
 .top-nav__menu-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 999px;
+  width: 31px;
+  height: 30px;
+  border-radius: var(--radius-sm);
   color: var(--text-muted);
-  font-size: 1rem;
+  font-size: 0.96rem;
   line-height: 1;
   text-decoration: none;
   transition:
     color var(--dur-fast) var(--ease),
     background var(--dur-fast) var(--ease),
-    box-shadow var(--dur-fast) var(--ease),
-    transform var(--dur-fast) var(--ease);
+    box-shadow var(--dur-fast) var(--ease);
 }
 
 .top-nav__menu-btn:hover {
   color: var(--text);
-  background: rgba(57, 230, 208, 0.08);
-  transform: translateY(-1px);
+  background: var(--surface-2);
+  text-decoration: none;
 }
 
 .top-nav__menu-btn--active {
   color: var(--accent);
-  background: rgba(57, 230, 208, 0.14);
-  box-shadow: 0 0 12px rgba(57, 230, 208, 0.25);
+  background: linear-gradient(180deg, rgba(56, 226, 208, 0.18), rgba(56, 226, 208, 0.08));
+  box-shadow:
+    inset 0 1px 0 var(--specular-top-accent),
+    inset 0 -2px 0 var(--accent),
+    0 0 10px rgba(56, 226, 208, 0.18);
 }
 
-/* 右侧动作区：保存 / 设置 */
 .top-nav__actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  margin-left: auto;
 }
 
 .top-nav__icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 999px;
+  width: 31px;
+  height: 31px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: rgba(8, 14, 28, 0.5);
-  font-size: 1rem;
+  background: linear-gradient(180deg, rgba(18, 30, 48, 0.74), rgba(9, 16, 28, 0.82));
+  color: var(--text-muted);
+  font-size: 0.96rem;
   line-height: 1;
   cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.08);
   transition:
+    color var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
-    box-shadow var(--dur-fast) var(--ease),
-    transform var(--dur-fast) var(--ease);
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
 }
 
 .top-nav__icon-btn:hover:not(:disabled) {
+  color: var(--text);
   border-color: var(--border-glow);
-  box-shadow: 0 0 10px rgba(57, 230, 208, 0.2);
-  transform: translateY(-1px);
+  background: linear-gradient(180deg, rgba(26, 44, 66, 0.88), rgba(14, 24, 40, 0.90));
+  box-shadow: inset 0 1px 0 var(--specular-top-accent), 0 0 10px rgba(56, 226, 208, 0.16);
 }
 
 .top-nav__icon-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
@@ -385,19 +397,17 @@
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  z-index: 30;
+  z-index: 50;
   display: grid;
   gap: 10px;
-  min-width: 240px;
+  min-width: 248px;
   padding: 14px;
   border-radius: var(--radius);
-  border: 1px solid var(--border-glow);
+  border: 1px solid var(--border-strong);
   background: var(--popover-bg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  box-shadow:
-    0 0 20px rgba(57, 230, 208, 0.05),
-    0 16px 40px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-popover);
   animation: starmap-card-in var(--dur) var(--ease);
 }
 
@@ -406,7 +416,7 @@
   justify-content: space-between;
   gap: 12px;
   color: var(--text);
-  font-size: 0.85rem;
+  font-size: 0.82rem;
 }
 
 .top-nav__settings-row--accent {
@@ -422,12 +432,13 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
 }
 
 .top-nav__logout {
   width: 100%;
 }
-
 
 /* 铃铛 + 历史面板 */
 .notification-bell {
@@ -445,12 +456,15 @@
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(4, 7, 13, 0.9);
   background: var(--danger);
   color: #fff;
-  font-size: 0.62rem;
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.6rem;
   font-weight: 700;
-  line-height: 16px;
+  line-height: 14px;
   text-align: center;
 }
 
@@ -458,25 +472,26 @@
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  z-index: 40;
-  width: 300px;
+  z-index: 50;
+  width: 310px;
   max-height: 60vh;
   overflow-y: auto;
   padding: 12px;
   border-radius: var(--radius);
-  border: 1px solid var(--border-glow);
+  border: 1px solid var(--border-strong);
   background: var(--popover-bg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  box-shadow:
-    0 0 20px rgba(57, 230, 208, 0.05),
-    0 16px 40px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-popover);
   animation: starmap-card-in var(--dur) var(--ease);
 }
 
 .notification-bell__panel-title {
-  font-size: 0.78rem;
+  font-family: var(--font-display);
+  font-size: 0.72rem;
   font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
   color: var(--text-muted);
   margin-bottom: 8px;
 }
@@ -496,18 +511,18 @@
   list-style: none;
 }
 
-/* 历史分组：断电类置顶单独一组（试玩报告 F——断电告警被产线吞吐告警淹没） */
 .notification-bell__group + .notification-bell__group {
   margin-top: 10px;
   padding-top: 8px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--line-1);
 }
 
 .notification-bell__group-title {
   margin-bottom: 4px;
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -523,38 +538,29 @@
   padding: 6px 8px;
   border: none;
   border-left: 2px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: none;
   color: var(--text);
   font-size: 0.76rem;
   text-align: left;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
 }
 
 .notification-bell__item:hover {
-  background: var(--surface-3);
+  background: var(--surface-2);
 }
 
-.notification-bell__item--info {
-  border-left-color: var(--accent);
-}
-
-.notification-bell__item--success {
-  border-left-color: var(--good);
-}
-
-.notification-bell__item--warning {
-  border-left-color: var(--amber);
-}
-
-.notification-bell__item--danger {
-  border-left-color: var(--danger);
-}
+.notification-bell__item--info { border-left-color: var(--accent); }
+.notification-bell__item--success { border-left-color: var(--good); }
+.notification-bell__item--warning { border-left-color: var(--amber); }
+.notification-bell__item--danger { border-left-color: var(--danger); }
 
 .notification-bell__item-time {
   flex-shrink: 0;
   font-family: var(--font-display);
-  font-size: 0.66rem;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.64rem;
   color: var(--text-dim);
 }
 
@@ -572,47 +578,131 @@
   white-space: nowrap;
 }
 
-/* 顶栏关键库存 + 完整库存弹层 */
-/* 背包 chip 是最低优先级：状态区装不下时先裁掉它们（min-width:0 + overflow:hidden
-   让这一块成为唯一的收缩对象），电力 chip 因此不会被挤出 .top-nav__status 的盒子、
-   压到告警按钮下面（试玩 1010 F 实测：chip 右端的缺电角标曾被按钮盖住点不到）。 */
-.top-nav__inventory { position:relative; display:flex; flex:0 1 auto; min-width:0; overflow:hidden; }
-.top-nav__inventory-btn { display:flex; gap:4px; padding:0; border:0; background:none; color:inherit; cursor:pointer; min-width:0; overflow:hidden; }
-.top-nav__inventory-btn:hover .top-nav__chip { border-color:var(--border-glow); }
-.top-nav__chip-label { font-size:.68rem; color:var(--text-muted); max-width:4.5em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.top-nav__chip--inventory-summary { white-space:nowrap; }
-.top-nav__inventory-panel { position:absolute; top:calc(100% + 6px); left:0; z-index:60; min-width:220px; max-height:360px; overflow-y:auto; padding:8px 10px; border:1px solid var(--border-glow, #39e6d055); border-radius:6px; background:#08111df2; box-shadow:0 8px 24px #000a; }
-.top-nav__inventory-title { font-size:.75rem; color:var(--text-muted); margin-bottom:6px; }
-.top-nav__inventory-panel ul { list-style:none; margin:0; padding:0; display:grid; gap:3px; }
-.top-nav__inventory-panel li { display:grid; grid-template-columns:16px 1fr auto auto; align-items:center; gap:6px; font-size:.78rem; }
-.top-nav__inventory-slots { font-size:.72rem; color:var(--text-muted); font-variant-numeric:tabular-nums; }
-.top-nav__inventory-panel li strong { font-variant-numeric:tabular-nums; }
-.top-nav__inventory-empty { font-size:.78rem; color:var(--text-muted); }
-@media(max-width:1500px) { .top-nav__chip-label { display:none; } }
-.top-nav__status { flex-wrap:nowrap; }
-/* 背包 chip 是「次要信息」：空间不够时优先裁掉它们，把位置留给电力 chip
-   （缺电告警的定位入口不能被覆盖）。第 1 个 chip 是格数/机甲 ID（契约要求可见），
-   后面才是关键物品 chip，所以裁切从第 4 / 第 3 个开始。 */
-@media(max-width:1500px) { .top-nav__inventory-btn .top-nav__chip:nth-child(n+4) { display:none; } }
-@media(max-width:1400px) { .top-nav__inventory-btn .top-nav__chip:nth-child(n+3) { display:none; } }
-.top-nav__status { min-width:0; }
+/* 顶栏关键库存 + 完整库存弹层（低优先级收缩，永不挤占电力 chip） */
+.top-nav__inventory {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.top-nav__inventory-btn {
+  display: flex;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.top-nav__inventory-btn:hover .top-nav__chip {
+  border-color: var(--border-glow);
+}
+
+.top-nav__chip-label {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  max-width: 4.5em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.top-nav__chip--inventory-summary {
+  white-space: nowrap;
+}
+
+.top-nav__inventory-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 60;
+  min-width: 240px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--popover-bg);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-popover);
+}
+
+.top-nav__inventory-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line-1);
+}
+
+.top-nav__inventory-panel ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.top-nav__inventory-panel li {
+  display: grid;
+  grid-template-columns: 16px 1fr auto auto;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  font-size: 0.78rem;
+}
+
+.top-nav__inventory-panel li:hover {
+  background: var(--surface-1);
+}
+
+.top-nav__inventory-slots {
+  font-size: 0.7rem;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.top-nav__inventory-panel li strong {
+  font-family: var(--font-display);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.top-nav__inventory-empty {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  padding: 8px 0;
+}
+
+@media (max-width: 1500px) {
+  .top-nav__chip-label { display: none; }
+  .top-nav__inventory-btn .top-nav__chip:nth-child(n+4) { display: none; }
+}
+
+@media (max-width: 1400px) {
+  .top-nav__inventory-btn .top-nav__chip:nth-child(n+3) { display: none; }
+}
 
 /* ============================================================
-   §3.2 行星页：顶栏叠在地图上（半透明浮层，不占布局高度）
-   ============================================================
-   地图要占满视口，顶栏就必须「浮」在它上面而不是压着它：
-   行星页的 .app-body 不再是普通流（absolute 铺满壳），顶栏脱离文档流浮在其上，
-   地图壳自己撑满整个 app-shell 高度。参考戴森球计划——顶栏是贴边的一条薄玻璃，
-   不是一条把画面推下去的黑带。 */
+   §3.2 行星页：顶栏叠在 3D 地图上（薄透明玻璃浮层，最大化视口）
+   ============================================================ */
+.app-shell:has(.planet-map-shell) {
+  position: relative;
+}
+
 .app-shell:has(.planet-map-shell) .app-body {
   position: absolute;
   inset: 0;
   display: block;
-}
-
-/* .app-body 是 absolute：定位包含块必须是 .app-shell 自己。 */
-.app-shell:has(.planet-map-shell) {
-  position: relative;
 }
 
 .app-shell:has(.planet-map-shell) .app-body > .page-shell {
@@ -626,26 +716,22 @@
   left: 0;
   right: 0;
   background:
-    linear-gradient(180deg, rgba(5, 14, 18, 0.86), rgba(7, 18, 22, 0.58) 70%, rgba(7, 18, 22, 0));
-  border-bottom: 1px solid rgba(57, 230, 208, 0.16);
-  box-shadow: none;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+    linear-gradient(180deg, rgba(5, 10, 18, 0.86) 0%, rgba(6, 12, 22, 0.68) 72%, rgba(6, 12, 22, 0.14) 100%);
+  border-bottom: 1px solid rgba(132, 182, 218, 0.18);
+  box-shadow:
+    inset 0 -1px 0 rgba(56, 226, 208, 0.10),
+    0 8px 24px rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   pointer-events: auto;
 }
 
-/* 顶栏只有一条 44px 的玻璃带：内部控件同步收薄，别把带子撑高。 */
-.app-shell:has(.planet-map-shell) .top-nav__brand-mark { width: 26px; height: 26px; border-radius: 7px; }
-.app-shell:has(.planet-map-shell) .top-nav__title { font-size: 0.86rem; }
-.app-shell:has(.planet-map-shell) .top-nav__icon-btn { width: 30px; height: 30px; }
-.app-shell:has(.planet-map-shell) .top-nav__chip { padding: 4px 9px; font-size: 0.78rem; }
+.app-shell:has(.planet-map-shell) .top-nav__brand-mark { width: 26px; height: 26px; border-radius: var(--radius-sm); }
+.app-shell:has(.planet-map-shell) .top-nav__title { font-size: 0.84rem; letter-spacing: 0.12em; }
+.app-shell:has(.planet-map-shell) .top-nav__icon-btn { width: 29px; height: 29px; }
+.app-shell:has(.planet-map-shell) .top-nav__menu-btn { width: 29px; height: 28px; }
+.app-shell:has(.planet-map-shell) .top-nav__chip { padding: 4px 8px 4px 6px; font-size: 0.74rem; }
 
-/* §3.2 行星页 HUD 顶部基线：顶栏在行星页是叠在地图上的浮层，所有顶部 HUD
-   （行星胶囊/视图切换/调试面板/抽屉把手/左侧图标栏）都从这条基线往下排。
-   定义在 .app-shell 上而不是 .planet-map-shell：地图壳与 .toast-stack 都是它的后代，
-   一处定义两边都拿得到（toast 栈在 .app-body 之外，定义在壳上它会读不到）。
-   数值按顶栏实测高度：宽屏 53px 顶栏 → 56px 基线；≤900px 两行 84px → 96px
-   （≤430px 隐藏状态 chip 行后仍是两行，同一档）。 */
 .app-shell:has(.planet-map-shell) {
   --planet-top-inset: 56px;
   --planet-toast-top: 56px;
@@ -658,35 +744,23 @@
   }
 }
 
-/* 顶栏之下的居中窄条（警报条，§3.3）叠在地图上，与顶栏共用同一套玻璃语言。 */
 .app-shell:has(.planet-map-shell) .alert-bar { top: 50px; }
 
-/* §3.2：toast 栈移到右上角后，窄屏上会盖住行星胶囊/视图切换（顶栏折成三行，HUD 基线更低）。
-   让行星页的 toast 栈从 --planet-toast-top 开始排（宽屏 56px = 顶栏下沿，窄屏由 planet.css 抬高）。 */
 .app-shell:has(.planet-map-shell) .toast-stack {
   top: var(--planet-toast-top, 56px);
   max-height: min(70vh, calc(100dvh - var(--planet-toast-top, 56px) - 24px));
 }
 
 @media (max-width: 900px) {
-  /* 窄屏顶栏本来就折成两行，浮动版本让它压住更多地图：仍浮着，但更矮更密。 */
-  .app-shell:has(.planet-map-shell) .top-nav { padding: 4px 8px; gap: 6px; }
-  .app-shell:has(.planet-map-shell) .alert-bar { top: 46px; }
-}
-
-/* §3.2 行星页窄屏顶栏重排：通用 ≤900px 规则把顶栏折成 column（品牌/导航/状态/动作
-   各占一行，390px 实测 173px 高），行星页的地图要占满视口，这样太贵。这里按用途重排：
-   行 1 = 徽标 + 导航图标（标题文字对定位地图无用，窄屏隐藏），行 2 = 右侧动作 +
-   状态 chip（横向滚动）。两行 84px，HUD 基线 96px 站得住。 */
-@media (max-width: 900px) {
   .app-shell:has(.planet-map-shell) .top-nav {
-    /* shell.css 的通用 ≤900px 规则把顶栏折成 column（品牌/导航/状态/动作各占一行，
-       390px 实测 173px 高）。行星页改成 wrap 的横排：三行压到两行。 */
+    padding: 4px 8px;
+    gap: 6px;
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
     row-gap: 4px;
   }
+  .app-shell:has(.planet-map-shell) .alert-bar { top: 46px; }
   .app-shell:has(.planet-map-shell) .top-nav__title { display: none; }
   .app-shell:has(.planet-map-shell) .top-nav__brand { order: 1; }
   .app-shell:has(.planet-map-shell) .top-nav__menu { order: 2; }
@@ -700,18 +774,13 @@
   .app-shell:has(.planet-map-shell) .top-nav__status::-webkit-scrollbar { display: none; }
 }
 
-/* 手机竖屏：导航图标一行装不下 8 个 + 右侧动作，状态 chip 再挤在同一行会把顶栏撑到
-   三行（390px 实测 137px）。隐藏状态 chip（tick/矿产/能量/电力/库存的数字在行星胶囊
-   展开态与工作台详情里都有），顶栏保持两行，HUD 基线 96px 才站得住。 */
 @media (max-width: 430px) {
   .app-shell:has(.planet-map-shell) .top-nav__status { display: none; }
 }
 
 /* ============================================================
-   §3.3 警报条：顶栏下方居中的窄条
-   ============================================================
-   收起态只有一条（图标 · 类型 · 建筑 · tick）+ 总数徽标 + 展开箭头，宽度贴着内容，
-   绝不铺满；展开态是下拉列表（最多 8 条、可滚动）。无警报时组件返回 null，整条不存在。 */
+   §3.3 警报条：顶栏下方居中战术提醒胶囊
+   ============================================================ */
 .alert-bar {
   position: fixed;
   left: 50%;
@@ -733,27 +802,27 @@
   gap: 8px;
   max-width: 100%;
   padding: 4px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--border-glow);
-  background: rgba(8, 14, 28, 0.82);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  border-left-width: 3px;
+  background: var(--glass-hud-strong);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   box-shadow: var(--shadow-hud);
   color: var(--text);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   cursor: pointer;
   pointer-events: auto;
   transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .alert-bar__summary:hover {
-  background: rgba(12, 22, 38, 0.9);
+  background: rgba(14, 24, 40, 0.92);
 }
 
-/* 三档严重度：左缘色条 + 图标同色（沿用既有 info/warning/danger 色板）。 */
-.alert-bar__summary--info { border-color: rgba(95, 176, 255, 0.5); color: #cfe4ff; }
-.alert-bar__summary--warning { border-color: rgba(255, 180, 84, 0.5); color: #ffe3b8; }
-.alert-bar__summary--danger { border-color: rgba(255, 107, 107, 0.55); color: #ffd2d2; }
+.alert-bar__summary--info { border-color: rgba(98, 182, 255, 0.36); border-left-color: var(--accent-2); color: #d4e8ff; }
+.alert-bar__summary--warning { border-color: rgba(242, 184, 87, 0.42); border-left-color: var(--amber); color: #ffe6bc; }
+.alert-bar__summary--danger { border-color: rgba(255, 92, 102, 0.48); border-left-color: var(--danger); color: #ffd4d8; }
 .alert-bar__summary--danger svg { color: var(--danger); animation: sw-chip-pulse 2.4s var(--ease) infinite; }
 .alert-bar__summary--warning svg { color: var(--amber); }
 
@@ -772,8 +841,9 @@
 
 .alert-bar__tick {
   color: var(--text-dim);
+  font-family: var(--font-display);
   font-variant-numeric: tabular-nums;
-  font-size: 0.72rem;
+  font-size: 0.68rem;
 }
 
 .alert-bar__count {
@@ -783,58 +853,56 @@
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 999px;
-  background: rgba(255, 107, 107, 0.16);
-  border: 1px solid rgba(255, 107, 107, 0.35);
-  color: #ffd2d2;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(56, 226, 208, 0.25);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-family: var(--font-display);
-  font-size: 0.7rem;
+  font-size: 0.66rem;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .alert-bar__list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  width: min(420px, calc(100vw - 32px));
+  gap: 3px;
+  min-width: 280px;
+  max-width: min(440px, calc(100vw - 32px));
   max-height: 280px;
   overflow-y: auto;
   margin: 0;
-  padding: 5px;
+  padding: 6px;
   list-style: none;
   border-radius: var(--radius);
-  border: 1px solid var(--border-glow);
+  border: 1px solid var(--border-strong);
   background: var(--popover-bg);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-popover);
   pointer-events: auto;
-  animation: alert-bar-in var(--dur-fast) var(--ease);
-}
-
-@keyframes alert-bar-in {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: translateY(0); }
+  animation: starmap-card-in var(--dur-fast) var(--ease);
 }
 
 .alert-bar__row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   width: 100%;
-  padding: 5px 8px;
+  padding: 6px 8px;
   border: none;
   border-left: 2px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: none;
   color: var(--text);
   font-size: 0.76rem;
   text-align: left;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
 }
 
 .alert-bar__row:hover {
-  background: rgba(57, 230, 208, 0.08);
+  background: rgba(56, 226, 208, 0.10);
 }
 
 .alert-bar__row--info { border-left-color: var(--accent-2); }
@@ -844,7 +912,7 @@
 .alert-bar__row--warning svg { color: var(--amber); }
 .alert-bar__row--danger svg { color: var(--danger); }
 
-.alert-bar__row-type { white-space: nowrap; }
+.alert-bar__row-type { white-space: nowrap; font-weight: 600; }
 
 .alert-bar__row-building {
   flex: 1;
@@ -858,56 +926,61 @@
   color: var(--text-muted);
 }
 
-/* 建筑短标（id）：同名建筑靠它区分（「采矿机 b-33」）。 */
 .alert-bar__row-tag {
   flex: 0 0 auto;
   padding: 0 4px;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.06);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-1);
+  background: var(--surface-1);
   color: var(--text-dim);
   font-family: var(--font-display);
-  font-size: 0.68rem;
+  font-size: 0.64rem;
   letter-spacing: 0.04em;
 }
 
 .alert-bar__row-count {
   color: var(--amber);
+  font-family: var(--font-display);
+  font-size: 0.72rem;
   font-variant-numeric: tabular-nums;
 }
 
 .alert-bar__row-tick {
   color: var(--text-dim);
+  font-family: var(--font-display);
   font-variant-numeric: tabular-nums;
-  font-size: 0.7rem;
+  font-size: 0.66rem;
 }
 
-/* 传送带堵塞条目的细节（位置：件数 时长）：比建筑名更弱一档，不抢标签的注意力。 */
 .alert-bar__row-detail {
   color: var(--text-dim);
   font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-/* 未绑定机甲：灰色只读 chip（契约 §7.3 第 1 条，悬浮提示去行星上接管）。 */
+/* 未绑定机甲：灰色只读 chip（契约 §7.3 第 1 条） */
 .top-nav__chip--muted {
-  border-color: rgba(138, 148, 166, 0.32);
-  background: rgba(138, 148, 166, 0.07);
+  border-color: rgba(138, 152, 174, 0.28);
+  background: rgba(138, 152, 174, 0.08);
   color: var(--text-muted);
   cursor: help;
 }
 
-/* 设置面板：音量混音（第 23 轮音频） */
+/* 设置面板：音量混音 */
 .top-nav__settings-section {
   display: grid;
   gap: 8px;
   padding-bottom: 10px;
-  border-bottom: 1px solid var(--border-glow);
+  border-bottom: 1px solid var(--line-2);
 }
 
 .top-nav__settings-section-title {
   color: var(--text-muted);
-  font-size: 0.78rem;
-  letter-spacing: 0.08em;
+  font-family: var(--font-display);
+  font-size: 0.70rem;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
 }
 
 .audio-mix {
@@ -917,10 +990,10 @@
 
 .audio-mix__row {
   display: grid;
-  grid-template-columns: 52px 1fr 30px;
+  grid-template-columns: 52px 1fr 32px;
   align-items: center;
   gap: 8px;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--text);
 }
 
@@ -935,32 +1008,37 @@
 
 .audio-mix__value {
   text-align: right;
-  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: 0.72rem;
   font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
 }
 
 .audio-mix__mute {
-  margin-top: 4px;
-  width: 100%;
+  justify-self: start;
+  margin-top: 2px;
 }
 
-/* 鸣谢弹窗（第 23 轮 3A models）：第三方素材署名 */
 .top-nav__settings-credits {
   width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--border-glow);
-  border-radius: var(--radius);
-  background: transparent;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-2);
+  background: var(--surface-1);
   color: var(--text-muted);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   text-align: left;
   cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .top-nav__settings-credits:hover {
   color: var(--accent);
+  border-color: var(--border-glow);
+  background: var(--accent-soft);
 }
 
+/* 鸣谢弹窗 */
 .credits-backdrop {
   position: fixed;
   inset: 0;
@@ -968,8 +1046,9 @@
   display: grid;
   place-items: center;
   padding: 24px;
-  background: rgba(6, 10, 14, 0.72);
-  backdrop-filter: blur(3px);
+  background: rgba(4, 7, 13, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 
 .credits-dialog {
@@ -978,10 +1057,10 @@
   width: min(760px, 100%);
   max-height: min(84vh, 900px);
   padding: 18px 20px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border-glow);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-strong);
   background: var(--popover-bg);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  box-shadow: var(--shadow-popover);
 }
 
 .credits-dialog__header {
@@ -989,15 +1068,19 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-1);
 }
 
 .credits-dialog__title {
   margin: 0;
-  font-size: 1.05rem;
+  font-family: var(--font-display);
+  font-size: 1rem;
+  letter-spacing: 0.08em;
 }
 
 .credits-dialog__note {
-  margin: 6px 0 10px;
+  margin: 8px 0 10px;
   color: var(--text-muted);
   font-size: 0.82rem;
 }
@@ -1012,7 +1095,9 @@
 .credits-group__title {
   margin: 0 0 6px;
   color: var(--accent);
-  font-size: 0.88rem;
+  font-family: var(--font-display);
+  font-size: 0.82rem;
+  letter-spacing: 0.08em;
 }
 
 .credits-group__list {
@@ -1024,17 +1109,17 @@
 }
 
 .credits-entry {
-  padding: 8px 10px;
-  border-radius: var(--radius);
-  border: 1px solid rgba(120, 160, 180, 0.18);
-  background: rgba(12, 20, 26, 0.6);
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-2);
+  background: var(--surface-1);
 }
 
 .credits-entry__head {
   display: flex;
   justify-content: space-between;
   gap: 10px;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
 }
 
 .credits-entry__title {
@@ -1044,7 +1129,7 @@
 
 .credits-entry__license {
   color: var(--text-muted);
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   white-space: nowrap;
 }
 
@@ -1054,12 +1139,12 @@
   gap: 10px;
   margin-top: 2px;
   color: var(--text-muted);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
 }
 
 .credits-entry__changes {
   margin-top: 4px;
   color: var(--text-muted);
   font-size: 0.74rem;
-  line-height: 1.35;
+  line-height: 1.4;
 }

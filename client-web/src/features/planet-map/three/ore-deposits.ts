@@ -1,66 +1,120 @@
 /**
- * 矿脉露头（第 23 轮 3A 画质地表分支）。
+ * 矿脉露头（AAA 视觉升级）：
  *
- * 从 `industrial-models.ts` 的 `resource()` 迁出并重做：按资源 kind 区分造型与材质——
- * 铁矿（锈红褐岩 + 金属闪点）、铜矿（青绿铜锈 + 橙铜）、煤（黑亮块）、石矿（浅色岩）、
- * 硅矿（半透明淡蓝晶簇）、钛矿（银蓝晶体）、原油（深色油池 + 虹彩）、水/硫酸（液池）、
- * 原木（树）、植物燃料（灌木）、其它稀有矿（按 `itemColor()` 取色的晶体变体）。
+ * 按资源 kind 赋予一眼可辨的几何轮廓与物理材质特征：
+ * - 铁矿：赤铁锈岩座 + 斜插黑亮磁铁矿金属脉板（高金属光泽）；
+ * - 铜矿：孔雀石绿青岩座 + 放射状红铜棱条与晶块；
+ * - 煤：黑岩座 + 阶梯状高光无烟煤晶块；
+ * - 石矿：浅灰花岗岩座 + 层理碎石基座；
+ * - 硅矿/稀有晶簇：暗玄武岩扫描矿座 + 多层六角斜棱晶柱 + 校准 HDR 内部微光；
+ * - 钛矿：暗板岩矿座 + 锐利银蓝高金属棱片；
+ * - 原油/水/硫酸：环状岩脊火山口井缘 + 薄膜干涉虹彩/波纹/冒泡 HDR 液面；
+ * - 原木/植物燃料：分离树干与多层树冠 / 灌木枝丛，彻底告别单色三圆锥。
  *
- * 约束（与旧 `resource()` 相同）：
- * - 同 kind 共享几何与材质（模块级缓存，Instanced/StaticBatches 可合批），不逐实例克隆；
- * - 按位置确定性摆放（同一资源每次重建完全一致）；
- * - 只做表现：拾取仍打在数学球面上（场景按 `userData.tile` 拾取，这里不参与）；
- * - 液面虹彩/微光是时间的纯函数：`setOreDepositTime(0)`（冻结）即固定相位。
+ * 约束（全部保持不变）：
+ * - 同 kind + variant 共享几何与材质（模块级缓存，StaticBatches 可合批）；
+ * - 确定性摆放（冻结时 `setOreDepositTime(0)` 相位固定）；
+ * - 只做表现：拾取仍打在数学球面上。
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { getItemColorValue } from '../item-colors';
+import { EMISSIVE_TIERS } from './palette';
 import { preloadRockMeshes, type RockMeshAsset } from './terrain/rock-meshes';
 
 const UP = new THREE.Vector3(0, 1, 0);
 
 export type OreKind = 'rock' | 'crystal' | 'liquid' | 'tree' | 'bush';
+type RockSilhouette = 'iron' | 'copper' | 'coal' | 'stone' | 'titanium';
 
 export interface OreProfile {
   kind: OreKind;
-  /** 岩石 / 树干 / 液池底色（hex）。 */
+  silhouette?: RockSilhouette;
+  /** 岩石 / 树干 / 液池井缘底色（hex）。 */
   base: string;
-  /** 晶体 / 闪点 / 树冠色（hex）。 */
+  /** 晶体 / 金属脉 / 树冠 / 液面色（hex）。 */
   accent: string;
-  /** 粗糙度、金属度（岩石用）。 */
   roughness: number;
   metalness: number;
-  /** 晶体是否半透明（硅/钛/稀有晶簇）。 */
+  accentRoughness?: number;
+  accentMetalness?: number;
   translucent?: boolean;
-  /** 液面是否虹彩（原油）。 */
   iridescent?: boolean;
-  /** 自发光强度（硫酸/晶体微光）。 */
   glow?: number;
 }
 
-/**
- * kind → 造型档案。键是服务端 `resource.kind`（目录物品 ID），
- * 正则兜底顺序从具体到宽泛，未知稀有矿走 `rare`。
- */
 const PROFILES: Record<string, OreProfile> = {
-  // 岩石类底色在扫描岩石的 albedo 上再乘一次：比纯色亮一档，避免在新光照下读成黑块。
-  iron_ore: { kind: 'rock', base: '#7d5540', accent: '#c9a273', roughness: 0.82, metalness: 0.25 },
-  copper_ore: { kind: 'rock', base: '#566f5f', accent: '#b98a55', roughness: 0.78, metalness: 0.30 },
-  coal: { kind: 'rock', base: '#24272c', accent: '#4a5058', roughness: 0.55, metalness: 0.18 },
-  stone_ore: { kind: 'rock', base: '#8f948a', accent: '#b6b8ab', roughness: 0.95, metalness: 0.04 },
-  silicon_ore: { kind: 'crystal', base: '#41636d', accent: '#9fd8e0', roughness: 0.18, metalness: 0.12, translucent: true, glow: 0.35 },
-  titanium_ore: { kind: 'rock', base: '#6a7486', accent: '#c3d2e4', roughness: 0.42, metalness: 0.55 },
-  crude_oil: { kind: 'liquid', base: '#140b1c', accent: '#3a2a55', roughness: 0.07, metalness: 0.45, iridescent: true },
-  water: { kind: 'liquid', base: '#2c6f86', accent: '#7fd0e0', roughness: 0.1, metalness: 0.05 },
-  sulfuric_acid: { kind: 'liquid', base: '#7d8f22', accent: '#c9e04a', roughness: 0.12, metalness: 0.08, glow: 0.5 },
-  log: { kind: 'tree', base: '#58402e', accent: '#3f5a32', roughness: 0.9, metalness: 0 },
-  plant_fuel: { kind: 'bush', base: '#42502c', accent: '#6b7f3e', roughness: 0.92, metalness: 0 },
+  iron_ore: {
+    kind: 'rock', silhouette: 'iron',
+    base: '#7c513c', accent: '#d8b080',
+    roughness: 0.78, metalness: 0.28, accentRoughness: 0.24, accentMetalness: 0.88,
+    glow: EMISSIVE_TIERS.subtle * 0.55,
+  },
+  copper_ore: {
+    kind: 'rock', silhouette: 'copper',
+    base: '#4d6d5f', accent: '#e48d48',
+    roughness: 0.76, metalness: 0.26, accentRoughness: 0.22, accentMetalness: 0.90,
+    glow: EMISSIVE_TIERS.subtle * 0.65,
+  },
+  coal: {
+    kind: 'rock', silhouette: 'coal',
+    base: '#20242a', accent: '#363d47',
+    roughness: 0.56, metalness: 0.16, accentRoughness: 0.20, accentMetalness: 0.36,
+  },
+  stone_ore: {
+    kind: 'rock', silhouette: 'stone',
+    base: '#94998e', accent: '#c0c2b4',
+    roughness: 0.90, metalness: 0.04, accentRoughness: 0.84, accentMetalness: 0.06,
+  },
+  silicon_ore: {
+    kind: 'crystal',
+    base: '#344c56', accent: '#8ee8f5',
+    roughness: 0.78, metalness: 0.14, accentRoughness: 0.14, accentMetalness: 0.28,
+    translucent: true, glow: EMISSIVE_TIERS.indicator * EMISSIVE_TIERS.coolLuminanceBoost,
+  },
+  titanium_ore: {
+    kind: 'rock', silhouette: 'titanium',
+    base: '#525d70', accent: '#cde0f5',
+    roughness: 0.54, metalness: 0.45, accentRoughness: 0.18, accentMetalness: 0.92,
+    glow: EMISSIVE_TIERS.subtle * 0.95,
+  },
+  crude_oil: {
+    kind: 'liquid',
+    base: '#2b2832', accent: '#120a1c',
+    roughness: 0.84, metalness: 0.12, accentRoughness: 0.06, accentMetalness: 0.55,
+    iridescent: true,
+  },
+  water: {
+    kind: 'liquid',
+    base: '#4f6266', accent: '#2e88a3',
+    roughness: 0.82, metalness: 0.06, accentRoughness: 0.08, accentMetalness: 0.08,
+  },
+  sulfuric_acid: {
+    kind: 'liquid',
+    base: '#4d5234', accent: '#c9eb3b',
+    roughness: 0.82, metalness: 0.08, accentRoughness: 0.12, accentMetalness: 0.10,
+    glow: EMISSIVE_TIERS.indicator,
+  },
+  log: {
+    kind: 'tree',
+    base: '#5a3f2b', accent: '#3d6332',
+    roughness: 0.90, metalness: 0, accentRoughness: 0.82, accentMetalness: 0,
+  },
+  plant_fuel: {
+    kind: 'bush',
+    base: '#44522d', accent: '#769842',
+    roughness: 0.90, metalness: 0, accentRoughness: 0.80, accentMetalness: 0,
+  },
 };
 
-/** 稀有/未列出的晶体变体：颜色走客户端物品配色表。 */
 function rareProfile(kind: string): OreProfile {
-  const color = getItemColorValue(kind, '#c9a7ff');
-  return { kind: 'crystal', base: '#3a3446', accent: color, roughness: 0.22, metalness: 0.3, translucent: true, glow: 0.45 };
+  const accent = getItemColorValue(kind, '#c9a7ff');
+  return {
+    kind: 'crystal',
+    base: '#332d42', accent,
+    roughness: 0.76, metalness: 0.22, accentRoughness: 0.16, accentMetalness: 0.35,
+    translucent: true, glow: EMISSIVE_TIERS.indicator * EMISSIVE_TIERS.coolLuminanceBoost,
+  };
 }
 
 export function oreProfile(kind: string): OreProfile {
@@ -73,20 +127,21 @@ export function oreProfile(kind: string): OreProfile {
   if (/iron/.test(kind)) return PROFILES.iron_ore;
   if (/copper/.test(kind)) return PROFILES.copper_ore;
   if (/coal|graphite/.test(kind)) return PROFILES.coal;
-  if (/stone|rock|ore/.test(kind)) return PROFILES.stone_ore;
+  if (/stone|rock|limestone/.test(kind)) return PROFILES.stone_ore;
+  if (/silicon/.test(kind)) return PROFILES.silicon_ore;
+  if (/titanium/.test(kind)) return PROFILES.titanium_ore;
   return rareProfile(kind);
 }
 
-/** 时间 uniform：液面虹彩与晶体微光共用一个（冻结时写 0）。 */
 const oreTime = { value: 0 };
 
-/** 冻结/恢复：场景每帧调用（与草摆同一个时间源）。 */
+/** 推进液面虹彩与微光相位；冻结/减弱动效时传 0 保证逐帧一致。 */
 export function setOreDepositTime(seconds: number) {
   oreTime.value = seconds;
 }
 
-function hash(x: number, y: number, salt: number) {
-  let value = Math.imul(x + 191, 374761393) ^ Math.imul(y + 733, 668265263) ^ Math.imul(salt + 59, 1274126177);
+function hash(variant: number, index: number, salt: number) {
+  let value = Math.imul(variant + 131, 374761393) ^ Math.imul(index + 577, 668265263) ^ Math.imul(salt + 19, 1274126177);
   value = Math.imul(value ^ (value >>> 13), 1274126177);
   return ((value ^ (value >>> 16)) >>> 0) / 4294967296;
 }
@@ -95,14 +150,34 @@ function color(hex: string) {
   return new THREE.Color().setStyle(hex, THREE.SRGBColorSpace);
 }
 
-/** 把一组已烘焙变换的几何合并成一份（同 kind 共享，减少绘制调用）。 */
-function merge(parts: THREE.BufferGeometry[]) {
-  const merged = mergeGeometries(parts.map(part => part.index ? part.toNonIndexed() : part), false);
-  parts.forEach(part => part.dispose());
-  return merged ?? new THREE.BufferGeometry();
+function normalized(source: THREE.BufferGeometry): THREE.BufferGeometry {
+  const geometry = source.index ? source.toNonIndexed() : source.clone();
+  for (const name of Object.keys(geometry.attributes)) {
+    if (name !== 'position' && name !== 'normal' && name !== 'uv') geometry.deleteAttribute(name);
+  }
+  if (!geometry.getAttribute('normal')) geometry.computeVertexNormals();
+  if (!geometry.getAttribute('uv')) {
+    const count = geometry.getAttribute('position').count;
+    geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  }
+  return geometry;
 }
 
-function baked(geometry: THREE.BufferGeometry, position: [number, number, number], scale: [number, number, number], rotation: [number, number, number]) {
+function merge(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const cleaned = parts.map(normalized);
+  const merged = mergeGeometries(cleaned, false);
+  for (const part of parts) part.dispose();
+  for (const part of cleaned) part.dispose();
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+function baked(
+  geometry: THREE.BufferGeometry,
+  position: [number, number, number],
+  scale: [number, number, number],
+  rotation: [number, number, number],
+) {
   const matrix = new THREE.Matrix4().compose(
     new THREE.Vector3(...position),
     new THREE.Quaternion().setFromEuler(new THREE.Euler(...rotation)),
@@ -112,8 +187,6 @@ function baked(geometry: THREE.BufferGeometry, position: [number, number, number
   return geometry;
 }
 
-/** 扫描岩石（Poly Haven CC0，见 terrain/rock-meshes.ts）就绪后供矿点复用：
- *  同 kind 的矿座由 2–3 块真实岩石网格拼成，不再用多面体堆。异步加载，未就绪时回退。 */
 let scannedRocks: RockMeshAsset[] = [];
 let scannedPromise: Promise<RockMeshAsset[]> | null = null;
 
@@ -124,51 +197,119 @@ export function preloadOreRocks(onReady?: () => void) {
       scannedRocks = assets;
       if (assets.length) onReady?.();
       return assets;
-    }).catch(() => []);
+    });
+  } else {
+    void scannedPromise.then((assets) => { if (assets.length) onReady?.(); });
   }
   return scannedPromise;
 }
 
-/** 用扫描岩石网格拼一组岩块（归一化到高 1、底面 y=0，再按 variant 摆位/缩放）。 */
-function scannedRockGeometry(variant: number, count: number) {
+/** 扫描岩石矿座：2–3 块 Poly Haven 真实扫描岩石，按 variant 确定性拼成露头并微嵌地表。 */
+function scannedRockGeometry(variant: number, count: number, squashY = 1) {
   const parts: THREE.BufferGeometry[] = [];
   for (let index = 0; index < count; index++) {
     const asset = scannedRocks[(variant + index) % scannedRocks.length];
-    // 扫描网格自带平滑法线（真实岩石的起伏）；保留 uv 以便同组合并，材质不贴图。
-    const source = asset.geometry.index ? asset.geometry.toNonIndexed() : asset.geometry.clone();
-    // 扫描网格归一化到「高 1、宽约 1–2.8」：主块取 0.30 高、副块 0.13–0.20 高，贴地摆放。
-    const size = index === 0 ? 0.34 : 0.16 + hash(variant, index, 11) * 0.08;
-    const angle = index * 2.399963 + hash(variant, index, 3) * 0.6;
-    const spread = index === 0 ? 0 : 0.17 + hash(variant, index, 7) * 0.10;
+    const angle = index * 2.399963 + hash(variant, index, 3) * 0.7;
+    const spread = index === 0 ? 0 : 0.14 + hash(variant, index, 7) * 0.14;
+    const scale = index === 0 ? 0.28 : 0.13 + hash(variant, index, 11) * 0.08;
     parts.push(baked(
-      source,
-      [Math.cos(angle) * spread, 0, Math.sin(angle) * spread],
-      // 横向收窄、竖向拉高：扫描岩石原始比例很扁（宽 2.3 : 高 1），照搬会读成一块石板。
-      [size * (0.55 + hash(variant, index, 17) * 0.20), size * (1.45 + hash(variant, index, 13) * 0.45), size * (0.55 + hash(variant, index, 23) * 0.20)],
+      asset.geometry.clone(),
+      [Math.cos(angle) * spread, -0.015, Math.sin(angle) * spread],
+      [scale, scale * squashY * (0.72 + hash(variant, index, 13) * 0.36), scale * (0.8 + hash(variant, index, 17) * 0.35)],
       [0, hash(variant, index, 19) * Math.PI * 2, 0],
     ));
   }
   return merge(parts);
 }
 
-/** 金属闪点：主岩块表面撒一层微小八面体（同几何合并，仍是一次绘制）。 */
-function sparkleGeometry(variant: number, count: number) {
+/** 铁矿脉：斜插出露头的厚重磁铁矿金属脉板与棱块（< 240 面，强轮廓与金属高光）。 */
+function ironVeinGeometry(variant: number) {
   const parts: THREE.BufferGeometry[] = [];
-  for (let index = 0; index < count; index++) {
-    const angle = hash(variant, index, 61) * Math.PI * 2;
-    const radius = 0.06 + hash(variant, index, 67) * 0.22;
-    const size = 0.012 + hash(variant, index, 71) * 0.016;
+  // 5 块斜插赤铁/磁铁矿棱板
+  for (let index = 0; index < 5; index++) {
+    const angle = index * 1.28 + hash(variant, index, 61) * 0.45;
+    const r = index === 0 ? 0.04 : 0.12 + hash(variant, index, 67) * 0.16;
+    const w = 0.065 + hash(variant, index, 71) * 0.055;
+    const h = 0.16 + hash(variant, index, 73) * 0.16;
+    const d = 0.032 + hash(variant, index, 79) * 0.025;
+    parts.push(baked(
+      new THREE.BoxGeometry(w, h, d),
+      [Math.cos(angle) * r, h * 0.42 + 0.06, Math.sin(angle) * r],
+      [1, 1, 1],
+      [(hash(variant, index, 83) - 0.5) * 0.55, angle, (hash(variant, index, 89) - 0.5) * 0.55],
+    ));
+  }
+  // 12 颗表面金属晶粒
+  for (let index = 0; index < 12; index++) {
+    const angle = hash(variant, index, 97) * Math.PI * 2;
+    const radius = 0.07 + hash(variant, index, 101) * 0.22;
+    const size = 0.022 + hash(variant, index, 103) * 0.022;
     parts.push(baked(
       new THREE.OctahedronGeometry(1, 0),
-      [Math.cos(angle) * radius, 0.10 + hash(variant, index, 73) * 0.22, Math.sin(angle) * radius],
-      [size, size, size],
-      [hash(variant, index, 79) * 3, angle, hash(variant, index, 83) * 3],
+      [Math.cos(angle) * radius, 0.10 + hash(variant, index, 107) * 0.18, Math.sin(angle) * radius],
+      [size, size * 0.85, size],
+      [hash(variant, index, 109) * 3, angle, hash(variant, index, 113) * 3],
     ));
   }
   return merge(parts);
 }
 
-/** 不规则岩块群：7 块压扁的二十面体，按 variant 确定性摆位（扫描岩石未就绪时的回退）。 */
+/** 铜矿脉：放射状斜伸的红铜六角晶柱与氧化铜棱条（< 260 面）。 */
+function copperVeinGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  for (let index = 0; index < 7; index++) {
+    const angle = index * 2.399963 + hash(variant, index, 127) * 0.5;
+    const r = index === 0 ? 0.03 : 0.10 + hash(variant, index, 131) * 0.18;
+    const height = index === 0 ? 0.28 : 0.13 + hash(variant, index, 137) * 0.14;
+    const radius = 0.032 + hash(variant, index, 139) * 0.024;
+    parts.push(baked(
+      new THREE.CylinderGeometry(radius * 0.45, radius, height, 6),
+      [Math.cos(angle) * r, height * 0.46 + 0.05, Math.sin(angle) * r],
+      [1, 1, 1],
+      [Math.cos(angle) * 0.42, angle, Math.sin(angle) * 0.42],
+    ));
+  }
+  return merge(parts);
+}
+
+/** 钛矿脉：锐利倾斜的银蓝金属棱片阵（< 220 面，一眼区分于铁/铜）。 */
+function titaniumBladeGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  for (let index = 0; index < 6; index++) {
+    const angle = index * 1.05 + hash(variant, index, 149) * 0.4;
+    const r = index === 0 ? 0.02 : 0.09 + hash(variant, index, 151) * 0.17;
+    const height = index === 0 ? 0.36 : 0.17 + hash(variant, index, 157) * 0.17;
+    const width = index === 0 ? 0.11 : 0.055 + hash(variant, index, 163) * 0.04;
+    parts.push(baked(
+      new THREE.CylinderGeometry(0.008, width, height, 4),
+      [Math.cos(angle) * r, height * 0.46 + 0.04, Math.sin(angle) * r],
+      [1.25, 1, 0.42],
+      [Math.cos(angle) * 0.34, angle, Math.sin(angle) * 0.34],
+    ));
+  }
+  return merge(parts);
+}
+
+/** 无烟煤层：阶梯状高光黑曜棱块，棱面干脆反光（< 240 面）。 */
+function coalSeamGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  for (let index = 0; index < 6; index++) {
+    const angle = index * 1.15 + hash(variant, index, 173) * 0.5;
+    const r = index === 0 ? 0.02 : 0.10 + hash(variant, index, 179) * 0.18;
+    const w = 0.12 + hash(variant, index, 181) * 0.09;
+    const h = 0.08 + hash(variant, index, 191) * 0.13;
+    const d = 0.10 + hash(variant, index, 193) * 0.08;
+    parts.push(baked(
+      new THREE.BoxGeometry(w, h, d),
+      [Math.cos(angle) * r, h * 0.48 + 0.05, Math.sin(angle) * r],
+      [1, 1, 1],
+      [(hash(variant, index, 197) - 0.5) * 0.28, angle, (hash(variant, index, 199) - 0.5) * 0.28],
+    ));
+  }
+  return merge(parts);
+}
+
+/** 通用不规则岩块群（扫描岩石未就绪时的回退）。 */
 function rockGeometry(variant: number) {
   const parts: THREE.BufferGeometry[] = [];
   for (let index = 0; index < 7; index++) {
@@ -185,63 +326,128 @@ function rockGeometry(variant: number) {
   return merge(parts);
 }
 
-/** 晶簇：5 根锥柱，根部略粗，向中心倾斜。 */
+/** 多层六角晶簇：主峰尖棱柱 + 6 根斜生次晶 + 基底碎晶（带顶部尖锥，轮廓凌厉）。 */
 function crystalGeometry(variant: number) {
   const parts: THREE.BufferGeometry[] = [];
-  for (let index = 0; index < 5; index++) {
-    const angle = index * 2.399963 + hash(variant, index, 29) * 0.7;
-    const spread = index === 0 ? 0 : 0.07 + hash(variant, index, 31) * 0.10;
-    const height = index === 0 ? 0.40 : 0.16 + hash(variant, index, 37) * 0.16;
-    const width = index === 0 ? 0.11 : 0.05 + hash(variant, index, 41) * 0.045;
+  const spire = (x: number, z: number, radius: number, shaft: number, tip: number, tiltX: number, yaw: number, tiltZ: number) => {
+    const body = new THREE.CylinderGeometry(radius * 0.82, radius, shaft, 6);
+    body.translate(0, shaft * 0.5, 0);
+    const cap = new THREE.ConeGeometry(radius * 0.82, tip, 6);
+    cap.translate(0, shaft + tip * 0.5, 0);
+    parts.push(baked(body, [x, 0.02, z], [1, 1, 1], [tiltX, yaw, tiltZ]));
+    parts.push(baked(cap, [x, 0.02, z], [1, 1, 1], [tiltX, yaw, tiltZ]));
+  };
+  // 主晶柱
+  spire(0, 0, 0.088, 0.31, 0.14, 0.08, hash(variant, 0, 29) * Math.PI, -0.06);
+  // 周围次晶柱
+  for (let index = 1; index <= 6; index++) {
+    const angle = index * 2.399963 + hash(variant, index, 29) * 0.65;
+    const spread = 0.09 + hash(variant, index, 31) * 0.14;
+    const shaft = 0.13 + hash(variant, index, 37) * 0.14;
+    const radius = 0.036 + hash(variant, index, 41) * 0.032;
+    const tilt = 0.24 + hash(variant, index, 43) * 0.22;
+    spire(Math.cos(angle) * spread, Math.sin(angle) * spread, radius, shaft, shaft * 0.42, Math.sin(angle) * tilt, angle, -Math.cos(angle) * tilt);
+  }
+  return merge(parts);
+}
+
+/** 液池环状岩缘（火山口/渗油坑围岩）：围着液面形成起伏岩脊而不是盖住水面。 */
+function craterRimGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  const stones = 9;
+  for (let index = 0; index < stones; index++) {
+    const angle = (index / stones) * Math.PI * 2 + hash(variant, index, 211) * 0.32;
+    const radius = 0.36 + hash(variant, index, 223) * 0.07;
+    const sx = 0.11 + hash(variant, index, 227) * 0.07;
+    const sy = 0.055 + hash(variant, index, 229) * 0.055;
+    const sz = 0.09 + hash(variant, index, 233) * 0.06;
     parts.push(baked(
-      new THREE.CylinderGeometry(0, width, height, 5),
-      [Math.cos(angle) * spread, height * 0.5 + 0.01, Math.sin(angle) * spread],
-      [1, 1, 1],
-      [Math.cos(angle) * 0.22, angle, Math.sin(angle) * 0.22],
+      new THREE.DodecahedronGeometry(1, 0),
+      [Math.cos(angle) * radius, sy * 0.42, Math.sin(angle) * radius],
+      [sx, sy, sz],
+      [hash(variant, index, 239) * 0.4, angle, hash(variant, index, 241) * 0.4],
     ));
   }
   return merge(parts);
 }
 
-/** 液池：不规则圆盘，边缘略起伏（矿点不会读成一口标准圆井）。 */
+/** 液池表面：不规则圆盘，微起伏避免机械圆井观感。 */
 function poolGeometry(variant: number) {
-  const geometry = new THREE.CircleGeometry(0.46, 22);
+  const geometry = new THREE.CircleGeometry(0.41, 24);
   const positions = geometry.attributes.position as THREE.BufferAttribute;
   for (let index = 0; index < positions.count; index++) {
     const x = positions.getX(index), y = positions.getY(index);
     const radius = Math.hypot(x, y);
     if (radius < 0.01) continue;
-    const wobble = 0.9 + hash(variant, index, 43) * 0.18;
+    const wobble = 0.90 + hash(variant, index, 43) * 0.16;
     positions.setXY(index, x * wobble, y * wobble);
   }
   geometry.computeVertexNormals();
-  // 平放到地面：CircleGeometry 在 XY 平面，绕 X 轴 -90°。
-  return baked(geometry, [0, 0.006, 0], [1, 1, 1], [-Math.PI / 2, 0, 0]);
+  return baked(geometry, [0, 0.012, 0], [1, 1, 1], [-Math.PI / 2, 0, 0]);
 }
 
-function treeGeometry(variant: number) {
+/** 树木主干与粗根（与树冠分离着色，告别整棵单色圆锥）。 */
+function treeTrunkGeometry(variant: number) {
   const parts: THREE.BufferGeometry[] = [
-    baked(new THREE.CylinderGeometry(0.045, 0.07, 0.42, 6), [0, 0.21, 0], [1, 1, 1], [0, hash(variant, 1, 47) * 0.3, 0]),
+    baked(new THREE.CylinderGeometry(0.036, 0.072, 0.44, 7), [0, 0.21, 0], [1, 1, 1], [0.05, hash(variant, 1, 47) * 0.5, -0.04]),
   ];
-  for (let index = 0; index < 3; index++) {
+  for (let i = 0; i < 3; i++) {
+    const angle = i * (Math.PI * 2 / 3) + hash(variant, i, 51);
     parts.push(baked(
-      new THREE.ConeGeometry(0.20 - index * 0.045, 0.26, 7),
-      [0, 0.42 + index * 0.13, 0], [1, 1, 1], [0, hash(variant, index, 53) * Math.PI, 0],
+      new THREE.CylinderGeometry(0.014, 0.034, 0.16, 5),
+      [Math.cos(angle) * 0.07, 0.05, Math.sin(angle) * 0.07],
+      [1, 1, 1],
+      [Math.sin(angle) * 0.85, angle, -Math.cos(angle) * 0.85],
     ));
   }
   return merge(parts);
 }
 
-function bushGeometry(variant: number) {
+/** 多层非对称有机树冠簇。 */
+function treeCanopyGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [
+    baked(new THREE.DodecahedronGeometry(0.19, 1), [0, 0.52, 0], [1.15, 0.82, 1.05], [0, hash(variant, 0, 53) * Math.PI, 0]),
+  ];
+  for (let index = 0; index < 4; index++) {
+    const angle = index * 1.57 + hash(variant, index, 55) * 0.5;
+    const r = 0.11 + hash(variant, index, 57) * 0.06;
+    const s = 0.11 + hash(variant, index, 59) * 0.055;
+    parts.push(baked(
+      new THREE.DodecahedronGeometry(s, 0),
+      [Math.cos(angle) * r, 0.43 + (index % 2) * 0.12, Math.sin(angle) * r],
+      [1.1, 0.78, 1.0],
+      [0.2, angle, 0.15],
+    ));
+  }
+  return merge(parts);
+}
+
+/** 灌木底座与嫩叶冠层分离。 */
+function bushBaseGeometry(variant: number) {
   const parts: THREE.BufferGeometry[] = [];
   for (let index = 0; index < 4; index++) {
-    const angle = index * 2.399963;
-    const size = 0.13 + hash(variant, index, 59) * 0.08;
+    const angle = index * 2.399963 + hash(variant, index, 61) * 0.4;
+    const size = 0.12 + hash(variant, index, 63) * 0.06;
     parts.push(baked(
-      new THREE.IcosahedronGeometry(1, 0),
-      [Math.cos(angle) * 0.11, size * 0.62, Math.sin(angle) * 0.11],
-      [size, size * 0.78, size],
+      new THREE.DodecahedronGeometry(1, 0),
+      [Math.cos(angle) * 0.11, size * 0.52, Math.sin(angle) * 0.11],
+      [size * 1.15, size * 0.72, size * 1.1],
       [0, angle, 0],
+    ));
+  }
+  return merge(parts);
+}
+
+function bushAccentGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  for (let index = 0; index < 5; index++) {
+    const angle = index * 1.25 + hash(variant, index, 67) * 0.5;
+    const size = 0.075 + hash(variant, index, 71) * 0.045;
+    parts.push(baked(
+      new THREE.DodecahedronGeometry(1, 0),
+      [Math.cos(angle) * 0.09, 0.13 + hash(variant, index, 73) * 0.08, Math.sin(angle) * 0.09],
+      [size * 1.1, size * 0.85, size],
+      [0.2, angle, 0.2],
     ));
   }
   return merge(parts);
@@ -253,7 +459,7 @@ function depletedMaterial(kind: string, profile: OreProfile) {
   if (cached) return cached;
   const material = new THREE.MeshStandardMaterial({
     color: color(profile.base).multiplyScalar(0.42),
-    roughness: 1, metalness: 0, flatShading: true,
+    roughness: 0.96, metalness: 0, flatShading: true,
   });
   material.name = `ore-${kind}-depleted`;
   depletedCache.set(kind, material);
@@ -272,83 +478,82 @@ const VARIANTS = 3;
 
 function materialFor(profile: OreProfile, accent: boolean) {
   const hex = accent ? profile.accent : profile.base;
+  const roughness = accent && profile.accentRoughness !== undefined ? profile.accentRoughness : profile.roughness;
+  const metalness = accent && profile.accentMetalness !== undefined ? profile.accentMetalness : profile.metalness;
+  const shouldGlow = Boolean(profile.glow && (accent || profile.kind === 'liquid'));
   const material = new THREE.MeshStandardMaterial({
     color: color(hex),
-    roughness: accent && profile.kind === 'crystal' ? Math.min(profile.roughness, 0.2) : profile.roughness,
-    metalness: accent && profile.kind === 'crystal' ? Math.max(profile.metalness, 0.3) : profile.metalness,
-    // 岩石用扫描网格的平滑法线（真实起伏），不再 flatShading——否则网格细节被切成多边形块面。
-    flatShading: profile.kind === 'bush',
-    transparent: Boolean(profile.translucent),
-    opacity: profile.translucent ? 0.82 : 1,
-    emissive: profile.glow ? color(hex) : new THREE.Color(0x000000),
-    emissiveIntensity: profile.glow ?? 0,
+    roughness,
+    metalness,
+    flatShading: profile.kind === 'bush' || (accent && (profile.kind === 'crystal' || profile.silhouette === 'coal' || profile.silhouette === 'titanium')),
+    transparent: Boolean(accent && profile.translucent),
+    opacity: accent && profile.translucent ? 0.88 : 1,
+    emissive: shouldGlow ? color(hex) : new THREE.Color(0x000000),
+    emissiveIntensity: shouldGlow ? (profile.glow ?? 0) : 0,
   });
-  if (profile.kind === 'liquid') {
-    // 液面：低粗糙 + 高光；原油虹彩与酸液微光都在着色器里按 oreTime 推进。
-    material.roughness = profile.roughness;
-    material.metalness = profile.metalness;
+  if (accent && profile.kind === 'liquid') {
+    material.roughness = roughness;
+    material.metalness = metalness;
     material.onBeforeCompile = (shader) => {
       shader.uniforms.swOreTime = oreTime;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 swOreWorld;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nswOreWorld = (modelMatrix * vec4(position, 1.0)).xyz;');
+        .replace('#include <common>', '#include <common>\nvarying vec3 swOreWorld;\nvarying vec2 swOreLocal;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nswOreWorld = (modelMatrix * vec4(position, 1.0)).xyz;\nswOreLocal = position.xz;');
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform float swOreTime;\nvarying vec3 swOreWorld;')
+        .replace('#include <common>', '#include <common>\nuniform float swOreTime;\nvarying vec3 swOreWorld;\nvarying vec2 swOreLocal;')
         .replace('#include <emissivemap_fragment>', /* glsl */`
           #include <emissivemap_fragment>
+          float swPoolR = length(swOreLocal) * 2.5;
+          float swRipple = sin(swPoolR * 12.0 - swOreTime * 1.4) * 0.5 + 0.5;
           ${profile.iridescent ? `
-          // 原油虹彩：薄膜干涉的近似（两层不同频率的色相带），缓慢漂移。
-          float swOreSheen = sin(swOreWorld.x * 21.0 + swOreTime * 0.22) * 0.5 + 0.5;
-          float swOreSheen2 = sin(swOreWorld.z * 33.0 - swOreTime * 0.17 + swOreSheen * 2.4) * 0.5 + 0.5;
-          totalEmissiveRadiance += vec3(0.10, 0.16, 0.30) * swOreSheen * swOreSheen2;
+          // 原油薄膜干涉虹彩：紫/青/琥珀色带缓慢漂移，油面高光有层次。
+          float swFilm = sin(swOreWorld.x * 19.0 + swOreWorld.z * 11.0 + swOreTime * 0.25 + swRipple * 1.8) * 0.5 + 0.5;
+          float swFilm2 = sin(swOreWorld.z * 27.0 - swOreWorld.x * 13.0 - swOreTime * 0.19) * 0.5 + 0.5;
+          vec3 swOilRainbow = mix(vec3(0.22, 0.08, 0.36), vec3(0.06, 0.30, 0.34), swFilm);
+          swOilRainbow = mix(swOilRainbow, vec3(0.32, 0.22, 0.06), swFilm2 * 0.45);
+          totalEmissiveRadiance += swOilRainbow * (0.35 + 0.65 * swRipple);
           ` : `
-          // 酸液微光：低频脉动（冻结时 swOreTime = 0，固定相位）。
-          totalEmissiveRadiance *= 0.7 + 0.3 * sin(swOreWorld.x * 9.0 + swOreWorld.z * 7.0 + swOreTime * 0.9);
+          // 酸液/水池：同心波纹与脉冲微光（swOreTime = 0 冻结相位固定）。
+          float swPulse = 0.68 + 0.32 * sin(swOreWorld.x * 9.0 + swOreWorld.z * 7.0 + swOreTime * 0.95);
+          totalEmissiveRadiance *= swPulse * (0.78 + 0.36 * swRipple);
           `}
         `);
     };
-    material.customProgramCacheKey = () => `ore-liquid-${profile.iridescent ? 'oil' : 'acid'}-v1`;
+    material.customProgramCacheKey = () => `ore-liquid-${profile.iridescent ? 'oil' : 'acid'}-v2`;
   }
-  if (accent && profile.kind === 'rock' && profile.metalness >= 0.2) {
-    // 金属闪点：小块八面体，给一点自发光当作「金属反光」，暗面也能读到。
-    material.emissive = color(hex);
-    material.emissiveIntensity = 0.22;
-  }
-  if (!accent && profile.kind === 'rock' && scannedRocks.length) {
-    // 岩石类矿座用扫描岩石的 albedo 做细节（逐像素石纹），阵营色由 material.color 乘上去；
-    // 几何合并后 UV 来自不同网格，纹理只当噪声用，不需要对齐。
-    // 合并后的 UV 是各网格的原 UV（0..1 一块石头），直接当纹理坐标会把整块石头缩进一个纹素区。
-    // 岩石色本身由 material.color 决定，这里只取纹理的低频细节：放大 8 倍重复，避免糊成一块色。
+  if (!accent && (profile.kind === 'rock' || profile.kind === 'crystal') && scannedRocks.length) {
     const detail = scannedRocks[0].material.map;
     if (detail) {
       const tiled = detail.clone();
       tiled.wrapS = tiled.wrapT = THREE.RepeatWrapping;
       tiled.repeat.set(6, 6);
       tiled.needsUpdate = true;
-      // map 会乘 material.color：纹理均值 0.31（sRGB→线性后更低），直接乘会把矿点压成黑色。
-      // 用「纹理 / 均值」的中性细节图（均值 1），矿点保持 profile 的颜色。
       material.map = neutralizedDetail(tiled);
-      material.roughness = Math.max(0.7, profile.roughness);
+      material.roughness = Math.max(0.68, profile.roughness);
+    }
+    if (scannedRocks[0].material.normalMap) {
+      material.normalMap = scannedRocks[0].material.normalMap;
+      material.normalScale = new THREE.Vector2(0.75, 0.75);
     }
   }
   material.name = `ore-${accent ? 'accent' : 'base'}`;
   return material;
 }
 
-/** 纹理中性化：逐通道除以全图均值，得到均值 ≈ 1 的细节图（不改变材质底色）。 */
-function neutralizedDetail(source: THREE.Texture) {
-  const image = source.image as HTMLImageElement;
+function neutralizedDetail(source: THREE.Texture): THREE.Texture {
+  const image = source.image as { width?: number; height?: number } | undefined;
+  if (typeof document === 'undefined' || !image?.width || !image?.height) return source;
   const canvas = document.createElement('canvas');
-  canvas.width = 256; canvas.height = 256;
-  const context = canvas.getContext('2d', { willReadFrequently: true })!;
-  context.drawImage(image, 0, 0, 256, 256);
-  const data = context.getImageData(0, 0, 256, 256);
+  canvas.width = image.width; canvas.height = image.height;
+  const context = canvas.getContext('2d');
+  if (!context) return source;
+  context.drawImage(image as CanvasImageSource, 0, 0);
+  const data = context.getImageData(0, 0, canvas.width, canvas.height);
   const sums = [0, 0, 0];
   for (let i = 0; i < data.data.length; i += 4) { sums[0] += data.data[i]; sums[1] += data.data[i + 1]; sums[2] += data.data[i + 2]; }
   const count = data.data.length / 4;
   const means = sums.map(sum => Math.max(1, sum / count));
   for (let i = 0; i < data.data.length; i += 4) {
-    // 均值归一到 sRGB 0.9（≈ 线性 0.79）：中性细节图不应把矿点的底色压暗。
     for (let channel = 0; channel < 3; channel++) data.data[i + channel] = Math.min(255, Math.round(data.data[i + channel] * 230 / means[channel]));
   }
   context.putImageData(data, 0, 0);
@@ -370,77 +575,77 @@ export function oreAssets(kind: string, variant = 0): OreAssets {
   let accentGeometry: THREE.BufferGeometry;
   switch (profile.kind) {
     case 'crystal':
-      baseGeometry = rockGeometry(variant);
+      baseGeometry = scannedRocks.length ? scannedRockGeometry(variant, 2, 0.72) : rockGeometry(variant);
       accentGeometry = crystalGeometry(variant);
       break;
     case 'liquid':
-      baseGeometry = rockGeometry(variant + 1);
+      baseGeometry = craterRimGeometry(variant);
       accentGeometry = poolGeometry(variant);
       break;
     case 'tree':
-      baseGeometry = treeGeometry(variant);
-      accentGeometry = treeGeometry(variant);
+      baseGeometry = treeTrunkGeometry(variant);
+      accentGeometry = treeCanopyGeometry(variant);
       break;
     case 'bush':
-      baseGeometry = bushGeometry(variant);
-      accentGeometry = bushGeometry(variant);
+      baseGeometry = bushBaseGeometry(variant);
+      accentGeometry = bushAccentGeometry(variant);
       break;
-    default:
-      // 岩石类（铁/铜/煤/石/钛）：扫描岩石网格做矿座，金属类再撒一层闪点。
-      if (scannedRocks.length) {
-        baseGeometry = scannedRockGeometry(variant, 3);
-        // 金属矿（铁/铜/钛）：矿座 + 表面闪点；非金属（石/煤）：矿座 + 一小块伴生岩。
-        accentGeometry = profile.metalness >= 0.2
-          ? sparkleGeometry(variant, 30)
-          : scannedRockGeometry(variant + 2, 1);
-      } else {
-        baseGeometry = rockGeometry(variant);
-        accentGeometry = rockGeometry(variant + 2);
+    default: {
+      baseGeometry = scannedRocks.length ? scannedRockGeometry(variant, 3) : rockGeometry(variant);
+      switch (profile.silhouette) {
+        case 'iron': accentGeometry = ironVeinGeometry(variant); break;
+        case 'copper': accentGeometry = copperVeinGeometry(variant); break;
+        case 'titanium': accentGeometry = titaniumBladeGeometry(variant); break;
+        case 'coal': accentGeometry = coalSeamGeometry(variant); break;
+        default:
+          accentGeometry = scannedRocks.length ? scannedRockGeometry(variant + 2, 1, 0.75) : rockGeometry(variant + 2);
+          break;
       }
       break;
+    }
   }
-  const assets = { base: materialFor(profile, false), accent: materialFor(profile, true), baseGeometry, accentGeometry };
+  const assets: OreAssets = {
+    base: materialFor(profile, false),
+    accent: materialFor(profile, true),
+    baseGeometry,
+    accentGeometry,
+  };
   assetCache.set(key, assets);
   return assets;
 }
 
 export interface OreDepositOptions {
-  /** 按位置派生变体（同一矿点每次重建一致）。 */
+  /** 位置决定的变体号（0..2），让相邻矿点轮廓不完全一样。 */
   variant?: number;
-  /** 建筑占地内：只保留贴地的矿层（压低露头，不遮带面/分拣臂）。 */
+  /** 矿脉是否被建筑（采矿机/传送带等）压在底下：压扁成矿层露头，不穿透建筑。 */
   covered?: boolean;
-  /** 枯竭：去掉晶簇/液面，只留塌陷的暗色岩层。 */
+  /** 矿脉是否已枯竭（有限矿剩余为 0）：退成低矮灰暗的采空区。 */
   depleted?: boolean;
 }
 
-/**
- * 生成一个矿脉露头（局部单位 = 1 格，地面在 y = 0）。调用方负责贴球面与缩放；
- * 返回的 Group 名称保留 `industrial-resource-<kind>`（旧测试/调试按名字找）。
- */
+/** 构造单个矿脉露头组；同 kind/variant 共享几何与材质，可被 StaticBatches 直接合批。 */
 export function createOreDeposit(kind: string, options: OreDepositOptions = {}): THREE.Group {
   const profile = oreProfile(kind);
-  const variant = Math.abs(Math.round(options.variant ?? 0));
+  const variant = Math.abs(options.variant ?? 0) % VARIANTS;
   const assets = oreAssets(kind, variant);
   const group = new THREE.Group();
-  group.name = `industrial-resource-${kind}`;
+  group.name = `ore-deposit-${kind}`;
   const base = new THREE.Mesh(assets.baseGeometry, assets.base);
-  base.castShadow = true; base.receiveShadow = true;
+  base.castShadow = true;
+  base.receiveShadow = true;
   group.add(base);
   if (!options.depleted) {
     const accent = new THREE.Mesh(assets.accentGeometry, assets.accent);
     accent.castShadow = profile.kind !== 'liquid';
     accent.receiveShadow = true;
     if (profile.kind === 'liquid') {
-      // 液池比岩座更贴近地面；略抬高避免与地表 z-fighting。
-      accent.position.y = 0.012;
+      accent.position.y = 0.014;
     } else if (profile.kind === 'crystal') {
-      accent.position.y = 0.05;
+      accent.position.y = 0.04;
     }
     group.add(accent);
   }
   if (options.depleted) {
-    // 枯竭：整体压暗、压扁（塌陷的采空面）。用枯竭专用材质（同 kind 共享，
-    // 不逐实例克隆材质——合批要求同类实例共享材质对象）。
     group.scale.set(1, 0.42, 1);
     const depleted = depletedMaterial(kind, profile);
     group.traverse((object) => {
@@ -448,7 +653,6 @@ export function createOreDeposit(kind: string, options: OreDepositOptions = {}):
     });
   }
   if (options.covered) {
-    // 建筑占地内：露头压低成地表矿层，不遮挡带面与分拣臂；移除建筑即恢复。
     group.scale.y *= 0.1;
   }
   group.userData.oreKind = profile.kind;
@@ -460,10 +664,9 @@ export function disposeOreDeposits() {
   for (const assets of assetCache.values()) {
     assets.baseGeometry.dispose();
     assets.accentGeometry.dispose();
-    // 矿座材质挂了 neutralizedDetail 生成的 CanvasTexture（material.map），
-    // 只 dispose 材质不会释放它（审查 P3）。
     assets.base.map?.dispose();
     assets.accent.map?.dispose();
+    // normalMap 属于 scannedRocks 共享，不在此处销毁。
     assets.base.dispose();
     assets.accent.dispose();
   }
@@ -472,3 +675,4 @@ export function disposeOreDeposits() {
   depletedCache.clear();
 }
 
+export { UP };

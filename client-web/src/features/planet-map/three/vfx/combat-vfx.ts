@@ -1,20 +1,19 @@
 /**
- * 战斗视觉层：把 `combat-vfx-specs` 的指令落成 Three 对象。
+ * 战斗视觉层：把 `combat-vfx-specs` 的指令落成 Three 对象（AAA 着色器升级版）。
  *
  * 组成：
  * - 粒子：交给共享的 `ParticleSystem`（火焰/烟/火花/闪光/碎屑）；
- * - 曳光：细长拉伸 billboard（面向相机的四边形），短命；
- * - 焦痕：贴地深色圆盘，随时间淡出；
- * - 冲击波：贴地扩散的细环（半径按规模 1.5–3 格，环宽 ≤ .12 格，0.35s 淡出）；
- * - 碎片：暗色小块抛物线飞出、落地淡出（实例化共享几何）；
- * - 点光源：池化（上限由档位决定，low 档 0 个），只做极短促的照明。
- *
- * 所有对象池化、几何共享；池满时顶掉最旧（不抛错、不增长内存）。
+ * - HDR 曳光光束：自定义 plasma/laser 着色器（白炽轴核 + 能量鞘 + 沿程推进脉冲 + 柔边收尖）；
+ * - 地面焦痕：256×256 放射冲击焦坑贴图 + 初段熔岩余烬冷却着色器；
+ * - 冲击波：高压锋面着色器（炽亮前沿 + 柔和热浪尾迹 + 微弱角向湍流）；
+ * - 护盾命中：每实例独立材质（修复共享材质串扰 bug）的 3D 六边形能量网格菲涅尔护盾 + 冲击波纹；
+ * - 碎片：暗色带微弱余热边缘的金属碎块抛物线飞出；
+ * - 点光源：池化（上限由档位决定，low 档 0 个）。
  */
 
 import * as THREE from 'three';
 
-import { clamp01, rand, randSigned } from './common';
+import { clamp01, rand, randSigned, VFX_HDR } from './common';
 import { ParticleSystem } from './particles';
 import {
   wreckSmoke,
@@ -34,8 +33,8 @@ export const COMBAT_VFX_LIMITS = {
 /** 残骸冒烟的发射间隔（秒）：同一具残骸 0.45s 冒一次，共 4.2s。 */
 export const WRECK_SMOKE_INTERVAL = 0.45;
 
-/** 冲击波环的线性亮度增益：越过 bloom 的 threshold（2.5），环才会发光而不是一圈米色。 */
-export const SHOCKWAVE_GAIN = 2.8;
+/** 冲击波锋面 HDR 亮度增益（对齐 UnrealBloomPass threshold=1.18 与 weapon 档位）。 */
+export const SHOCKWAVE_GAIN = 4.6;
 
 /** 曳光宽度：远景（相机高度 > `TRACER_PIXEL_FLOOR_ALTITUDE`）不再加宽，按像素下限保持。 */
 export const TRACER_WIDTH_TILES = 0.2;
@@ -58,20 +57,27 @@ function burstFrom(spec: VfxBurst) {
 }
 
 interface Timed { elapsed: number; duration: number }
-interface TracerFx extends Timed { mesh: THREE.Mesh; from: THREE.Vector3; to: THREE.Vector3; width: number; direction: THREE.Vector3 }
-interface DecalFx extends Timed { mesh: THREE.Mesh; size: number; opacity: number }
-interface ShockwaveFx extends Timed { mesh: THREE.Mesh; size: number }
+interface TracerFx extends Timed {
+  mesh: THREE.Mesh;
+  material: THREE.ShaderMaterial;
+  from: THREE.Vector3;
+  to: THREE.Vector3;
+  width: number;
+  direction: THREE.Vector3;
+}
+interface DecalFx extends Timed { mesh: THREE.Mesh; material: THREE.ShaderMaterial; size: number; opacity: number }
+interface ShockwaveFx extends Timed { mesh: THREE.Mesh; material: THREE.ShaderMaterial; size: number }
 interface LightFx extends Timed { light: THREE.PointLight; base: number; active: boolean }
 interface DebrisFx { mesh: THREE.Mesh; elapsed: number; duration: number; origin: THREE.Vector3; velocity: THREE.Vector3; normal: THREE.Vector3; spin: THREE.Vector3; size: number }
 interface DelayedBurst { burst: VfxBurst; remaining: number }
-interface ShieldFx extends Timed { mesh: THREE.Mesh; size: number }
+interface ShieldFx extends Timed { mesh: THREE.Mesh; material: THREE.ShaderMaterial; size: number }
 interface WreckFx extends Timed { at: THREE.Vector3; normal: THREE.Vector3; seed: number; next: number }
 
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 
 /**
- * 战斗视觉层：粒子 + 曳光 + 焦痕 + 冲击波 + 点光源。
+ * 战斗视觉层：粒子 + HDR 曳光 + 焦痕余烬 + 冲击波 + 六边形护盾 + 点光源。
  * 挂到 world 组（随星球旋转），`update(dt, time)` 每帧推进。
  */
 export class CombatVfx {
@@ -91,19 +97,18 @@ export class CombatVfx {
   private readonly freeShields: ShieldFx[] = [];
   private readonly wrecks: WreckFx[] = [];
   private readonly tracerGeometry = new THREE.PlaneGeometry(1, 1);
-  private readonly decalGeometry = new THREE.CircleGeometry(1, 28);
-  // 冲击波是**细环**（环宽 = 半径的 4%，配合 spec.size ≤ 3 格 → 环宽 ≤ .12 格）。
-  private readonly shockGeometry = new THREE.RingGeometry(0.96, 1, 72);
-  /** 碎块：一个共享的小八面体（暗色、不发光）。 */
+  private readonly decalGeometry = new THREE.CircleGeometry(1, 32);
+  // 宽环面（0.52..1.0）：由着色器绘制锐利冲击锋面 + 柔和内侧热浪衰减，不再是扁平细线框。
+  private readonly shockGeometry = new THREE.RingGeometry(0.52, 1, 72);
+  /** 碎块：暗色金属残片，带极克制余热红晕。 */
   private readonly debrisGeometry = new THREE.OctahedronGeometry(1, 0);
-  /** 护盾气泡：单位球，菲涅尔 shader（边缘亮、正面几乎透明）。 */
-  private readonly shieldGeometry = new THREE.SphereGeometry(1, 24, 16);
-  private readonly shieldMaterial = makeShieldMaterial();
-  private readonly debrisMaterial = new THREE.MeshStandardMaterial({ color: 0x2f2a24, roughness: 0.92, metalness: 0.08, flatShading: true });
+  /** 护盾气泡：单位球，每实例独立六边形菲涅尔 shader。 */
+  private readonly shieldGeometry = new THREE.SphereGeometry(1, 28, 18);
+  private readonly debrisMaterial = new THREE.MeshStandardMaterial({
+    color: 0x2c2722, emissive: 0x3b1204, emissiveIntensity: 0.65,
+    roughness: 0.86, metalness: 0.24, flatShading: true,
+  });
   private readonly decalTexture: THREE.CanvasTexture;
-  private readonly decalMaterial: THREE.MeshBasicMaterial;
-  private readonly shockMaterial: THREE.MeshBasicMaterial;
-  private readonly tracerMaterials = new Map<number, THREE.MeshBasicMaterial>();
   private readonly maxLights: number;
   /** 焦痕池容量（按档位：low 12 / balanced 24 / high 32）。 */
   private readonly maxDecals: number;
@@ -122,25 +127,11 @@ export class CombatVfx {
     this.group.name = 'combat-vfx';
     parent.add(this.group);
     this.decalTexture = makeDecalTexture();
-    this.decalMaterial = new THREE.MeshBasicMaterial({
-      map: this.decalTexture, color: 0x1a1712, transparent: true, opacity: 0.5,
-      depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2,
-    });
-    // 冲击波：**亮橙白**的 additive 细环，不写深度、不挡地面。
-    // 旧色 0xffa860 是橙（R:G:B = 1 : .66 : .38），additive 叠在绿地上会读成土黄（审查步骤 23）。
-    // 改法：色相取 #ffd8a8 的暖白，再把线性亮度抬到 1 以上（`SHOCKWAVE_GAIN`）——
-    // UnrealBloomPass 的 threshold 是 2.5，颜色不越过 1 的环根本进不了 bloom，只会是一圈米色。
-    const shock = new THREE.Color(0xffc98a).multiplyScalar(SHOCKWAVE_GAIN);
-    this.shockMaterial = new THREE.MeshBasicMaterial({
-      color: shock, transparent: true, opacity: 1, depthWrite: false,
-      side: THREE.DoubleSide, blending: THREE.AdditiveBlending, toneMapped: false,
-    });
   }
 
   /** 应用一条事件的全部视觉指令。 */
   spawn(specs: CombatVfxSpecs): void {
     for (const burst of specs.bursts) {
-      // 延迟发射（爆炸的烟接在火球之后）：进队列，由 `update` 按时间放出。
       if (burst.delay && burst.delay > 0) this.delayed.push({ burst, remaining: burst.delay });
       else this.emitBurst(burst);
     }
@@ -153,23 +144,30 @@ export class CombatVfx {
     for (const wreck of specs.wrecks) this.spawnWreck(wreck);
   }
 
-  /** 护盾命中：菲涅尔气泡（池化，上限 `shields`）。 */
+  /** 护盾命中：独立材质的六边形菲涅尔气泡（池化，上限 `shields`，互不串扰）。 */
   private spawnShield(spec: VfxShield): void {
     if (this.shields.length >= COMBAT_VFX_LIMITS.shields) {
       const oldest = this.shields.shift()!;
       oldest.mesh.removeFromParent();
       this.freeShields.push(oldest);
     }
-    const fx = this.freeShields.pop() ?? {
-      mesh: new THREE.Mesh(this.shieldGeometry, this.shieldMaterial),
-      size: 1, elapsed: 0, duration: spec.life,
-    };
+    let fx = this.freeShields.pop();
+    if (!fx) {
+      const material = makeShieldMaterial();
+      fx = {
+        mesh: new THREE.Mesh(this.shieldGeometry, material),
+        material,
+        size: 1, elapsed: 0, duration: spec.life,
+      };
+    }
     const normal = new THREE.Vector3(spec.normal.x, spec.normal.y, spec.normal.z).normalize();
     fx.mesh.position.set(spec.at.x, spec.at.y, spec.at.z);
     fx.mesh.quaternion.setFromUnitVectors(Z_AXIS, normal);
     fx.mesh.renderOrder = 13;
     fx.size = spec.size * this.tileScale();
-    fx.mesh.scale.setScalar(fx.size);
+    fx.mesh.scale.setScalar(fx.size * 0.9);
+    fx.material.uniforms.uOpacity.value = 1;
+    fx.material.uniforms.uProgress.value = 0;
     fx.elapsed = 0;
     fx.duration = spec.life;
     this.group.add(fx.mesh);
@@ -190,33 +188,34 @@ export class CombatVfx {
     this.particles.emit(spec.style, burstFrom(spec));
   }
 
-  private tracerMaterial(color: number): THREE.MeshBasicMaterial {
-    let material = this.tracerMaterials.get(color);
-    if (!material) {
-      material = new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity: 0.95, depthWrite: false,
-        blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false,
-      });
-      this.tracerMaterials.set(color, material);
-    }
-    return material;
-  }
-
   private spawnTracer(spec: VfxTracer): void {
     if (this.tracers.length >= COMBAT_VFX_LIMITS.tracers) {
       const oldest = this.tracers.shift()!;
       this.releaseTracer(oldest);
     }
-    const fx = this.freeTracers.pop() ?? {
-      mesh: new THREE.Mesh(this.tracerGeometry, this.tracerMaterial(spec.color)),
-      from: new THREE.Vector3(), to: new THREE.Vector3(), width: 1, direction: new THREE.Vector3(), elapsed: 0, duration: spec.life,
-    };
-    fx.mesh.material = this.tracerMaterial(spec.color);
+    let fx = this.freeTracers.pop();
+    if (!fx) {
+      const material = makeTracerMaterial(spec.color);
+      fx = {
+        mesh: new THREE.Mesh(this.tracerGeometry, material),
+        material,
+        from: new THREE.Vector3(), to: new THREE.Vector3(), width: 1, direction: new THREE.Vector3(),
+        elapsed: 0, duration: spec.life,
+      };
+    }
+    const color = new THREE.Color(spec.color);
+    // 冷色（青/品红）按 Rec.709 亮度做 ~1.25× 补偿，确保与防御塔金光同样有清脆 HDR bloom。
+    const isCool = spec.tone !== 'defense';
+    fx.material.uniforms.uColor.value.copy(color);
+    fx.material.uniforms.uGain.value = isCool ? VFX_HDR.weapon * VFX_HDR.coolBoost : VFX_HDR.weapon;
+    fx.material.uniforms.uProgress.value = 0;
+    fx.material.uniforms.uOpacity.value = 1;
     fx.from.set(spec.from.x, spec.from.y, spec.from.z);
     fx.to.set(spec.to.x, spec.to.y, spec.to.z);
     fx.width = spec.width;
     fx.elapsed = 0;
     fx.duration = spec.life;
+    fx.mesh.renderOrder = 14;
     this.group.add(fx.mesh);
     this.tracers.push(fx);
     this.poseTracer(fx, 0);
@@ -231,7 +230,6 @@ export class CombatVfx {
     fx.direction.subVectors(fx.to, fx.from);
     const length = fx.direction.length() || 0.0001;
     fx.mesh.position.copy(fx.from).addScaledVector(fx.direction, 0.5);
-    // Billboard 长条：局部 +Y 对齐弹道方向，平面法线尽量朝向相机（否则斜视角下是一条线）。
     fx.direction.normalize();
     this.tracerCamera.copy(this.camera ? this.camera.position : Y_AXIS);
     this.tracerCamera.sub(fx.mesh.position).normalize();
@@ -241,17 +239,17 @@ export class CombatVfx {
     this.tracerNormal.crossVectors(this.tracerSide, fx.direction).normalize();
     this.tracerBasis.makeBasis(this.tracerSide, fx.direction, this.tracerNormal);
     fx.mesh.quaternion.setFromRotationMatrix(this.tracerBasis);
-    // 宽度（格 → 世界）。远景（相机高度 > 20）不再继续加宽，改按像素下限保持 ≥ 1.5px：
-    // 曳光的像素宽 ≈ 世界宽 × uPixelScale / 视距，这里用场景给的 pixelScale 反推世界宽下限。
+    // 宽度（格 → 世界）：着色器包含外层柔晕，适当放宽包络（核心仍锐利细长）。
     const tile = this.tileScale();
-    let width = fx.width * tile * (1 - t * 0.35);
+    let width = fx.width * 1.45 * tile * (1 - t * 0.3);
     if (this.cameraHeight > TRACER_PIXEL_FLOOR_ALTITUDE && this.pixelScale > 0) {
       const distance = this.camera ? this.camera.position.distanceTo(fx.mesh.position) : this.cameraHeight;
-      const minWorld = (TRACER_MIN_PIXELS * distance) / this.pixelScale;
+      const minWorld = (TRACER_MIN_PIXELS * 1.35 * distance) / this.pixelScale;
       width = Math.max(width, minWorld);
     }
     fx.mesh.scale.set(width, length, 1);
-    (fx.mesh.material as THREE.MeshBasicMaterial).opacity = 0.95 * (1 - t);
+    fx.material.uniforms.uProgress.value = t;
+    fx.material.uniforms.uOpacity.value = Math.pow(1 - t, 0.85);
   }
 
   private readonly tracerCamera = new THREE.Vector3();
@@ -271,10 +269,15 @@ export class CombatVfx {
   private spawnDecal(spec: VfxDecal): void {
     if (this.maxDecals <= 0) return;
     if (this.decals.length >= this.maxDecals) this.releaseDecal(this.decals.shift()!);
-    const fx = this.freeDecals.pop() ?? {
-      mesh: new THREE.Mesh(this.decalGeometry, this.decalMaterial.clone()),
-      size: 1, elapsed: 0, duration: spec.life, opacity: 0.62,
-    };
+    let fx = this.freeDecals.pop();
+    if (!fx) {
+      const material = makeDecalMaterial(this.decalTexture);
+      fx = {
+        mesh: new THREE.Mesh(this.decalGeometry, material),
+        material,
+        size: 1, elapsed: 0, duration: spec.life, opacity: 0.68,
+      };
+    }
     const normal = new THREE.Vector3(spec.normal.x, spec.normal.y, spec.normal.z).normalize();
     fx.mesh.position.set(spec.at.x, spec.at.y, spec.at.z);
     fx.mesh.quaternion.setFromUnitVectors(Z_AXIS, normal);
@@ -282,7 +285,9 @@ export class CombatVfx {
     fx.size = spec.size * this.tileScale();
     fx.elapsed = 0;
     fx.duration = spec.life;
-    fx.opacity = this.decalMaterial.opacity;
+    fx.opacity = 0.68;
+    fx.material.uniforms.uOpacity.value = fx.opacity;
+    fx.material.uniforms.uHeat.value = spec.life >= 5 ? 1.0 : 0.45;
     fx.mesh.scale.setScalar(fx.size);
     this.group.add(fx.mesh);
     this.decals.push(fx);
@@ -294,8 +299,8 @@ export class CombatVfx {
   }
 
   /**
-   * 冲击波：`spec.size` 是**最终半径（格）**，环几何是半径 1 的细环，缩放即半径。
-   * 0.35s 内从 .15 扩到 1、亮度淡到 0；不写深度、不挡地面。
+   * 冲击波：`spec.size` 是**最终半径（格）**，0.35s 内从 .15 扩到 1，
+   * 锐利 HDR 压力锋面 + 柔和内侧热浪衰减，不写深度、不挡地面。
    */
   private spawnShockwave(spec: VfxShockwave): void {
     if (this.shockwaves.length >= COMBAT_VFX_LIMITS.shockwaves) {
@@ -303,10 +308,15 @@ export class CombatVfx {
       oldest.mesh.removeFromParent();
       this.freeShockwaves.push(oldest);
     }
-    const fx = this.freeShockwaves.pop() ?? {
-      mesh: new THREE.Mesh(this.shockGeometry, this.shockMaterial.clone()),
-      size: 1, elapsed: 0, duration: spec.life,
-    };
+    let fx = this.freeShockwaves.pop();
+    if (!fx) {
+      const material = makeShockwaveMaterial();
+      fx = {
+        mesh: new THREE.Mesh(this.shockGeometry, material),
+        material,
+        size: 1, elapsed: 0, duration: spec.life,
+      };
+    }
     const normal = new THREE.Vector3(spec.normal.x, spec.normal.y, spec.normal.z).normalize();
     fx.mesh.position.set(spec.at.x, spec.at.y, spec.at.z);
     fx.mesh.quaternion.setFromUnitVectors(Z_AXIS, normal);
@@ -315,14 +325,14 @@ export class CombatVfx {
     fx.elapsed = 0;
     fx.duration = spec.life;
     fx.mesh.scale.setScalar(fx.size * 0.15);
-    (fx.mesh.material as THREE.MeshBasicMaterial).opacity = 1.0;
+    fx.material.uniforms.uOpacity.value = 1;
+    fx.material.uniforms.uProgress.value = 0;
     this.group.add(fx.mesh);
     this.shockwaves.push(fx);
   }
 
   /**
-   * 碎片：暗色小块沿抛物线飞出、落地后停住并淡出（池化，上限 `debris`）。
-   * 只做刚体位移 + 自转，不参与光照计算以外的东西。
+   * 碎片：暗色带微弱余热的小块沿抛物线飞出、落地后停住并淡出（池化，上限 `debris`）。
    */
   private spawnDebris(spec: VfxDebris): void {
     const normal = new THREE.Vector3(spec.normal.x, spec.normal.y, spec.normal.z).normalize();
@@ -348,13 +358,12 @@ export class CombatVfx {
       fx.mesh.material = this.debrisMaterial;
       fx.origin.set(spec.at.x, spec.at.y, spec.at.z).addScaledVector(normal, tile * 0.05);
       fx.normal.copy(normal);
-      // 初速：切向 + 沿法线的上抛（沿法线 = 远离地面，落回时由重力拉回）。
       fx.velocity.copy(tangentA).multiplyScalar(Math.cos(angle) * speed)
         .addScaledVector(tangentB, Math.sin(angle) * speed)
         .addScaledVector(normal, (0.7 + rand(seed, 3) * 1.2) * tile);
       fx.spin.set(randSigned(seed, 4) * 9, randSigned(seed, 5) * 9, randSigned(seed, 6) * 9);
       fx.size = spec.size * tile * (0.7 + rand(seed, 7) * 0.7);
-      fx.mesh.scale.setScalar(fx.size);
+      fx.mesh.scale.set(fx.size * 1.3, fx.size * 0.65, fx.size);
       fx.mesh.position.copy(fx.origin);
       fx.mesh.renderOrder = 10;
       fx.elapsed = 0;
@@ -389,10 +398,6 @@ export class CombatVfx {
     if (!this.lights.includes(fx)) this.lights.push(fx);
   }
 
-  /**
-   * 逐帧推进。`dt` 秒；`frozen` 时不推进（画面定格在固定相位）。
-   * `time` 秒：交给粒子系统的统一时钟（冻结时由调用方给固定值）。
-   */
   /** 夹具定格：只拨粒子时钟（曳光/焦痕按 dt 推进，夹具里 dt=0 即停在首帧）。 */
   setTime(seconds: number): void {
     this.particles.setTime(seconds);
@@ -403,7 +408,6 @@ export class CombatVfx {
     this.particles.setCamera(cameraHeight);
     this.cameraHeight = cameraHeight;
     const step = Math.max(0, dt);
-    // 延迟发射的批次（爆炸烟接在火球之后）。
     if (this.delayed.length) {
       for (let i = this.delayed.length - 1; i >= 0; i--) {
         this.delayed[i].remaining -= step;
@@ -413,26 +417,28 @@ export class CombatVfx {
       }
     }
     this.advance(this.tracers, step, (fx) => this.releaseTracer(fx), (fx, t) => this.poseTracer(fx, t));
-    // 相机变化后重定向曳光（billboard）；只在有曳光时做，平时零开销。
-    if (this.camera && this.tracers.length) for (const fx of this.tracers) this.poseTracer(fx, Math.min(fx.elapsed / fx.duration, 1));
+    if (this.camera && this.tracers.length) {
+      for (const fx of this.tracers) this.poseTracer(fx, Math.min(fx.elapsed / fx.duration, 1));
+    }
     this.advance(this.decals, step, (fx) => this.releaseDecal(fx), (fx, t) => {
-      fx.mesh.scale.setScalar(fx.size * (1 + t * 0.12));
-      const material = fx.mesh.material as THREE.MeshBasicMaterial;
-      // 焦痕 8s 淡出：前 70% 基本保留，最后 30% 收干净。
-      material.opacity = fx.opacity * (1 - clamp01((t - 0.7) / 0.3)) ** 1.2;
+      fx.mesh.scale.setScalar(fx.size * (1 + t * 0.1));
+      fx.material.uniforms.uOpacity.value = fx.opacity * (1 - clamp01((t - 0.7) / 0.3)) ** 1.2;
+      // 焦坑中心熔岩余烬在前 22% 寿命内从炽橙冷却至暗灰。
+      const cool = 1 - clamp01(t / 0.22);
+      fx.material.uniforms.uHeat.value = (fx.duration >= 5 ? 1.0 : 0.45) * cool * cool;
     });
     this.advance(this.shockwaves, step, (fx) => { fx.mesh.removeFromParent(); this.freeShockwaves.push(fx); }, (fx, t) => {
-      // 半径从 .15 扩到 1（spec.size 已是最终半径），亮度同步淡到 0。
-      fx.mesh.scale.setScalar(fx.size * (0.15 + t * 0.85));
-      // 亮度：前 35% 保持满亮（读得出「冲击」），之后淡到 0；additive 下 opacity 直接就是加色量。
-      (fx.mesh.material as THREE.MeshBasicMaterial).opacity = 1.0 * (1 - t) ** 1.5;
+      // 快扩慢收的压力波曲线（ease-out）。
+      const ease = 1 - (1 - t) * (1 - t);
+      fx.mesh.scale.setScalar(fx.size * (0.15 + ease * 0.85));
+      fx.material.uniforms.uProgress.value = t;
+      fx.material.uniforms.uOpacity.value = (1 - t) ** 1.45;
     });
     this.advanceDebris(step);
     this.advance(this.shields, step, (fx) => { fx.mesh.removeFromParent(); this.freeShields.push(fx); }, (fx, t) => {
-      // 气泡扩张 + 淡出：菲涅尔强度由 shader 按视线夹角给，这里只调整体透明度与半径。
-      const material = fx.mesh.material as THREE.ShaderMaterial;
-      material.uniforms.uOpacity.value = (1 - t) ** 1.4;
-      fx.mesh.scale.setScalar(fx.size * (0.9 + t * 0.35));
+      fx.material.uniforms.uProgress.value = t;
+      fx.material.uniforms.uOpacity.value = (1 - t) ** 1.3;
+      fx.mesh.scale.setScalar(fx.size * (0.88 + t * 0.32));
     });
     this.advanceWrecks(step);
     for (const fx of this.lights) {
@@ -454,7 +460,6 @@ export class CombatVfx {
       fx.elapsed += dt;
       const t = fx.elapsed;
       const normalSpeed = fx.velocity.dot(fx.normal);
-      // 切向速度：从初速里去掉法线分量（`tangent` 是速度向量，长度即切向速度）。
       this.debrisTangent.copy(fx.velocity).addScaledVector(fx.normal, -normalSpeed);
       const tangentialSpeed = this.debrisTangent.length();
       const landAt = normalSpeed > 0 ? (2 * normalSpeed) / gravity : 0;
@@ -465,9 +470,9 @@ export class CombatVfx {
         .addScaledVector(fx.normal, lift);
       fx.mesh.position.copy(this.debrisPosition);
       fx.mesh.rotation.set(fx.spin.x * flown, fx.spin.y * flown, fx.spin.z * flown);
-      // 落地后 40% 寿命内缩掉（不留一地带子）。
       const fade = clamp01((fx.elapsed - fx.duration * 0.6) / (fx.duration * 0.4));
-      fx.mesh.scale.setScalar(fx.size * (1 - fade * 0.7));
+      const scale = fx.size * (1 - fade * 0.7);
+      fx.mesh.scale.set(scale * 1.3, scale * 0.65, scale);
       if (fx.elapsed >= fx.duration) {
         fx.mesh.removeFromParent();
         this.debris.splice(i, 1);
@@ -520,43 +525,151 @@ export class CombatVfx {
   get particleSystem(): ParticleSystem { return this.particles; }
 
   dispose(): void {
-    for (const fx of this.tracers) fx.mesh.removeFromParent();
-    // 焦痕材质是逐实例克隆（透明度独立淡出），必须逐个释放——**包括池里空闲的**（审查 L7）。
-    for (const fx of [...this.decals, ...this.freeDecals]) { fx.mesh.removeFromParent(); (fx.mesh.material as THREE.Material).dispose(); }
-    for (const fx of [...this.shockwaves, ...this.freeShockwaves]) { fx.mesh.removeFromParent(); (fx.mesh.material as THREE.Material).dispose(); }
-    for (const fx of [...this.shields, ...this.freeShields]) fx.mesh.removeFromParent();
-    this.wrecks.length = 0;
-    this.shields.length = 0; this.freeShields.length = 0;
-    for (const fx of this.lights) fx.light.removeFromParent();
+    for (const fx of [...this.tracers, ...this.freeTracers]) { fx.mesh.removeFromParent(); fx.material.dispose(); }
+    for (const fx of [...this.decals, ...this.freeDecals]) { fx.mesh.removeFromParent(); fx.material.dispose(); }
+    for (const fx of [...this.shockwaves, ...this.freeShockwaves]) { fx.mesh.removeFromParent(); fx.material.dispose(); }
     for (const fx of this.debris) fx.mesh.removeFromParent();
-    this.tracers.length = 0; this.decals.length = 0; this.shockwaves.length = 0; this.lights.length = 0;
-    this.debris.length = 0; this.freeDebris.length = 0; this.delayed.length = 0;
-    this.debrisGeometry.dispose();
-    this.debrisMaterial.dispose();
+    for (const fx of [...this.shields, ...this.freeShields]) { fx.mesh.removeFromParent(); fx.material.dispose(); }
+    for (const fx of this.lights) fx.light.removeFromParent();
+    this.tracers.length = 0; this.freeTracers.length = 0;
+    this.decals.length = 0; this.freeDecals.length = 0;
+    this.shockwaves.length = 0; this.freeShockwaves.length = 0;
+    this.debris.length = 0; this.freeDebris.length = 0;
+    this.shields.length = 0; this.freeShields.length = 0;
+    this.wrecks.length = 0; this.delayed.length = 0;
+    this.lights.length = 0;
     this.tracerGeometry.dispose();
     this.decalGeometry.dispose();
     this.shockGeometry.dispose();
+    this.debrisGeometry.dispose();
     this.shieldGeometry.dispose();
-    this.shieldMaterial.dispose();
+    this.debrisMaterial.dispose();
     this.decalTexture.dispose();
-    this.decalMaterial.dispose();
-    this.shockMaterial.dispose();
-    this.tracerMaterials.forEach((material) => material.dispose());
-    this.tracerMaterials.clear();
     this.group.removeFromParent();
   }
 }
 
-/** 护盾气泡材质：菲涅尔边缘光（视空间法线 · 视线），正面近乎透明。 */
+/**
+ * HDR 等离子/激光曳光着色器：白炽内轴核 + 饱和能量鞘 + 沿程推进的高能弹头脉冲。
+ * `vUv.y = 0` 为枪口端，`vUv.y = 1` 为命中端；`uProgress` 驱动弹头从 0 → 1 划过整条弹道。
+ */
+function makeTracerMaterial(colorHex: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uGain: { value: VFX_HDR.weapon },
+      uProgress: { value: 0 },
+      uOpacity: { value: 1 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uGain;
+      uniform float uProgress;
+      uniform float uOpacity;
+      varying vec2 vUv;
+
+      void main() {
+        // 横向距离（0 = 轴心，1 = 边缘）
+        float rx = abs(vUv.x - 0.5) * 2.0;
+        // 纵向收尖：枪口与命中端平滑收束，避免硬矩形边。
+        float endFade = smoothstep(0.0, 0.08, vUv.y) * (1.0 - smoothstep(0.92, 1.0, vUv.y));
+        // 高能弹头：沿弹道从 0.15 → 1.02 推进，前方锐利、后方留下电离尾迹。
+        float headPos = mix(0.16, 1.04, clamp(uProgress * 1.25, 0.0, 1.0));
+        float distBehind = headPos - vUv.y;
+        float bolt = smoothstep(-0.08, 0.0, distBehind) * exp(-max(0.0, distBehind) * 2.4);
+        // 整条光束保留轻电离余迹，弹头区亮度飙升。
+        float beamProfile = 0.28 + bolt * 1.15;
+
+        float core = exp(-rx * rx * 28.0);
+        float sheath = exp(-rx * rx * 5.2);
+        float energy = (core * 1.35 + sheath * 0.65) * beamProfile * endFade * uOpacity;
+        if (energy <= 0.004) discard;
+
+        // 白热核心混合饱和色外鞘：进入 UnrealBloomPass 时产生中心炽白 + 外圈阵营色辉光。
+        vec3 col = mix(uColor, vec3(1.0, 0.99, 0.96), clamp(core * 0.85, 0.0, 1.0));
+        gl_FragColor = vec4(col * uGain * energy, clamp(energy, 0.0, 1.0));
+      }
+    `,
+  });
+}
+
+/** 冲击波压力环着色器：锐利炽热前沿 + 柔和内侧热浪衰减 + 确定性角向微扰。 */
+function makeShockwaveMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: new THREE.Color(0xffcfa0) },
+      uGain: { value: SHOCKWAVE_GAIN },
+      uProgress: { value: 0 },
+      uOpacity: { value: 1 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vPos;
+      void main() {
+        vPos = position.xy;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uGain;
+      uniform float uProgress;
+      uniform float uOpacity;
+      varying vec2 vPos;
+
+      void main() {
+        float r = length(vPos);
+        float angle = atan(vPos.y, vPos.x);
+        // 确定性角向微扰（无随机）：模拟真实爆炸气浪的细微起伏。
+        float ripple = 0.9 + 0.1 * sin(angle * 11.0 + uProgress * 6.0) * cos(angle * 7.0 - 1.3);
+        // 锐利外锋（r ≈ 0.94）+ 柔和内侧尾迹（0.52 → 0.92）。
+        float front = exp(-pow((r - 0.94) * 26.0, 2.0));
+        float trail = smoothstep(0.52, 0.93, r) * (1.0 - smoothstep(0.95, 1.0, r)) * 0.42;
+        float energy = (front + trail) * ripple * uOpacity;
+        if (energy <= 0.004) discard;
+        vec3 col = mix(uColor, vec3(1.0, 0.97, 0.9), front * 0.72);
+        gl_FragColor = vec4(col * uGain * energy, clamp(energy, 0.0, 1.0));
+      }
+    `,
+  });
+}
+
+/** 护盾命中着色器：3D 六边形能量网格 + 强菲涅尔边缘 + 受击扩张波纹（每实例独立）。 */
 function makeShieldMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
     blending: THREE.AdditiveBlending,
-    uniforms: { uColor: { value: new THREE.Color('#7fe9ff') }, uOpacity: { value: 1 } },
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: new THREE.Color('#4be9ff') },
+      uGain: { value: VFX_HDR.core * VFX_HDR.coolBoost },
+      uProgress: { value: 0 },
+      uOpacity: { value: 1 },
+    },
     vertexShader: /* glsl */ `
       varying vec3 vNormal;
       varying vec3 vView;
+      varying vec3 vLocal;
       void main() {
+        vLocal = normalize(position);
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         vView = -mv.xyz;
         vNormal = normalize(normalMatrix * normal);
@@ -565,40 +678,136 @@ function makeShieldMaterial(): THREE.ShaderMaterial {
     `,
     fragmentShader: /* glsl */ `
       uniform vec3 uColor;
+      uniform float uGain;
+      uniform float uProgress;
       uniform float uOpacity;
       varying vec3 vNormal;
       varying vec3 vView;
+      varying vec3 vLocal;
+
+      // 解析六边形蜂窝距离场（零贴图、绝对确定性）。
+      float hexEdge(vec2 p) {
+        p *= 7.5;
+        vec2 r = vec2(1.0, 1.7320508);
+        vec2 h = r * 0.5;
+        vec2 a = mod(p, r) - h;
+        vec2 b = mod(p - h, r) - h;
+        vec2 gv = dot(a, a) < dot(b, b) ? a : b;
+        float d = max(abs(gv.x), dot(abs(gv), normalize(r)));
+        return smoothstep(0.41, 0.49, d);
+      }
+
       void main() {
-        float rim = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 2.6);
-        // 边缘一圈亮环 + 极淡的整体填充：读起来是「能量罩」，不是一颗实心球。
-        float alpha = (rim * 0.85 + 0.05) * uOpacity;
-        if (alpha <= 0.004) discard;
-        gl_FragColor = vec4(uColor * (0.7 + rim * 0.8), alpha);
+        float ndv = abs(dot(normalize(vNormal), normalize(vView)));
+        float rim = pow(1.0 - ndv, 2.3);
+        // 球面球坐标映射到六边形蜂窝。
+        vec2 sph = vec2(atan(vLocal.y, vLocal.x) * 0.6366, acos(clamp(vLocal.z, -1.0, 1.0)) * 0.6366);
+        float hex = hexEdge(sph);
+        // 受击扩张波纹：从顶部极点（法线 +Z）沿罩面向底座扩散。
+        float polar = acos(clamp(vLocal.z, -1.0, 1.0)) / 3.14159;
+        float wave = exp(-pow((polar - uProgress * 1.15) * 9.5, 2.0));
+        float intensity = (rim * 0.85 + hex * (0.28 + wave * 0.85) + wave * 0.42 + 0.04) * uOpacity;
+        if (intensity <= 0.004) discard;
+        vec3 col = mix(uColor, vec3(0.92, 0.99, 1.0), clamp(rim * 0.55 + wave * 0.6, 0.0, 1.0));
+        gl_FragColor = vec4(col * uGain * intensity * 0.62, clamp(intensity, 0.0, 1.0));
       }
     `,
   });
 }
 
-/** 焦痕贴图：中心深、边缘碎（程序生成，无第三方素材）。 */
+/** 焦痕贴花着色器：深炭黑放射焦坑 + 初段冷却熔岩余烬核心。 */
+function makeDecalMaterial(texture: THREE.CanvasTexture): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    uniforms: {
+      uMap: { value: texture },
+      uOpacity: { value: 0.68 },
+      uHeat: { value: 1.0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D uMap;
+      uniform float uOpacity;
+      uniform float uHeat;
+      varying vec2 vUv;
+
+      void main() {
+        vec4 mask = texture2D(uMap, vUv);
+        float alpha = mask.a * uOpacity;
+        if (alpha <= 0.004) discard;
+        float r = length(vUv - 0.5) * 2.0;
+        // 中心熔岩余烬：仅在初段 uHeat > 0 时点亮，随后冷却成深炭焦痕。
+        float ember = exp(-r * r * 11.0) * mask.r * uHeat;
+        vec3 charCol = vec3(0.055, 0.048, 0.042);
+        vec3 emberCol = vec3(2.4, 0.62, 0.12) * ember;
+        gl_FragColor = vec4(charCol + emberCol, alpha);
+      }
+    `,
+  });
+}
+
+/** 256×256 放射冲击焦坑贴图（确定性程序生成，含放射烟熏射线与中心裂纹亮度）。 */
 function makeDecalTexture(): THREE.CanvasTexture {
+  const size = 256;
   const canvas = document.createElement('canvas');
-  canvas.width = 64;
-  canvas.height = 64;
+  canvas.width = size;
+  canvas.height = size;
   const context = canvas.getContext('2d');
   if (context && typeof context.createRadialGradient === 'function') {
-    const gradient = context.createRadialGradient(32, 32, 2, 32, 32, 30);
-    gradient.addColorStop(0, 'rgba(255,255,255,0.95)');
-    gradient.addColorStop(0.55, 'rgba(255,255,255,0.6)');
-    gradient.addColorStop(1, 'rgba(255,255,255,0)');
+    const c = size / 2;
+    const gradient = context.createRadialGradient(c, c, 6, c, c, c - 8);
+    gradient.addColorStop(0, 'rgba(255,255,255,0.98)');
+    gradient.addColorStop(0.32, 'rgba(220,220,220,0.85)');
+    gradient.addColorStop(0.65, 'rgba(180,180,180,0.45)');
+    gradient.addColorStop(1, 'rgba(180,180,180,0)');
     context.fillStyle = gradient;
-    context.fillRect(0, 0, 64, 64);
-    // 边缘碎裂：确定性位置的小缺口（不做随机）。
-    context.globalCompositeOperation = 'destination-out';
-    for (let i = 0; i < 18; i++) {
-      const angle = (i * 2.399963) % (Math.PI * 2);
-      const radius = 22 + ((i * 7) % 9);
+    context.fillRect(0, 0, size, size);
+
+    // 放射状爆轰烟痕（确定性角度）。
+    context.save();
+    context.translate(c, c);
+    for (let i = 0; i < 24; i++) {
+      const angle = (i * 2.3999632) % (Math.PI * 2);
+      const len = c * (0.58 + (i % 5) * 0.085);
+      const width = 4 + (i % 4) * 2.5;
+      context.rotate(angle);
+      if (typeof context.createLinearGradient === "function") {
+        const ray = context.createLinearGradient(0, 0, len, 0);
+        ray.addColorStop(0, "rgba(255,255,255,0.5)");
+        ray.addColorStop(0.6, "rgba(200,200,200,0.22)");
+        ray.addColorStop(1, "rgba(200,200,200,0)");
+        context.fillStyle = ray;
+      } else {
+        context.fillStyle = "rgba(220,220,220,0.28)";
+      }
       context.beginPath();
-      context.arc(32 + Math.cos(angle) * radius, 32 + Math.sin(angle) * radius, 3 + (i % 3), 0, Math.PI * 2);
+      context.moveTo(4, -width * 0.35);
+      context.lineTo(len, -width * 0.12);
+      context.lineTo(len, width * 0.12);
+      context.lineTo(4, width * 0.35);
+      context.closePath();
+      context.fill();
+      context.rotate(-angle);
+    }
+    context.restore();
+
+    // 边缘不规则碎缺口（确定性位置）。
+    context.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < 28; i++) {
+      const angle = (i * 1.7182818) % (Math.PI * 2);
+      const radius = c * (0.72 + ((i * 7) % 9) * 0.028);
+      context.beginPath();
+      context.arc(c + Math.cos(angle) * radius, c + Math.sin(angle) * radius, 8 + (i % 5) * 3, 0, Math.PI * 2);
       context.fill();
     }
     context.globalCompositeOperation = 'source-over';

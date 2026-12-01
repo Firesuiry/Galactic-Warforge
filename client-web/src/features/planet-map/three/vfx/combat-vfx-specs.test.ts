@@ -90,4 +90,24 @@ describe('残骸冒烟与护盾气泡（步骤 21：只由真实事件触发）'
     expect(combatVfxFromEvent(shielded('a', 't'), resolve({ a: own, t: enemyUnit })).shields).toHaveLength(1);
     expect(combatVfxFromEvent(hit('a', 't'), resolve({ a: own, t: enemyUnit })).shields).toHaveLength(0);
   });
+
+  it('枪口火花沿 attacker→target 真实瞄准方向喷射，阵营/单位与防御塔产出差异曳光配色', () => {
+    const darkfogUnit: CombatPointLike = { x: 2, y: 0, z: 100, owner: 'darkfog', kind: 'unit' };
+    const ownTurret: CombatPointLike = { x: 0, y: 0, z: 100, owner: 'own', kind: 'building' };
+    const unitShot = combatVfxFromEvent(hit('u', 'e', 7), resolve({ u: own, e: enemyUnit }));
+    const turretShot = combatVfxFromEvent(hit('t', 'e', 8), resolve({ t: ownTurret, e: enemyUnit }));
+    const dfShot = combatVfxFromEvent(hit('d', 'u', 9), resolve({ d: darkfogUnit, u: own }));
+    expect(unitShot.tracers[0].color).not.toBe(turretShot.tracers[0].color);
+    expect(unitShot.tracers[0].color).not.toBe(dfShot.tracers[0].color);
+    expect(unitShot.tracers[0].tone).toBe('unit');
+    expect(turretShot.tracers[0].tone).toBe('defense');
+    expect(dfShot.tracers[0].tone).toBe('darkfog');
+    const muzzleForward = unitShot.bursts.find((b) => b.style.kind === 'spark' && Math.abs(b.at.x - own.x) < 0.1);
+    const muzzleReverse = dfShot.bursts.find((b) => b.style.kind === 'spark' && Math.abs(b.at.x - darkfogUnit.x) < 0.1);
+    expect(muzzleForward).toBeDefined();
+    expect(muzzleReverse).toBeDefined();
+    // own(0) -> enemyUnit(1) 沿 +X；darkfogUnit(2) -> own(0) 沿 -X
+    expect(muzzleForward!.velocity.x).toBeGreaterThan(0);
+    expect(muzzleReverse!.velocity.x).toBeLessThan(0);
+  });
 });

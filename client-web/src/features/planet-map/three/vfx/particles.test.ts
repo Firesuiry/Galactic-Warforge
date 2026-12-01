@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 
 import { MAX_BURSTS_PER_FRAME, ParticleSystem, PARTICLE_STYLES } from './particles';
-import { VFX_QUALITY } from './common';
+import { VFX_HDR, VFX_QUALITY } from './common';
+import { EMISSIVE_TIERS, LIGHTING_CALIBRATION } from '../palette';
 
 function burst(count: number, seed = 1) {
   return {
@@ -91,5 +92,18 @@ describe('单帧发射预算（MAX_BURSTS_PER_FRAME）', () => {
     system.setTime(1);
     expect(system.emit(PARTICLE_STYLES.spark, burst(1))).toBe(1);
     system.dispose();
+  });
+});
+
+describe('HDR 选择性泛光标定（与 lighting-post 共享阈值对齐）', () => {
+  it('VFX_HDR 与 EMISSIVE_TIERS 保持一致；发光粒子越过 bloom 阈值、烟尘绝不误泛光', () => {
+    expect(VFX_HDR.core).toBe(EMISSIVE_TIERS.core);
+    expect(VFX_HDR.weapon).toBe(EMISSIVE_TIERS.weapon);
+    expect((PARTICLE_STYLES.fire.hdr ?? 1)).toBeGreaterThan(LIGHTING_CALIBRATION.bloomThreshold);
+    expect((PARTICLE_STYLES.spark.hdr ?? 1)).toBeGreaterThan(LIGHTING_CALIBRATION.bloomThreshold);
+    expect((PARTICLE_STYLES.flash.hdr ?? 1)).toBeGreaterThan(LIGHTING_CALIBRATION.bloomThreshold);
+    expect(PARTICLE_STYLES.smoke.hdr ?? 1).toBeLessThanOrEqual(1);
+    expect(PARTICLE_STYLES.steam.hdr ?? 1).toBeLessThanOrEqual(1);
+    expect(PARTICLE_STYLES.dust.hdr ?? 1).toBeLessThanOrEqual(1);
   });
 });

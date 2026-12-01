@@ -1,9 +1,9 @@
 /**
- * 补给光环（重画版）：细虚线环 + 极淡径向渐变，替代旧的「粗薄荷绿实心环」。
+ * 补给光环（重画版 · 全息雷达扫描升级）：细虚线环 + 全息雷达渐变盘。
  *
- * - 运行 / 停机颜色语义不变（`SUPPLY_AURA_COLORS`）；停机环不流动。
+ * - 运行 / 停机颜色语义不变（`SUPPLY_AURA_COLORS`）；停机环不流动且关闭雷达扫描扇面。
  * - 几何按「格 + 半径档」缓存；同半径的多个补给站共用几何（只换朝向）。
- * - 冻结时相位固定、不呼吸。
+ * - 冻结时相位与扫描角固定、不呼吸。
  */
 
 import * as THREE from 'three';
@@ -15,9 +15,10 @@ import {
   DASH_RING,
   SUPPLY_AURA_COLORS,
   createDashRingMaterial,
-  createRadialFillMaterial,
+  createRadarFillMaterial,
   dashFlowPhase,
   dashedRingGeometry,
+  radarSweepAngle,
   radialDiscGeometry,
 } from './range-ring';
 
@@ -26,7 +27,7 @@ export interface SupplyAuraItem {
   y: number;
   radiusTiles: number;
   color: string;
-  /** 运行中（虚线流动）；停机为 false（静止）。 */
+  /** 运行中（虚线流动 + 雷达扫描）；停机为 false（静止）。 */
   running: boolean;
 }
 
@@ -34,12 +35,12 @@ const SEGMENTS = 128;
 
 /**
  * 补给光环层：几何按半径缓存，mesh 按「格:半径:颜色」复用。
- * `sync(items)` 重建集合；`animate(seconds, frozen)` 只改朝向（虚线流动）。
+ * `sync(items)` 重建集合；`animate(seconds, frozen)` 推进虚线朝向与雷达扫描角。
  */
 export class SupplyAuraLayer {
   readonly group = new THREE.Group();
   private readonly geometries = new Map<string, { edge: THREE.BufferGeometry; fill: THREE.BufferGeometry }>();
-  private readonly materials = new Map<string, { edge: THREE.MeshBasicMaterial; fill: THREE.MeshBasicMaterial }>();
+  private readonly materials = new Map<string, { edge: THREE.MeshBasicMaterial; fill: THREE.ShaderMaterial }>();
   private readonly entries = new Map<string, { holder: THREE.Group; tile: TilePoint; running: boolean; radiusTiles: number; normal: THREE.Vector3; base: THREE.Quaternion }>();
   private faceSize = 0;
   private signature = '';
@@ -48,11 +49,15 @@ export class SupplyAuraLayer {
     this.group.name = 'supply-auras';
   }
 
-  private materialsFor(color: string) {
-    let material = this.materials.get(color);
+  private materialsFor(color: string, running: boolean) {
+    const key = `${color}:${running ? 1 : 0}`;
+    let material = this.materials.get(key);
     if (!material) {
-      material = { edge: createDashRingMaterial(color, DASH_RING.opacity), fill: createRadialFillMaterial(color) };
-      this.materials.set(color, material);
+      material = {
+        edge: createDashRingMaterial(color, DASH_RING.opacity),
+        fill: createRadarFillMaterial(color, DASH_RING.fillEdge, running ? 1 : 0),
+      };
+      this.materials.set(key, material);
     }
     return material;
   }
@@ -89,13 +94,12 @@ export class SupplyAuraLayer {
     this.signature = signature;
     const live = new Set<string>();
     for (const item of items) {
-      const key = `${item.x}:${item.y}:${item.radiusTiles}:${item.color}`;
-      // 同一格多个光环（补给站 + 补给车）不能互相覆盖：key 已含半径与颜色。
+      const key = `${item.x}:${item.y}:${item.radiusTiles}:${item.color}:${item.running ? 1 : 0}`;
       live.add(key);
       let entry = this.entries.get(key);
       if (!entry) {
         const geometry = this.geometryFor(item);
-        const materials = this.materialsFor(item.color);
+        const materials = this.materialsFor(item.color, item.running);
         const holder = new THREE.Group();
         const fill = new THREE.Mesh(geometry.fill, materials.fill);
         const edge = new THREE.Mesh(geometry.edge, materials.edge);
@@ -103,7 +107,6 @@ export class SupplyAuraLayer {
         edge.renderOrder = 11;
         holder.add(fill, edge);
         const { normal, east, south } = tileFrame({ x: item.x, y: item.y }, faceSize);
-        // 几何已经在世界组局部坐标里（点长 = 球半径），holder 只负责朝向，不再平移。
         holder.position.set(0, 0, 0);
         const base = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(east, south.clone().negate(), normal));
         holder.quaternion.copy(base);
@@ -120,17 +123,19 @@ export class SupplyAuraLayer {
     }
   }
 
-  /** 虚线流动：整体绕该格法线缓慢旋转（不重建几何）；冻结时固定相位。 */
+  /** 虚线沿圆周流动 + 全息雷达扫描（停机环静止，冻结下相位固定）。 */
   animate(seconds: number, frozen: boolean): void {
     const phase = dashFlowPhase(seconds, frozen);
     const swing = (phase - 0.5) * 0.09;
+    const sweep = radarSweepAngle(seconds, frozen);
+    for (const [key, material] of this.materials) {
+      if (key.endsWith(':1')) material.fill.uniforms.uSweepAngle.value = sweep;
+    }
     for (const entry of this.entries.values()) {
-      if (!entry.running) { entry.holder.quaternion.copy(entry.base); continue; }
+      if (!entry.running) continue;
       entry.holder.quaternion.setFromAxisAngle(entry.normal, swing).multiply(entry.base);
     }
   }
-
-  get count(): number { return this.entries.size; }
 
   dispose(): void {
     for (const entry of this.entries.values()) entry.holder.removeFromParent();
@@ -172,4 +177,3 @@ export function supplyAurasFrom(
   }
   return auras;
 }
-

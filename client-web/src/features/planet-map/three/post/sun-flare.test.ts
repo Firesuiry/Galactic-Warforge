@@ -62,4 +62,21 @@ describe('太阳光晕（审查 P1-4）', () => {
     expect(flare.debug().visible).toBe(false);
     flare.dispose();
   });
+
+  it('屏幕投影与太阳圆盘精确对齐（修复 z=-near*3.9 的 3.9x 偏移 bug）', () => {
+    const camera = cameraLookingAt(new THREE.Vector3(0, 0, 0));
+    // 太阳偏离中心向右上方倾斜
+    const sun = new THREE.Vector3(0.25, 0.15, -1).normalize();
+    const flare = new SunFlare(camera, sun);
+    flare.update(FAR_PLANET, 100);
+    expect(flare.debug().visible).toBe(true);
+    const core = flare.group.children[0];
+    // 把挂在相机下的 core 世界坐标投影回 NDC，应与 debug().screen 严格一致！
+    camera.updateMatrixWorld(true);
+    core.updateWorldMatrix(true, false);
+    const projected = new THREE.Vector3().setFromMatrixPosition(core.matrixWorld).project(camera);
+    expect(projected.x).toBeCloseTo(flare.debug().screen[0], 2);
+    expect(projected.y).toBeCloseTo(flare.debug().screen[1], 2);
+    flare.dispose();
+  });
 });

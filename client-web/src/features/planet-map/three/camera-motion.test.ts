@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 
-import { CameraMotion, EASING, MOTION, type MotionOutput } from './camera-motion';
+import { CameraMotion, cinematicTiltForAltitude, dampValue, EASING, MOTION, type MotionOutput } from './camera-motion';
 
 /** 用固定步长把补间跑完，返回每帧的采样（3A §9：测试钩子立即生效，只有 UI 路径走这里）。 */
 function run(motion: CameraMotion, out: MotionOutput, from: number, to: number, stepMs: number) {
@@ -141,5 +141,32 @@ describe('镜头手感（3A §9）', () => {
     expect(out).toEqual({});
     expect(motion.active).toBe(false);
     expect(MOTION.view).toBe(600);
+  });
+
+  it('连续滚轮 retargetAltitude 累积目标且不丢行程，outQuart 单调收敛', () => {
+    expect(EASING.outQuart(0)).toBe(0);
+    expect(EASING.outQuart(1)).toBe(1);
+    expect(EASING.outQuart(0.5)).toBeGreaterThan(EASING.outCubic(0.5));
+    const motion = new CameraMotion();
+    const firstTarget = motion.retargetAltitude(40, 1.25, 4, 300, 0);
+    expect(firstTarget).toBeCloseTo(32, 5);
+    expect(motion.pendingAltitudeTarget).toBeCloseTo(32, 5);
+    // 半途再次滚轮：基于 pendingAltitudeTarget(32) 累积，而非当前值(38)
+    const secondTarget = motion.retargetAltitude(38, 1.25, 4, 300, 40);
+    expect(secondTarget).toBeCloseTo(32 / 1.25, 5);
+    expect(secondTarget).toBeLessThan(firstTarget);
+  });
+
+  it('近地俯仰曲线在高空恒等于 baseTilt、贴地时平滑增大且不超 maxTilt', () => {
+    const tileScale = 1;
+    const base = 0.62;
+    expect(cinematicTiltForAltitude(30, base, tileScale)).toBeCloseTo(base, 6);
+    const mid = cinematicTiltForAltitude(12, base, tileScale);
+    const low = cinematicTiltForAltitude(3, base, tileScale);
+    expect(mid).toBeGreaterThan(base);
+    expect(low).toBeGreaterThan(mid);
+    expect(low).toBeLessThanOrEqual(MOTION.pitchCurveMax);
+    expect(dampValue(10, 20, 8, 0.016)).toBeGreaterThan(10);
+    expect(dampValue(10, 20, 8, 0)).toBe(10);
   });
 });

@@ -39,6 +39,7 @@ export function MapDrawer({
         title={label}
         type="button"
       >
+        <span aria-hidden="true" className="planet-drawer__handle-notch" />
         <span aria-hidden="true" className="planet-drawer__handle-text">
           {label}
         </span>

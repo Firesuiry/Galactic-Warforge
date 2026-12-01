@@ -68,20 +68,30 @@ export function beltDeckTexture(tier: 1 | 2 | 3): THREE.CanvasTexture {
   const color = TIER_COLOR[tier];
   ctx.fillStyle = BELT_DECK;
   ctx.fillRect(0, 0, 256, 128);
-  // 横向细纹：每格 8 条。
-  ctx.fillStyle = BELT_GROOVE;
-  for (let i = 0; i < 8; i++) ctx.fillRect(i * 32 + 15, 0, 2, 128);
-  // 两侧暗边：带面靠近侧栏处的阴影，让带面看起来略陷在两侧金属边之间。
-  for (const [inset, alpha] of [[0, .5], [4, .22]]) {
+  // 滚轴肋条（暗槽 + 微亮金属脊）：每格 8 组，赋予带面清晰机械节律。
+  for (let i = 0; i < 8; i++) {
+    const x = i * 32;
+    ctx.fillStyle = '#12181c';
+    ctx.fillRect(x + 13, 8, 3, 112);
+    ctx.fillStyle = BELT_GROOVE;
+    ctx.fillRect(x + 16, 8, 3, 112);
+    ctx.fillStyle = '#2f3b42';
+    ctx.fillRect(x + 19, 10, 1, 108);
+  }
+  // 两侧凹槽阴影：带面陷在金属护栏之间。
+  for (const [inset, alpha] of [[0, .58], [4, .28], [8, .12]]) {
     ctx.fillStyle = `rgba(0,0,0,${alpha})`;
     ctx.fillRect(0, inset, 256, 4);
     ctx.fillRect(0, 124 - inset, 256, 4);
   }
-  // 两个档位色 chevron（每格 .25 / .75 处）：外圈半透明晕 + 实心箭身，读起来像带面里嵌的灯条。
+  // 两侧档位色细导轨微光条（Mk.I 琥珀 / II 翠绿 / III 冰蓝）：一眼读出带档位与走向。
+  ctx.fillStyle = color;
+  ctx.globalAlpha = .42;
+  ctx.fillRect(0, 8, 256, 3);
+  ctx.fillRect(0, 117, 256, 3);
+  // 两个锐利档位色 chevron（每格 .25 / .75 处）：柔和外晕 + 锐利主箭 + 亮心高光。
   ctx.lineJoin = 'miter';
   ctx.lineCap = 'butt';
-  // 箭头「更细更淡」（3A 画质 §7）：箭身从 11 收到 7、外圈晕从 22 收到 14，
-  // 同时保留档位色对比——远景仍读得出流向，近景不再像一条黄灯带。
   for (const center of [64, 192]) {
     const chevron = () => {
       ctx.beginPath();
@@ -90,11 +100,15 @@ export function beltDeckTexture(tier: 1 | 2 | 3): THREE.CanvasTexture {
       ctx.lineTo(center - 16, 94);
     };
     ctx.strokeStyle = color;
-    ctx.globalAlpha = .16;
-    ctx.lineWidth = 14;
+    ctx.globalAlpha = .20;
+    ctx.lineWidth = 13;
     chevron(); ctx.stroke();
-    ctx.globalAlpha = .85;
-    ctx.lineWidth = 7;
+    ctx.globalAlpha = .90;
+    ctx.lineWidth = 6.5;
+    chevron(); ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.globalAlpha = .28;
+    ctx.lineWidth = 2;
     chevron(); ctx.stroke();
   }
   ctx.globalAlpha = 1;

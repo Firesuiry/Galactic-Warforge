@@ -280,17 +280,20 @@
   overflow: hidden;
 }
 
-/* 星云 + 暗角氛围层（body 星空之上再叠一层大尺度星云，pointer-events 不挡交互） */
+/* 星云 + 精密轨道坐标网格 + 电影级暗角（pointer-events 不挡交互） */
 .login-page::before {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
   background:
-    radial-gradient(ellipse 58% 42% at 50% 26%, rgba(57, 230, 208, 0.13), transparent 70%),
-    radial-gradient(ellipse 40% 32% at 16% 78%, rgba(95, 176, 255, 0.1), transparent 70%),
-    radial-gradient(ellipse 38% 30% at 84% 74%, rgba(123, 97, 255, 0.13), transparent 72%),
-    radial-gradient(ellipse 125% 95% at 50% 50%, transparent 52%, rgba(3, 6, 12, 0.8) 100%);
+    radial-gradient(ellipse 54% 38% at 50% 24%, rgba(56, 226, 208, 0.14), transparent 68%),
+    radial-gradient(ellipse 42% 32% at 14% 78%, rgba(98, 182, 255, 0.10), transparent 70%),
+    radial-gradient(ellipse 38% 30% at 86% 76%, rgba(242, 184, 87, 0.08), transparent 72%),
+    linear-gradient(rgba(132, 182, 218, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(132, 182, 218, 0.045) 1px, transparent 1px),
+    radial-gradient(ellipse 118% 92% at 50% 48%, transparent 48%, rgba(2, 4, 10, 0.86) 100%);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 48px 48px, 48px 48px, 100% 100%;
 }
 
 .login-hero {
@@ -302,26 +305,37 @@
 .login-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: clamp(2.1rem, 6vw, 3.6rem);
+  font-size: clamp(2.1rem, 5.6vw, 3.5rem);
   font-weight: 800;
-  letter-spacing: 0.32em;
-  /* 平衡末字 letter-spacing 造成的视觉右偏 */
-  text-indent: 0.32em;
+  letter-spacing: 0.30em;
+  text-indent: 0.30em;
   text-transform: uppercase;
   color: var(--text);
   text-shadow:
-    0 0 18px rgba(57, 230, 208, 0.55),
-    0 0 64px rgba(57, 230, 208, 0.28);
+    0 2px 24px rgba(0, 0, 0, 0.72),
+    0 0 22px rgba(56, 226, 208, 0.42),
+    0 0 64px rgba(56, 226, 208, 0.18);
 }
 
 .login-subtitle {
   margin: 12px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
   font-family: var(--font-display);
-  font-size: 0.85rem;
-  letter-spacing: 0.58em;
-  text-indent: 0.58em;
+  font-size: 0.82rem;
+  letter-spacing: 0.52em;
+  text-indent: 0.52em;
   color: var(--accent);
-  text-shadow: 0 0 12px rgba(57, 230, 208, 0.5);
+  text-shadow: 0 0 12px rgba(56, 226, 208, 0.38);
+}
+
+.login-subtitle::before,
+.login-subtitle::after {
+  content: "";
+  width: 32px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(56, 226, 208, 0.65), transparent);
 }
 
 .login-panel {
@@ -347,9 +361,10 @@
   align-items: flex-start;
   gap: 3px;
   padding: 10px 14px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line-3);
-  background: var(--surface-1);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(18, 30, 48, 0.72), rgba(9, 16, 28, 0.82));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.08);
   color: var(--text);
   cursor: pointer;
   transition:
@@ -361,8 +376,8 @@
 
 .preset-card:hover {
   border-color: var(--border-glow);
-  background: rgba(57, 230, 208, 0.06);
-  box-shadow: 0 0 12px rgba(57, 230, 208, 0.18);
+  background: linear-gradient(180deg, rgba(24, 48, 66, 0.84), rgba(11, 22, 36, 0.90));
+  box-shadow: inset 0 1px 0 var(--specular-top-accent), 0 0 14px rgba(56, 226, 208, 0.16);
   transform: translateY(-1px);
 }
 
@@ -541,8 +556,10 @@
   flex-direction: column;
   gap: 14px;
   padding: 18px 20px;
-  border-radius: 22px;
-  background: linear-gradient(135deg, rgba(11, 18, 32, 0.96), rgba(8, 13, 25, 0.94));
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(ellipse 46% 120% at 0% 0%, rgba(56, 226, 208, 0.09), transparent 72%),
+    linear-gradient(135deg, rgba(11, 19, 32, 0.90), rgba(7, 13, 22, 0.92));
 }
 
 .command-hero__top {
@@ -570,9 +587,10 @@
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid var(--line-2);
-  border-radius: 14px;
-  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(18, 30, 48, 0.62), rgba(9, 16, 28, 0.74));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.08);
 }
 
 .command-hero__stat-text {
@@ -592,6 +610,8 @@
 .command-hero__stat-value {
   font-family: var(--font-display);
   font-size: 1.05rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   letter-spacing: 0.04em;
   white-space: nowrap;
   overflow: hidden;
@@ -611,11 +631,12 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 12px 16px;
+  padding: 11px 16px;
   border: 1px solid var(--border-glow);
-  border-radius: 16px;
-  background: linear-gradient(90deg, var(--accent-soft), rgba(95, 176, 255, 0.08));
-  box-shadow: var(--glow-accent);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: linear-gradient(90deg, rgba(56, 226, 208, 0.16), rgba(98, 182, 255, 0.07) 68%, rgba(10, 18, 30, 0.4));
+  box-shadow: inset 0 1px 0 var(--specular-top-accent), 0 0 16px rgba(56, 226, 208, 0.14);
   color: var(--text);
   text-decoration: none;
   transition: transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
@@ -740,16 +761,17 @@
   align-items: center;
   gap: 12px;
   width: 100%;
-  padding: 12px;
+  padding: 11px 12px;
   border: 1px solid var(--border);
-  border-radius: 14px;
-  background: var(--panel-bg);
+  border-radius: var(--radius);
+  background: var(--glass-card);
+  box-shadow: inset 0 1px 0 var(--specular-top);
   color: var(--text);
   font: inherit;
   text-align: left;
   text-decoration: none;
   cursor: pointer;
-  transition: transform var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: transform var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .command-quick__card:hover {
@@ -806,8 +828,8 @@
   gap: 12px;
   padding: 10px 12px;
   border: 1px solid var(--line-1);
-  border-left: 2px solid var(--line-3);
-  border-radius: 14px;
+  border-left: 2.5px solid var(--line-3);
+  border-radius: var(--radius);
   background: var(--surface-1);
 }
 
@@ -894,11 +916,12 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 12px;
+  padding: 11px 12px;
   overflow: hidden;
-  border: 1px solid var(--line-2);
-  border-radius: 14px;
-  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(16, 27, 42, 0.56), rgba(9, 15, 26, 0.72));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.07);
 }
 
 .command-resource__head {
@@ -911,7 +934,9 @@
 
 .command-resource__value {
   font-family: var(--font-display);
-  font-size: 1.3rem;
+  font-size: 1.26rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em;
   white-space: nowrap;
   overflow: hidden;
@@ -1159,14 +1184,16 @@
   flex-wrap: wrap;
   gap: 8px;
   padding: 10px 14px;
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: var(--surface-1);
+  background: linear-gradient(180deg, rgba(16, 27, 42, 0.62), rgba(9, 16, 28, 0.76));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.07);
 }
 
 .lobby-player--self {
   border-color: var(--border-glow);
-  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+  background: linear-gradient(90deg, rgba(56, 226, 208, 0.14), rgba(10, 20, 34, 0.78));
 }
 
 .lobby-player__id {
@@ -1180,7 +1207,7 @@
 /* 局变更提示条：固定在导航下方居中，全页面可见 */
 .game-reset-banner {
   position: fixed;
-  top: 64px;
+  top: 60px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 97;
@@ -1188,14 +1215,16 @@
   align-items: center;
   gap: 10px;
   max-width: min(720px, calc(100vw - 32px));
-  padding: 10px 16px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 180, 84, 0.45);
-  background: rgba(24, 18, 8, 0.92);
-  color: #ffb454;
-  font-size: 0.88rem;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(8px);
+  padding: 9px 16px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(242, 184, 87, 0.45);
+  border-left: 3px solid var(--amber);
+  background: rgba(22, 16, 8, 0.92);
+  color: #ffd794;
+  font-size: 0.86rem;
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
 
 .game-reset-banner__dismiss {
@@ -1223,7 +1252,7 @@
  */
 .endgame-banner {
   position: fixed;
-  top: 120px;
+  top: 118px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 96;
@@ -1232,12 +1261,13 @@
   gap: 16px;
   max-width: min(680px, calc(100vw - 32px));
   padding: 14px 22px;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   border: 1px solid;
-  background: rgba(10, 14, 22, 0.94);
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  border-top-width: 2.5px;
+  background: var(--popover-bg);
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   animation: endgame-banner-in var(--dur) var(--ease);
 }
 
@@ -1368,15 +1398,24 @@
 .settlement-table th,
 .settlement-table td {
   padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--line-1);
   text-align: left;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .settlement-table th {
+  font-family: var(--font-display);
   color: var(--text-muted);
-  font-size: 0.78rem;
+  font-size: 0.72rem;
   font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border-bottom-color: var(--border);
+}
+
+.settlement-table tbody tr:hover td {
+  background: var(--surface-1);
 }
 
 .settlement-row--self td {
@@ -1428,9 +1467,10 @@
   gap: 10px;
   align-items: end;
   padding: 12px;
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: var(--surface-1);
+  background: linear-gradient(180deg, rgba(16, 27, 42, 0.56), rgba(9, 16, 28, 0.72));
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.06);
 }
 
 .newgame-player .field {

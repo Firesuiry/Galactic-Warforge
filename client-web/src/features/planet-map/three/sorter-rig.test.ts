@@ -355,4 +355,18 @@ describe('sorter PBR upgrade (M3)', () => {
     } finally { pbrState.ready = false; }
     rigs.dispose();
   });
+
+  it('constructs and upgrades materials without Three.js undefined-property warnings', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const rigs = new SorterRigs();
+      pbrState.ready = true;
+      rigs.upgradeMaterials();
+      expect(warn).not.toHaveBeenCalled();
+      rigs.dispose();
+    } finally {
+      pbrState.ready = false;
+      warn.mockRestore();
+    }
+  });
 });

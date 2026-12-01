@@ -416,21 +416,27 @@ export function PlanetMinimap({ planet, fog, overview, runtime, onContextTile, o
          并吞掉右键移动令（试玩 1014 层 14 问题 1 / 层 13 问题 2）。 */
       data-planet-minimap
     >
-      <canvas
-        aria-label="行星缩略地图"
-        className="planet-minimap__canvas"
-        height={devSize}
-        onClick={handleClick}
-        onContextMenu={handleContextMenu}
-        onMouseLeave={() => setHoverTile(null)}
-        onMouseMove={event => setHoverTile(tileAt(event))}
-        ref={canvasRef}
-        role="img"
-        width={devSize}
-      />
-      <span className="planet-minimap__label">
-        {hoverTile ? `${hoverTile.x}, ${hoverTile.y}` : '缩略'}
-      </span>
+      <div className="planet-minimap__frame">
+        <canvas
+          aria-label="行星缩略地图"
+          className="planet-minimap__canvas"
+          height={devSize}
+          onClick={handleClick}
+          onContextMenu={handleContextMenu}
+          onMouseLeave={() => setHoverTile(null)}
+          onMouseMove={event => setHoverTile(tileAt(event))}
+          ref={canvasRef}
+          role="img"
+          width={devSize}
+        />
+        <span aria-hidden="true" className="planet-minimap__reticle" />
+      </div>
+      <div className="planet-minimap__footer">
+        <span aria-hidden="true" className={`planet-minimap__pip${liveWaves.length > 0 ? ' planet-minimap__pip--alert' : ''}`} />
+        <span className="planet-minimap__label">
+          {hoverTile ? `${hoverTile.x}, ${hoverTile.y}` : '缩略'}
+        </span>
+      </div>
     </div>
   );
 }

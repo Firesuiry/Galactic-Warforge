@@ -15,7 +15,7 @@ import * as THREE from 'three';
 
 import { createIndustrialFinishes, type IndustrialFinishes } from './industrial-finishes';
 import { createPbrMaterial, industrialMaterialsReady, type PbrFamily } from './industrial-materials';
-import { ACCENT_METAL, BUILDING_MATERIALS, GLOW, SURFACE, STATUS_LIGHT } from './palette';
+import { ACCENT_METAL, BUILDING_MATERIALS, EMISSIVE_TIERS, GLOW, SURFACE, STATUS_LIGHT } from './palette';
 
 /** 材质池的键：材质族 + 阵营（或发光色）。 */
 export type SurfaceKey =
@@ -47,16 +47,16 @@ const SPEC: Record<SurfaceKey, SurfaceSpec> = {
   rubber: { family: 'rubber', color: '#18242a', ...SURFACE.rubber },
   enemyCeramic: { family: 'ceramic', color: ENEMY.ceramic.color, ...SURFACE.ceramic, procedural: 'ceramic' },
   fogCeramic: { family: 'ceramic', color: FOG.ceramic.color, roughness: .5, metalness: .3, procedural: 'ceramic' },
-  // 铜/黄铜小件在 1 格里是细管细环：每格 1.2 次重复才读得出金属拉丝，否则整根管是均匀色。
-  copper: { family: 'alloy', color: ACCENT_METAL.copper, roughness: .34, metalness: .78, repeat: 1.2 },
-  copperDark: { family: 'alloy', color: ACCENT_METAL.copperDark, roughness: .55, metalness: .62, repeat: 1.2 },
-  glass: { color: '#153c4f', roughness: .17, metalness: .72, emissive: '#073341', emissiveIntensity: .5 },
-  blue: { color: '#8befff', roughness: .25, metalness: .3, emissive: GLOW.own, emissiveIntensity: 6 },
-  orange: { color: '#ffc97c', roughness: .38, metalness: .3, emissive: GLOW.enemy, emissiveIntensity: 6 },
-  fogGlow: { color: '#b9a6ff', roughness: .3, metalness: .2, emissive: '#7d5cff', emissiveIntensity: 3.2 },
-  fogHostileGlow: { color: '#ff8a8a', roughness: .3, metalness: .2, emissive: GLOW.fog, emissiveIntensity: 5 },
-  warning: { color: STATUS_LIGHT.idle, roughness: .5, metalness: .25, emissive: GLOW.warning, emissiveIntensity: 2.4 },
-  hazard: { color: '#ffffff', roughness: .55, metalness: .2, emissive: GLOW.warning, emissiveIntensity: .35 },
+  // 铜/黄铜小件在 1 格里是细管细环：高金属度 + 1.2 次重复让管线在接地 IBL 下拉出锐利高光。
+  copper: { family: 'alloy', color: ACCENT_METAL.copper, roughness: .28, metalness: .86, repeat: 1.2 },
+  copperDark: { family: 'alloy', color: ACCENT_METAL.copperDark, roughness: .44, metalness: .72, repeat: 1.2 },
+  glass: { color: '#133a4f', roughness: .13, metalness: .85, emissive: '#0b4459', emissiveIntensity: EMISSIVE_TIERS.subtle },
+  blue: { color: '#a8f4ff', roughness: .22, metalness: .25, emissive: GLOW.own, emissiveIntensity: EMISSIVE_TIERS.core * EMISSIVE_TIERS.coolLuminanceBoost },
+  orange: { color: '#ffd18c', roughness: .30, metalness: .25, emissive: GLOW.enemy, emissiveIntensity: EMISSIVE_TIERS.core },
+  fogGlow: { color: '#c4b0ff', roughness: .28, metalness: .2, emissive: '#7d5cff', emissiveIntensity: EMISSIVE_TIERS.indicator * EMISSIVE_TIERS.coolLuminanceBoost },
+  fogHostileGlow: { color: '#ff8ea8', roughness: .25, metalness: .2, emissive: GLOW.fog, emissiveIntensity: EMISSIVE_TIERS.core * EMISSIVE_TIERS.coolLuminanceBoost },
+  warning: { color: STATUS_LIGHT.idle, roughness: .42, metalness: .25, emissive: GLOW.warning, emissiveIntensity: EMISSIVE_TIERS.indicator },
+  hazard: { color: '#ffffff', roughness: .52, metalness: .18, emissive: GLOW.warning, emissiveIntensity: EMISSIVE_TIERS.subtle },
 };
 
 /**

@@ -61,8 +61,10 @@ export function createTerrainRelief({ planet, fog }: PlanetSurfaceData, radius: 
   const positions: number[] = [], colors: number[] = [], opacity: number[] = [], indices: number[] = [];
   // 颜色对齐地表玄武岩（暗冷灰），不再是浅灰白——浅色台地在暗草地上就是一片方格。
   // 颜色对齐地表玄武岩（冷灰），比草地略亮一点以读出起伏，不再是暖褐。
-  const low = new THREE.Color('#33363a'), high = new THREE.Color('#565b60');
-  const ridge = new THREE.Color('#232528');
+  const isIce = planet.kind === 'ice';
+  const low = new THREE.Color(isIce ? '#5c7280' : '#2c3035');
+  const high = new THREE.Color(isIce ? '#9fb9c8' : '#585c58');
+  const ridge = new THREE.Color(isIce ? '#3a5060' : '#1e2124');
   for (let cellIndex = 0; cellIndex < cells.length; cellIndex += cellStride) {
     const cell = cells[cellIndex];
     const start = positions.length / 3;
@@ -97,14 +99,56 @@ export function createTerrainRelief({ planet, fog }: PlanetSurfaceData, radius: 
   geometry.computeBoundingSphere();
   // 平滑法线（不 flatShading）：细分后的缓丘配上平面着色会碎成一地三角块；
   // 细节起伏由顶点高度与顶点色提供，光照按连续曲面走。
-  const material = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.95, metalness: 0.03, transparent: true });
+  const material = new THREE.MeshStandardMaterial({
+    color: 0xffffff, vertexColors: true,
+    roughness: isIce ? 0.42 : 0.78, metalness: isIce ? 0.04 : 0.06,
+    transparent: true,
+  });
   material.onBeforeCompile = shader => {
-    shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nattribute float reliefOpacity; varying float vReliefOpacity;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvReliefOpacity = reliefOpacity;');
-    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vReliefOpacity;')
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float reliefOpacity; varying float vReliefOpacity; varying vec3 vReliefPos; varying vec3 vReliefNorm;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvReliefOpacity = reliefOpacity; vReliefPos = position; vReliefNorm = normalize(normal);');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', /* glsl */`#include <common>
+        varying float vReliefOpacity;
+        varying vec3 vReliefPos;
+        varying vec3 vReliefNorm;
+        float rHash(vec3 p) { p = fract(p * 0.3183099 + vec3(0.11, 0.37, 0.61)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+        float rNoise(vec3 p) {
+          vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(mix(rHash(i), rHash(i + vec3(1,0,0)), f.x), mix(rHash(i + vec3(0,1,0)), rHash(i + vec3(1,1,0)), f.x), f.y),
+            mix(mix(rHash(i + vec3(0,0,1)), rHash(i + vec3(1,0,1)), f.x), mix(rHash(i + vec3(0,1,1)), rHash(i + vec3(1,1,1)), f.x), f.y), f.z);
+        }
+        float rFbm(vec3 p) { return rNoise(p) * 0.56 + rNoise(p * 2.13 + 7.3) * 0.28 + rNoise(p * 4.41 + 19.1) * 0.16; }
+      `)
+      .replace('#include <color_fragment>', /* glsl */`#include <color_fragment>
+        // 岩层纹理 + 裂缝暗化 + 坡度碎岩高光，避免阻挡岩丘读成纯灰顶点色塑料包。
+        vec3 rRadial = normalize(vReliefPos);
+        float rSlope = clamp(1.0 - dot(normalize(vReliefNorm), rRadial), 0.0, 1.0);
+        float rRadialH = length(vReliefPos);
+        float rMacro = rFbm(vReliefPos * 2.8);
+        float rMicro = rFbm(vReliefPos * 11.5);
+        float rStrata = sin(rRadialH * 42.0 + rMacro * 6.5) * 0.5 + 0.5;
+        float rCrack = smoothstep(0.42, 0.52, abs(rMicro - 0.5) * 2.0);
+        float rShade = mix(0.76, 1.16, rMacro) * mix(0.84, 1.08, rStrata) * mix(1.0, 0.72, rCrack * 0.6);
+        diffuseColor.rgb *= rShade;
+        // 陡坡露岩偏冷暗，缓顶叠一点微苔/霜色。
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.82, 0.85, 0.90), smoothstep(0.08, 0.38, rSlope) * 0.45);
+        float rBumpHeight = (rMacro * 0.55 + rMicro * 0.35 + rStrata * 0.15) * 0.025;
+      `)
+      .replace('#include <roughnessmap_fragment>', /* glsl */`#include <roughnessmap_fragment>
+        roughnessFactor = clamp(roughnessFactor + (rBumpHeight * 8.0 - 0.10), 0.25, 0.96);
+      `)
+      .replace('#include <normal_fragment_maps>', /* glsl */`#include <normal_fragment_maps>
+        vec3 rDx = dFdx(-vViewPosition), rDy = dFdy(-vViewPosition);
+        vec3 rR1 = cross(rDy, normal), rR2 = cross(normal, rDx);
+        float rDet = dot(rDx, rR1);
+        vec3 rGrad = sign(rDet) * (dFdx(rBumpHeight) * rR1 + dFdy(rBumpHeight) * rR2);
+        if (abs(rDet) > 1e-7) normal = normalize(abs(rDet) * normal - rGrad * 0.85);
+      `)
       .replace('#include <alphatest_fragment>', '#include <alphatest_fragment>\ndiffuseColor.a *= vReliefOpacity; if (diffuseColor.a < 0.015) discard;');
   };
-  material.customProgramCacheKey = () => 'rocky-relief-feather-v1';
+  material.customProgramCacheKey = () => isIce ? 'rocky-relief-ice-v2' : 'rocky-relief-basalt-v2';
   material.polygonOffset = true;
   material.polygonOffsetFactor = -1;
   material.polygonOffsetUnits = -1;

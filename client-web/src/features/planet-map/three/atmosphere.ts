@@ -3,21 +3,23 @@ import type { PlanetRenderQuality } from './render-quality';
 import { FOG_HORIZON_LINEAR } from './atmospheric-fog';
 
 /**
- * 物理天空 / 大气（第 23 轮 3A 画质）。
+ * 物理天空 / 大气 / 接地 IBL（AAA 视觉升级）：
  *
- * - `SkyDome`：贴地的单次散射天空穹顶（Rayleigh + Mie 的解析近似，太阳方向 = 主光方向），
- *   太阳圆盘与眩光、地平线雾霾、天顶隐约的星；按相机高度在天空与太空之间过渡
- *   （altitude ≤ 25 全天空，≥ 60 纯太空）。
- * - `AtmosphereShell`：全球视角的散射壳（半径 1.025R），边缘增亮、日面瑞利蓝、明暗交界偏橙、
- *   夜面暗而不黑；从贴地机位看不见（相机在壳内、BackSide + 视线越过地表的部分才着色）。
- * - `createSkyEnvironment`：把同一个天空穹顶放进只含天空的临时场景，用
- *   `PMREMGenerator.fromScene` 生成 IBL（只在换星球 / 换档位时重建，不逐帧）。
- *
- * 所有 shader 的噪声与太阳位置都是输入的纯函数：`?freeze=1` 下逐帧一致（天空本身不含时间项）。
+ * - `SkyDome`：
+ *   1. 贴地大气散射（双尺度地平线雾霾 + 深钴蓝天顶 + 紧致光学 Mie 太阳光晕 + 高空日光云带），
+ *      地平线 `aboveHorizon == 0` 处与 `FOG_HORIZON_LINEAR` 严格无缝对齐，向上快速过渡到清澈钴蓝，
+ *      消除「灰米色浑汤」；
+ *   2. 太空背景（`altitude >= 60`）：3 层抗锯齿黑体光谱星场 + 克制的倾斜银道星尘带与深海蓝星云，
+ *      且太阳圆盘与真空日冕在太空视角下保持可见（仅被星球球体遮挡、IBL 烘焙时置 0）；
+ *   3. 接地 PMREM IBL（`iblMode = 1`）：地平线以下渲染真实暗地表漫反射下半球（不再把亮天空反射到建筑底部），
+ *      地平线以上保留清晰的天地分界线与柔和太阳高光瓣，让拉丝钛/铜/钢板/玻璃展现真实的金属高光对比。
+ * - `AtmosphereShell`：双层瑞利边缘光 + 暖珊瑚明暗交界散射 + 背光前向 Mie 弧光 + 薄大气面纱，支持群落配色。
+ * - 所有噪声与星场均为方向的确定性纯函数，云带仅依赖 `cloudTime`（`?freeze=1` 时为 0）。
  */
 
-/** 天空穹顶的几何半径（远小于星云球 2100，相机 far 3000 内）。 */
 const SKY_RADIUS = 1800;
+
+export type AtmosphereBiome = 'temperate' | 'ice';
 
 export interface SkyUniforms {
   sunDirection: THREE.Vector3;
@@ -27,22 +29,52 @@ export interface SkyUniforms {
   /**
    * 地平线雾霾的**线性**色（目标显示色 #b9d3e6 的 ACES 反解值，见 atmospheric-fog 的
    * `FOG_HORIZON_LINEAR`）：世界渲染进 HalfFloat RT 时雾 chunk 在线性空间执行、之后才被
-   * OutputPass 的 ACES 处理一次，所以贴地远景的地面与地平线处的天空同色（审查 P2-6）。
+   * OutputPass 的 ACES 处理一次，贴地远景地面与地平线天空同色（审查 P2-6）。
    */
   horizonColor: THREE.Color;
   sunColor: THREE.Color;
-  /**
-   * 0 = 纯太空（只有星），1 = 完整大气（贴地）。
-   * 用 uniform 对象而不是裸数字：材质持有同一份引用，改这里就改材质（裸数字是构造时的快照）。
-   */
+  /** IBL 烘焙时下半球的地表漫反射基色（线性）。 */
+  groundColor: THREE.Color;
+  /** 0 = 纯太空，1 = 完整贴地大气。 */
   atmosphere: { value: number };
   /** 星空可见度（0–1，随大气浓度衰减）。 */
   stars: { value: number };
-  /** 大气浓度：控制地平线雾霾与太阳光晕的厚度。 */
+  /** 大气浓度：控制地平线雾霾与太阳光晕厚度。 */
   haze: { value: number };
-  /** 太阳圆盘 + 眩光的强度倍率（IBL 烘焙时置 0：那部分由主光负责，重复会过曝）。 */
+  /** 太阳圆盘 + 日冕开关（IBL 烘焙时置 0，避免与主光叠加过曝）。 */
   sunDisc: { value: number };
+  /** 0 = 正常天空渲染，1 = PMREM IBL 烘焙（启用暗地表下半球与柔和太阳高光瓣）。 */
+  iblMode: { value: number };
+  /** 贴地高空云带时间（秒；`?freeze=1` 置 0）。 */
+  cloudTime: { value: number };
 }
+
+/** 群落天空线性色预设：temperate 保持精确 ACES 反解值，ice 偏清冽极地蓝青。 */
+export const SKY_ZENITH_LINEAR = [0.0488, 0.1575, 0.3627] as const;
+export const SKY_HORIZON_LINEAR = [0.3906, 0.7212, 1.2695] as const;
+
+export const SKY_BIOME_PRESETS: Record<AtmosphereBiome, {
+  zenith: readonly [number, number, number];
+  horizon: readonly [number, number, number];
+  horizonFog: readonly [number, number, number];
+  ground: readonly [number, number, number];
+  sun: string;
+}> = {
+  temperate: {
+    zenith: SKY_ZENITH_LINEAR,
+    horizon: SKY_HORIZON_LINEAR,
+    horizonFog: FOG_HORIZON_LINEAR,
+    ground: [0.082, 0.094, 0.106],
+    sun: '#ffe6c4',
+  },
+  ice: {
+    zenith: [0.032, 0.135, 0.385],
+    horizon: [0.34, 0.70, 1.32],
+    horizonFog: [0.32, 0.69, 1.31],
+    ground: [0.125, 0.155, 0.205],
+    sun: '#eef6ff',
+  },
+};
 
 const SKY_VERTEX = /* glsl */ `
   varying vec3 vDirection;
@@ -52,96 +84,195 @@ const SKY_VERTEX = /* glsl */ `
   }
 `;
 
-/**
- * 天空片元（单次散射近似）：
- * 1. 视线与太阳夹角 → Rayleigh（短波散射多 → 天顶深青蓝）与 Mie（白色前向散射 → 太阳周围光晕）。
- * 2. 「高出地平线的角度」= 视线与「指向地心」方向的夹角 − 掠射角 acos(R/D)；
- *    0° 是地平线雾霾，抬头 70° 到达天顶深青蓝。贴地机位（tilt 1.1）画面顶部约 80°。
- * 3. 太阳圆盘 + 光晕；星点按大气浓度与仰角衰减（天顶隐约可见，地平线不可见）。
- *
- * 颜色是「线性 HDR」常量（见 SKY_ZENITH_LINEAR 的说明），与 `3A画质.md` §1 的天空规定同一口径。
- */
 const SKY_FRAGMENT = /* glsl */ `
   varying vec3 vDirection;
   uniform vec3 sunDirection;
   uniform vec3 zenith;
   uniform vec3 horizon;
   uniform vec3 sunColor;
+  uniform vec3 groundColor;
   uniform vec3 planetCenter;
   uniform float planetRadius;
   uniform float atmosphere;
   uniform float stars;
   uniform float haze;
   uniform float sunDisc;
+  uniform float iblMode;
+  uniform float cloudTime;
 
-  float hash(vec3 p) {
-    p = fract(p * 0.3183099 + vec3(0.17, 0.31, 0.59));
-    p *= 17.0;
-    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+  float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+  }
+
+  vec3 hash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+  }
+
+  float noise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(mix(hash13(i), hash13(i + vec3(1.0, 0.0, 0.0)), f.x),
+          mix(hash13(i + vec3(0.0, 1.0, 0.0)), hash13(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+      mix(mix(hash13(i + vec3(0.0, 0.0, 1.0)), hash13(i + vec3(1.0, 0.0, 1.0)), f.x),
+          mix(hash13(i + vec3(0.0, 1.0, 1.0)), hash13(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
+      f.z
+    );
+  }
+
+  float fbm3(vec3 p) {
+    float v = 0.0;
+    v += noise3(p) * 0.54;
+    v += noise3(p * 2.07 + 13.7) * 0.27;
+    v += noise3(p * 4.13 + 29.1) * 0.13;
+    v += noise3(p * 8.21 + 47.3) * 0.06;
+    return v;
+  }
+
+  // 黑体光谱星色（O/B 蓝白 → A/F 纯白 → G 暖白 → K/M 浅琥珀）。
+  vec3 spectralTint(float t) {
+    if (t < 0.28) return vec3(0.68, 0.84, 1.15);
+    if (t < 0.68) return vec3(0.95, 0.97, 1.02);
+    if (t < 0.88) return vec3(1.08, 0.96, 0.80);
+    return vec3(1.12, 0.80, 0.62);
+  }
+
+  // 抗锯齿 3D 单元格球面星点：圆形柔点 + 确定性光谱色，无马赛克方格。
+  vec3 starLayer(vec3 dir, float scale, float threshold, float radius, float brightness) {
+    vec3 p = dir * scale;
+    vec3 cell = floor(p);
+    vec3 f = fract(p);
+    vec3 rnd = hash33(cell);
+    float present = step(threshold, rnd.x);
+    vec3 center = 0.2 + 0.6 * hash33(cell + 17.3);
+    float d = length(f - center);
+    float core = smoothstep(radius, radius * 0.15, d);
+    float mag = (0.35 + 0.65 * rnd.y * rnd.y) * brightness;
+    return spectralTint(rnd.z) * (core * core * mag * present);
   }
 
   void main() {
     vec3 d = normalize(vDirection);
     float sunDot = dot(d, sunDirection);
-    // 高出地平线的角度：视线与「指向地心」方向的夹角超过掠射角才看得到天空。
-    // 掠射角在相机处是 asin(R/D)（不是 acos(R/D)——那是地心处的张角；用错会把整个
-    // 天空往上平移 50°+，贴地时看到的天顶就永远是纯蓝，地平线雾霾永远进不了画面）。
+
+    // 视线相对星球地平线的有符号仰角（> 0 天空，< 0 指向地表）。
     vec3 toCenter = normalize(planetCenter - cameraPosition);
+    vec3 localUp = -toCenter;
     float fromCenter = acos(clamp(dot(d, toCenter), -1.0, 1.0));
     float distanceToCenter = max(length(cameraPosition - planetCenter), planetRadius + 0.001);
     float grazing = asin(clamp(planetRadius / distanceToCenter, 0.0, 1.0));
-    float aboveHorizon = max(fromCenter - grazing, 0.0);
-    // 地平线雾霾白 → 抬头渐变为天顶深青蓝。用指数衰减（真实天空的雾霾也是贴着地平线
-    // 压缩的）：贴地机位（tilt 1.1、高度 7.7、FOV 43°）可见的天空带只有地平线以上 0–6°，
-    // 画面下缘是雾霾白、上缘仍是偏亮的天蓝；高度 60 的中空机位才看得到完整渐变到天顶。
-    float t = exp(-aboveHorizon / 0.055);
-    vec3 sky = mix(zenith, horizon, t);
-    // 天空（全屏背景）是场景里唯一「不受雾影响」的物体：它本身就在雾的尽头，
-    // 所以贴地时地平线附近的雾色必须与天空同一取色，否则地面边缘会有一道色差。
+    float signedElevation = fromCenter - grazing;
+    float aboveHorizon = max(signedElevation, 0.0);
 
+    // 双尺度大气过渡：贴近地平线（0°）严格等于 horizon（与空气透视雾无缝衔接），
+    // 向上 2°–8° 迅速进入清冽钴蓝中空，天顶沉入深邃高空靛蓝（消除灰米色浑汤）。
+    float horizonMist = exp(-aboveHorizon / 0.025);
+    float midScatter = exp(-aboveHorizon / 0.17);
+    vec3 deepZenith = zenith * vec3(0.58, 0.70, 0.84);
+    vec3 midSky = mix(deepZenith, zenith * vec3(1.08, 1.24, 1.42), midScatter);
+    vec3 sky = mix(midSky, horizon, horizonMist);
 
-    // Mie 前向散射：太阳周围的暖白雾霾（内散射）；只在太阳一侧，强度克制。
-    float mie = pow(max(sunDot, 0.0), 6.0) * 0.30 + pow(max(sunDot, 0.0), 48.0) * 0.35;
-    sky += sunColor * mie * haze * 0.55;
+    // 克制而清晰的光学 Mie 太阳光晕（聚焦太阳方向，不再把半片天空刷成米灰）。
+    float mieTight = pow(max(sunDot, 0.0), 64.0) * 0.52;
+    float mieHalo = pow(max(sunDot, 0.0), 14.0) * 0.18 * (0.45 + 0.55 * horizonMist);
+    vec3 solarTint = sunColor * vec3(1.05, 0.96, 0.85);
+    sky += solarTint * (mieHalo + mieTight) * haze;
 
-    // 太阳圆盘（角半径约 0.6°）+ 两层光晕。
-    float disc = smoothstep(0.99975, 0.99992, sunDot);
-    float glow = pow(max(sunDot, 0.0), 900.0) * 1.6 + pow(max(sunDot, 0.0), 120.0) * 0.35;
-    sky += sunColor * (disc * 26.0 + glow) * atmosphere * sunDisc;
+    // 贴地高空薄云带（仅正常渲染，IBL 烘焙中用微弱天幕云纹丰富金属反射）。
+    if (atmosphere > 0.01 && aboveHorizon > 0.004) {
+      vec3 refAxis = abs(localUp.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+      vec3 east = normalize(cross(refAxis, localUp));
+      vec3 north = cross(localUp, east);
+      float sinEl = max(aboveHorizon, 0.015);
+      // 透视投影到高空云平面：近天顶舒展，近地平线自然透视压缩。
+      vec2 cloudPlane = vec2(dot(d, east), dot(d, north)) / (sinEl + 0.14);
+      vec3 cp = vec3(cloudPlane * 0.42 + vec2(cloudTime * 0.0035, cloudTime * 0.0014), 1.3);
+      float warp = fbm3(cp * 0.65 + vec3(4.1, 2.3, 0.0));
+      float baseCloud = fbm3(cp + vec3(warp * 0.85, -warp * 0.45, 0.0));
+      float wisps = fbm3(cp * vec3(2.4, 1.1, 1.0) + vec3(11.2, 5.7, 0.0));
+      float cMask = smoothstep(0.50, 0.78, baseCloud * 0.72 + wisps * 0.28);
+      // 靠地平线渐隐融入雾霾，高仰角轻透如卷云。
+      float cFade = smoothstep(0.012, 0.085, aboveHorizon) * (1.0 - smoothstep(0.65, 1.35, aboveHorizon) * 0.45);
+      float cloudAlpha = cMask * cFade * (iblMode > 0.5 ? 0.18 : 0.48);
+      // 太阳侧银金镶边 + 背光侧冷灰蓝云底。
+      float silverLining = pow(max(sunDot, 0.0), 7.0) * 0.65 + pow(max(sunDot, 0.0), 32.0) * 0.45;
+      vec3 cloudBase = mix(zenith * vec3(1.45, 1.48, 1.55), vec3(0.86, 0.92, 0.98), 0.52 + 0.35 * max(sunDot, 0.0));
+      vec3 cloudLit = cloudBase + solarTint * silverLining * 0.85;
+      sky = mix(sky, cloudLit, cloudAlpha);
+    }
 
-    // 星空：大气越薄越亮；天顶隐约可见，靠近地平线被雾霾洗掉。
-    float starMask = smoothstep(0.25, 1.0, aboveHorizon);
-    float starField = hash(floor(d * 420.0));
-    float star = step(0.9993, starField) * (0.35 + 0.65 * hash(floor(d * 420.0) + 7.0));
-    sky += vec3(star) * star * stars * atmosphere * starMask;
+    // IBL 烘焙模式：地平线以下渲染真实地表漫反射下半球 + 柔和地平过渡带 + 上半球太阳高光瓣。
+    if (iblMode > 0.5) {
+      float groundBlend = smoothstep(0.02, -0.10, signedElevation);
+      float sunBounce = 0.68 + 0.32 * max(dot(d, sunDirection), 0.0);
+      vec3 groundHemi = groundColor * sunBounce;
+      // 地平线处保留一道柔和的冷白反射带，让垂直暗色装甲侧面反射出细腻的面板层次与倒角高光。
+      float horizonRim = exp(-abs(signedElevation) / 0.048) * 0.34;
+      vec3 iblSky = mix(sky, groundHemi, groundBlend) + horizon * horizonRim * (1.0 - groundBlend * 0.65);
+      // 柔和的太阳镜面反射瓣（无 26x 过曝圆盘，只提供清晰的 PBR 镜面高光方向性）。
+      float specLobe = (pow(max(sunDot, 0.0), 28.0) * 0.95 + pow(max(sunDot, 0.0), 140.0) * 2.1) * (1.0 - groundBlend);
+      iblSky += sunColor * specLobe;
+      gl_FragColor = vec4(iblSky, 1.0);
+      return;
+    }
 
-    // 大气完全关闭（高度 ≥ 60）：太空底色 + 星点，与旧的太空背景同一观感。
-    vec3 space = vec3(0.002, 0.005, 0.012) + vec3(star) * star * stars * 0.9;
-    gl_FragColor = vec4(mix(space, sky, atmosphere), 1.0);
+    // 深空背景：3 层抗锯齿黑体星场 + 克制的倾斜银道星尘带与深海蓝星云。
+    vec3 galNormal = normalize(vec3(0.32, 0.86, 0.39));
+    float galDist = abs(dot(d, galNormal));
+    float galBand = exp(-galDist * 5.2);
+    float nebWarp = fbm3(d * 2.4 + vec3(3.1, -1.7, 5.4));
+    float nebMain = fbm3(d * 3.8 + vec3(nebWarp * 1.15));
+    float dustLane = smoothstep(0.44, 0.72, fbm3(d * 6.5 + vec3(12.3, 4.1, 8.7)));
+    vec3 spaceBase = vec3(0.0022, 0.0046, 0.011);
+    vec3 nebulaTint = mix(vec3(0.008, 0.018, 0.038), vec3(0.016, 0.044, 0.064), smoothstep(0.38, 0.76, nebMain));
+    vec3 nebula = nebulaTint * galBand * smoothstep(0.28, 0.78, nebMain) * (1.0 - dustLane * 0.62);
+
+    vec3 starField =
+      starLayer(d, 68.0, 0.986, 0.24, 1.35) +
+      starLayer(d, 152.0, 0.982, 0.22, 0.68) +
+      starLayer(d, 290.0, 0.976, 0.20, 0.28 + 0.42 * galBand);
+
+    // 贴地高天顶隐约可见星，靠近地平线被雾霾洗掉。
+    float skyStarMask = smoothstep(0.22, 0.95, aboveHorizon);
+    sky += starField * stars * 0.55 * skyStarMask;
+
+    vec3 space = spaceBase + nebula + starField * (0.45 + 0.85 * stars);
+    vec3 finalColor = mix(space, sky, atmosphere);
+
+    // 太阳圆盘 + 日冕：贴地与轨道太空均可见（仅被星球球体遮挡，IBL 烘焙置 0）。
+    float unoccluded = smoothstep(grazing - 0.012, grazing + 0.004, fromCenter);
+    float disc = smoothstep(0.99976, 0.99993, sunDot);
+    float innerCorona = pow(max(sunDot, 0.0), 1100.0) * 2.2;
+    float outerCorona = pow(max(sunDot, 0.0), 160.0) * 0.42 + pow(max(sunDot, 0.0), 36.0) * 0.07;
+    vec3 discColor = mix(vec3(1.0, 0.96, 0.89), sunColor, atmosphere);
+    finalColor += discColor * (disc * 26.0 + innerCorona + outerCorona) * sunDisc * unoccluded;
+
+    gl_FragColor = vec4(finalColor, 1.0);
   }
 `;
 
-/**
- * 天空色是「线性 HDR」常量：天空穹顶走整条后处理链（Bloom 前的 HalfFloat → OutputPass 的 ACES
- * → 调色），若直接写 sRGB 目标值会被 ACES 再压一次、发灰发白。这里的取值由 ACES 反解得到
- * （`docs/guide/3A画质.md` 的目标色 #2f6fa8 / #b9d3e6，曝光 .92），反解脚本见报告。
- */
-export const SKY_ZENITH_LINEAR = [0.0488, 0.1575, 0.3627] as const;
-export const SKY_HORIZON_LINEAR = [0.3906, 0.7212, 1.2695] as const;
-
 export function createSkyUniforms(quality: PlanetRenderQuality): SkyUniforms {
   void quality;
+  const preset = SKY_BIOME_PRESETS.temperate;
   return {
     sunDirection: new THREE.Vector3(-0.36, 0.5, 0.82).normalize(),
     zenith: new THREE.Color().setRGB(...SKY_ZENITH_LINEAR, THREE.LinearSRGBColorSpace),
     horizon: new THREE.Color().setRGB(...SKY_HORIZON_LINEAR, THREE.LinearSRGBColorSpace),
     // 目标显示色 #b9d3e6（与 3A画质.md 的地平线雾霾同口径）的 ACES 反解线性值。
     horizonColor: new THREE.Color().setRGB(...FOG_HORIZON_LINEAR, THREE.LinearSRGBColorSpace),
-    sunColor: new THREE.Color('#ffe2bd'),
+    sunColor: new THREE.Color(preset.sun),
+    groundColor: new THREE.Color().setRGB(...preset.ground, THREE.LinearSRGBColorSpace),
     atmosphere: { value: 1 },
     stars: { value: 0.5 },
     haze: { value: 1 },
     sunDisc: { value: 1 },
+    iblMode: { value: 0 },
+    cloudTime: { value: 0 },
   };
 }
 
@@ -152,6 +283,7 @@ export class SkyDome {
   /** 星球球心 / 半径：地平线（掠射角）按它算。 */
   private readonly planetCenter = new THREE.Vector3();
   private planetRadius = 100;
+  private biome: AtmosphereBiome = 'temperate';
 
   constructor(quality: PlanetRenderQuality) {
     this.uniforms = createSkyUniforms(quality);
@@ -161,12 +293,15 @@ export class SkyDome {
         zenith: { value: this.uniforms.zenith },
         horizon: { value: this.uniforms.horizon },
         sunColor: { value: this.uniforms.sunColor },
+        groundColor: { value: this.uniforms.groundColor },
         planetCenter: { value: this.planetCenter },
         planetRadius: { value: this.planetRadius },
         atmosphere: this.uniforms.atmosphere,
         stars: this.uniforms.stars,
         haze: this.uniforms.haze,
         sunDisc: this.uniforms.sunDisc,
+        iblMode: this.uniforms.iblMode,
+        cloudTime: this.uniforms.cloudTime,
       },
       vertexShader: SKY_VERTEX,
       fragmentShader: SKY_FRAGMENT,
@@ -185,6 +320,26 @@ export class SkyDome {
     this.uniforms.sunDirection.copy(direction).normalize();
   }
 
+  /** 按星球群落切换天顶 / 地平线 / 太阳 / 地表反射色（冰原更清冽，温带火山保持默认口径）。 */
+  setBiome(biome: AtmosphereBiome) {
+    this.biome = biome;
+    const preset = SKY_BIOME_PRESETS[biome];
+    this.uniforms.zenith.setRGB(...preset.zenith, THREE.LinearSRGBColorSpace);
+    this.uniforms.horizon.setRGB(...preset.horizon, THREE.LinearSRGBColorSpace);
+    this.uniforms.horizonColor.setRGB(...preset.horizonFog, THREE.LinearSRGBColorSpace);
+    this.uniforms.groundColor.setRGB(...preset.ground, THREE.LinearSRGBColorSpace);
+    this.uniforms.sunColor.set(preset.sun);
+  }
+
+  get currentBiome(): AtmosphereBiome {
+    return this.biome;
+  }
+
+  /** 高空云带时间（秒；冻结时传 0）。 */
+  setTime(seconds: number) {
+    this.uniforms.cloudTime.value = seconds;
+  }
+
   /**
    * 穹顶跟随相机（方向 = 视线方向）：地平线角度在片元里按「相机到地心」算，
    * 这里只需要把穹顶中心搬到相机位置。
@@ -197,6 +352,7 @@ export class SkyDome {
   setPlanet(center: THREE.Vector3, radius: number) {
     this.planetCenter.copy(center);
     this.planetRadius = radius;
+    (this.mesh.material.uniforms.planetRadius.value as number) = radius;
   }
 
   /**
@@ -207,7 +363,7 @@ export class SkyDome {
     const t = 1 - THREE.MathUtils.smoothstep(altitude, 25, 60);
     this.uniforms.atmosphere.value = t;
     // 星点：天空里被大气洗淡，太空中恢复。
-    this.uniforms.stars.value = THREE.MathUtils.lerp(0.22, 0.55, 1 - t);
+    this.uniforms.stars.value = THREE.MathUtils.lerp(0.24, 0.72, 1 - t);
   }
 
   dispose() {
@@ -216,18 +372,41 @@ export class SkyDome {
   }
 }
 
+const SHELL_BIOME_COLORS: Record<AtmosphereBiome, {
+  dayColor: string;
+  dayWhite: string;
+  horizonColor: string;
+  nightColor: string;
+  veilCool: string;
+  veilWarm: string;
+}> = {
+  temperate: {
+    dayColor: '#6db3f5',
+    dayWhite: '#e6f3ff',
+    horizonColor: '#ff8a4c',
+    nightColor: '#0b192c',
+    veilCool: '#4684c4',
+    veilWarm: '#cce6ff',
+  },
+  ice: {
+    dayColor: '#76d0ff',
+    dayWhite: '#f0fbff',
+    horizonColor: '#a6c8ff',
+    nightColor: '#09182b',
+    veilCool: '#559ed6',
+    veilWarm: '#dff4ff',
+  },
+};
+
 /**
- * 散射壳（全球 / 中空视角）：边缘增亮、日面瑞利蓝、明暗交界偏橙、夜面暗而不黑。
+ * 散射壳（全球 / 中空视角）：双层瑞利边缘光、明暗交界暖珊瑚散射、背光 Mie 弧光、夜面冷轮廓。
  *
  * 两层：
- * - `rim`（BackSide，半径 1.025R）：星球轮廓外的一圈大气边缘光；
- * - `veil`（FrontSide，同半径）：盖在星球圆盘上的薄大气（日面才加），越靠轮廓越厚——
- *   全球视角读成「向阳面亮、背阳面暗 + 边缘发亮」，中空视角读成远处地表的轻微空气透视。
+ * - `rim`（BackSide，半径 1.028R）：星球轮廓外紧致内圈 + 柔和外散射的大气边缘光；
+ * - `veil`（FrontSide，半径 1.024R）：盖在星球圆盘上的薄大气（日面为主），越靠轮廓越厚。
  *
- * **太阳方向是星球局部空间**：两层都挂在 `world` 下（随星球旋转），shader 用物体空间法线
- * 与局部空间太阳方向做点积；`setSunDirection(sceneSun, worldQuaternion)` 负责把场景主光
- * 方向换算到局部空间。以前直接拿场景空间方向与（被 world 旋转过的）法线比，明暗交界会
- * 相对真实光照整体转一个角度。
+ * **太阳方向是星球局部空间**：两层都挂在 `world` 下（随星球旋转），`setSunDirection(sceneSun, worldQuaternion)`
+ * 把场景主光方向换算到局部空间，保证明暗交界与真实光照严格对齐。
  */
 export class AtmosphereShell {
   /** 两层壳的父节点（场景只开关整组可见性）。 */
@@ -236,17 +415,28 @@ export class AtmosphereShell {
   private readonly veil: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>;
   /** 局部空间的太阳方向（uniform 的持有者）。 */
   private readonly sunDirection = new THREE.Vector3(-0.36, 0.5, 0.82).normalize();
+  private readonly shared: {
+    sunDirection: { value: THREE.Vector3 };
+    dayColor: { value: THREE.Color };
+    dayWhite: { value: THREE.Color };
+    horizonColor: { value: THREE.Color };
+    nightColor: { value: THREE.Color };
+    veilCool: { value: THREE.Color };
+    veilWarm: { value: THREE.Color };
+    veilStrength: { value: number };
+  };
 
   constructor(radius: number, sunDirection: THREE.Vector3) {
     this.setSunDirection(sunDirection);
-    const shared = {
+    const colors = SHELL_BIOME_COLORS.temperate;
+    this.shared = {
       sunDirection: { value: this.sunDirection },
-      dayColor: { value: new THREE.Color('#93c4f2') },
-      dayWhite: { value: new THREE.Color('#e8f3ff') },
-      horizonColor: { value: new THREE.Color('#ff9a5c') },
-      nightColor: { value: new THREE.Color('#0b1622') },
-      veilCool: { value: new THREE.Color('#4f86bd') },
-      veilWarm: { value: new THREE.Color('#cfe4f7') },
+      dayColor: { value: new THREE.Color(colors.dayColor) },
+      dayWhite: { value: new THREE.Color(colors.dayWhite) },
+      horizonColor: { value: new THREE.Color(colors.horizonColor) },
+      nightColor: { value: new THREE.Color(colors.nightColor) },
+      veilCool: { value: new THREE.Color(colors.veilCool) },
+      veilWarm: { value: new THREE.Color(colors.veilWarm) },
       /** 薄大气整体强度：全球视角 1，中空视角减弱（免得把已探索地表刷成蓝色）。 */
       veilStrength: { value: 1 },
     };
@@ -254,17 +444,19 @@ export class AtmosphereShell {
       varying vec3 vNormal;
       varying vec3 vObjectNormal;
       varying vec3 vViewPosition;
+      varying vec3 vViewSun;
+      uniform vec3 sunDirection;
       void main() {
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         vNormal = normalize(normalMatrix * normal);
-        // 物体空间法线：与局部空间太阳方向同空间，world 怎么转都对得上。
         vObjectNormal = normalize(normal);
         vViewPosition = -mv.xyz;
+        vViewSun = normalize(normalMatrix * sunDirection);
         gl_Position = projectionMatrix * mv;
       }
     `;
     const rimMaterial = new THREE.ShaderMaterial({
-      uniforms: shared,
+      uniforms: this.shared,
       vertexShader,
       fragmentShader: /* glsl */ `
         uniform vec3 sunDirection;
@@ -275,24 +467,31 @@ export class AtmosphereShell {
         varying vec3 vNormal;
         varying vec3 vObjectNormal;
         varying vec3 vViewPosition;
+        varying vec3 vViewSun;
         void main() {
-          // BackSide 渲染的是球壳远端：外法线背对相机，这里翻过来，让 |dot| 在轮廓处为 0。
           vec3 normal = -normalize(vNormal);
           vec3 viewDir = normalize(vViewPosition);
-          // 边缘（视线掠过的球壳厚度）：pow 让边缘只有一圈亮带，不糊住整个球面。
-          float rim = pow(1.0 - max(dot(normal, viewDir), 0.0), 3.0);
+          float fresnel = 1.0 - max(dot(normal, viewDir), 0.0);
+          // 内圈紧致瑞利亮带 + 外层柔和外逸层散射，比单一 pow 更具轨道摄影层次感。
+          float rimInner = pow(fresnel, 4.2);
+          float rimOuter = pow(fresnel, 1.85) * 0.36;
+          float rim = clamp(rimInner + rimOuter, 0.0, 1.0);
+
           float sun = dot(normalize(vObjectNormal), sunDirection);
-          float day = smoothstep(-0.22, 0.5, sun);
-          // 明暗交界：窄带偏橙（瑞利散射被拉长），只在日面一侧出现。
-          float terminator = smoothstep(0.5, 0.0, abs(sun + 0.04)) * smoothstep(-0.4, 0.15, sun);
+          float day = smoothstep(-0.20, 0.45, sun);
+          // 明暗交界暖珊瑚散射带（瑞利长光程红移）。
+          float terminator = smoothstep(0.42, 0.0, abs(sun + 0.02)) * smoothstep(-0.34, 0.16, sun);
+          // 视线掠过背光边缘时的前向 Mie 弧光。
+          float forwardMie = pow(max(dot(-viewDir, normalize(vViewSun)), 0.0), 4.0) * 0.45;
+
           vec3 color = mix(nightColor, dayColor, day);
-          // 向阳一侧（太阳在左上前方）：边缘是蓝白，最亮。
-          color = mix(color, dayWhite, smoothstep(0.25, 0.95, sun) * 0.6);
-          color = mix(color, horizonColor, terminator * 0.65);
-          // 夜面保持一点冷色轮廓，不纯黑。
-          color += nightColor * rim * 0.5;
-          float alpha = rim * (0.10 + 0.85 * day);
-          gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.95));
+          color = mix(color, dayWhite, smoothstep(0.28, 0.92, sun) * 0.58 + forwardMie * 0.35);
+          color = mix(color, horizonColor, terminator * 0.72);
+          // 向阳边缘轻微跨入 HDR 1.15–1.30，让轨道大气边带在 Bloom 下呈现细腻光晕。
+          color *= 1.0 + rimInner * day * 0.38;
+          color += nightColor * rim * 0.45;
+          float alpha = rim * (0.11 + 0.86 * day + forwardMie * 0.25);
+          gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.96));
         }
       `,
       transparent: true,
@@ -303,12 +502,13 @@ export class AtmosphereShell {
       fog: false,
     });
     const veilMaterial = new THREE.ShaderMaterial({
-      uniforms: shared,
+      uniforms: this.shared,
       vertexShader,
       fragmentShader: /* glsl */ `
         uniform vec3 sunDirection;
         uniform vec3 veilCool;
         uniform vec3 veilWarm;
+        uniform vec3 horizonColor;
         uniform float veilStrength;
         varying vec3 vNormal;
         varying vec3 vObjectNormal;
@@ -316,19 +516,17 @@ export class AtmosphereShell {
         void main() {
           vec3 normal = normalize(vNormal);
           vec3 viewDir = normalize(vViewPosition);
-          // 视线穿过大气的厚度：圆盘中心最薄、靠近轮廓最厚（远处地表 = 空气透视）。
           float facing = max(dot(normal, viewDir), 0.0);
-          float thickness = pow(1.0 - facing, 1.7);
+          float thickness = pow(1.0 - facing, 1.85);
           float sun = dot(normalize(vObjectNormal), sunDirection);
-          float day = smoothstep(-0.18, 0.5, sun);
-          vec3 color = mix(veilCool, veilWarm, smoothstep(0.15, 0.9, sun));
-          color = mix(color, color * 0.55, 1.0 - day);
-          // 日面才有大气：夜面不加（夜面靠 rim 的冷色轮廓）。向阳面（正对太阳）最亮，
-          // 这样圆盘本身就能看出「向阳面亮、背阳面暗」，而不是整盘一样暗。
-          float sunward = smoothstep(-0.1, 0.95, sun);
-          // 背阳面留一点极薄的冷色（夜面暗而不黑），向阳面明显更亮。
-          float alpha = (0.02 + day * (0.03 + 0.30 * thickness + 0.14 * sunward)) * veilStrength;
-          gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.5));
+          float day = smoothstep(-0.16, 0.48, sun);
+          float terminator = smoothstep(0.32, 0.0, abs(sun + 0.02)) * smoothstep(-0.25, 0.15, sun);
+          vec3 color = mix(veilCool, veilWarm, smoothstep(0.18, 0.90, sun));
+          color = mix(color, horizonColor, terminator * 0.42);
+          color = mix(color, color * 0.45, 1.0 - day);
+          float sunward = smoothstep(-0.08, 0.92, sun);
+          float alpha = (0.015 + day * (0.025 + 0.30 * thickness + 0.11 * sunward)) * veilStrength;
+          gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.48));
         }
       `,
       transparent: true,
@@ -339,23 +537,22 @@ export class AtmosphereShell {
       toneMapped: false,
       fog: false,
     });
-    const geometry = new THREE.SphereGeometry(radius * 1.025, 128, 96);
-    this.rim = new THREE.Mesh(geometry, rimMaterial);
+    const rimGeometry = new THREE.SphereGeometry(radius * 1.028, 128, 96);
+    const veilGeometry = new THREE.SphereGeometry(radius * 1.024, 128, 96);
+    this.rim = new THREE.Mesh(rimGeometry, rimMaterial);
     this.rim.name = 'atmosphere-shell-rim';
     this.rim.renderOrder = 10;
-    // 薄大气层：不写深度、但参与深度测试——星球本体（半径 100 < 102.5）挡不住它，
-    // 于是日面圆盘整体被轻微提亮（以前只有轮廓一圈，圆盘本身没有大气贡献）。
-    this.veil = new THREE.Mesh(geometry, veilMaterial);
+    this.veil = new THREE.Mesh(veilGeometry, veilMaterial);
     this.veil.name = 'atmosphere-shell-veil';
-    this.veil.renderOrder = 9;
+    this.veil.renderOrder = 11;
     this.mesh = new THREE.Group();
     this.mesh.name = 'atmosphere-shell';
     this.mesh.add(this.rim, this.veil);
   }
 
   /**
-   * 设置太阳方向。`worldQuaternion` 是星球（`world`）当前的旋转：给了就先把场景空间的
-   * 主光方向换算到星球局部空间，保证 shader 里「物体空间法线 · 太阳方向」与场景主光一致。
+   * 同步场景主光方向到星球局部空间。
+   * 传 `worldQuaternion` 时做逆旋转（挂在 `world` 下必传）；不传则原样使用（单测/未旋转场景）。
    */
   setSunDirection(direction: THREE.Vector3, worldQuaternion?: THREE.Quaternion) {
     this.sunDirection.copy(direction);
@@ -363,48 +560,46 @@ export class AtmosphereShell {
     this.sunDirection.normalize();
   }
 
+  /** 切换群落大气壳色板。 */
+  setBiome(biome: AtmosphereBiome) {
+    const colors = SHELL_BIOME_COLORS[biome];
+    this.shared.dayColor.value.set(colors.dayColor);
+    this.shared.dayWhite.value.set(colors.dayWhite);
+    this.shared.horizonColor.value.set(colors.horizonColor);
+    this.shared.nightColor.value.set(colors.nightColor);
+    this.shared.veilCool.value.set(colors.veilCool);
+    this.shared.veilWarm.value.set(colors.veilWarm);
+  }
+
   /** 当前 shader 使用的太阳方向（星球局部空间）。 */
   get sunDirectionLocal() { return this.sunDirection; }
 
   /** 薄大气强度（全球视角 1；中空视角按高度减弱）。 */
   setVeilStrength(strength: number) {
-    (this.veil.material.uniforms.veilStrength.value as number) = strength;
+    this.shared.veilStrength.value = strength;
   }
 
   dispose() {
     this.rim.geometry.dispose();
+    this.veil.geometry.dispose();
     this.rim.material.dispose();
     this.veil.material.dispose();
   }
 }
 
 /**
- * 只含天空的 IBL：`PMREMGenerator.fromScene` 直接从天空穹顶烘出环境贴图。
- * 调用方负责 dispose 返回值；只在换星球 / 换档位时调用（不逐帧）。
- *
- * 白平衡（3A 第二轮 §13）：天光直接烘进 IBL 会把陶瓷白染成冰蓝（贴地机位实测受光面
- * R−B ≈ −17，阴影偏青绿）。这里只烘「去饱和的天光」——把天空色按 `SKY_IBL_DESATURATION`
- * 向中性灰靠拢，太阳圆盘/眩光不烘（那部分由 DirectionalLight 负责，重复会过曝），
- * 再乘 `SKY_IBL_INTENSITY`。天空穹顶本身的颜色不变（画面里的天空仍是目标色）。
+ * 接地天空 IBL 的色度与强度标定：
+ * 拥有真实暗地表下半球后，建筑底部/阴影不再被亮天空染青，因此可以显著恢复天光能量与色度，
+ * 让金属材质（拉丝钛、铜、花纹钢板、玻璃）反射出清晰的天地分界与镜面高光。
  */
-export const SKY_IBL_DESATURATION = 0.78;
-export const SKY_IBL_INTENSITY = 0.48;
-/**
- * 环境光的色相微调（3A 第二轮 §13 复测，第三轮随 IBL 烘焙点修正重调）：
- * 天空色 G 与 B 很接近（地平线雾霾 #b9d3e6），暗部只吃天光时 G ≈ B 且 R 被压低 →
- * 阴影读成青绿（贴地实测 G−avg(R,B) ≈ +20）。烘 IBL 时把 G 压到 0.64（R 不动，
- * 亮度约降 4%），色相从青蓝挪到蓝紫：阴影 G−avg 回到 ≈ −0.3…−3（不再发青），
- * 受光陶瓷面 R−B 从 −30 回到 +9（中性偏暖）。只作用于 IBL，天空穹顶仍是目标色。
- */
+export const SKY_IBL_DESATURATION = 0.38;
+export const SKY_IBL_INTENSITY = 0.86;
 export const SKY_IBL_RED = 1.0;
-export const SKY_IBL_GREEN = 0.64;
+export const SKY_IBL_GREEN = 0.92;
 
 /**
- * 天空 shader 的「高出地平线角度 → 地平线雾霾权重」解析式（与 SKY_FRAGMENT 同一口径）：
- * `t = exp(-aboveHorizon / 0.055)`，1 = 地平线雾霾、0 = 天顶深青蓝。
- *
- * 抽出来是为了能单测审查 P1-5 的根因：烘焙相机放在球心时，`aboveHorizon` 处处是 90°，
- * 整个 IBL 只有天顶色、地平线白丢失。`cameraPos` / `planetCenter` / `radius` 与 shader 同名同义。
+ * 天空 shader 的「高出地平线角度 → 地平线雾霾权重」解析式：
+ * 球心烘焙时 `aboveHorizon` 处处是 90°（地平线白丢失），地表上方烘焙时地平线处接近 1。
  */
 export function skyHorizonFactor(
   direction: THREE.Vector3,
@@ -413,8 +608,6 @@ export function skyHorizonFactor(
   radius: number,
 ): number {
   const d = direction.clone().normalize();
-  // 相机与球心重合时 shader 里的 normalize(0) 是 NaN；这里按「在球心 = 处处 90°」处理
-  // （与 GLSL 里 `cameraPosition - planetCenter` 退化后的实际观感一致：只有天顶色）。
   if (cameraPos.distanceToSquared(planetCenter) < 1e-8) return 0;
   const toCenter = planetCenter.clone().sub(cameraPos).normalize();
   const fromCenter = Math.acos(THREE.MathUtils.clamp(d.dot(toCenter), -1, 1));
@@ -425,10 +618,7 @@ export function skyHorizonFactor(
 }
 
 /**
- * IBL 的烘焙观察点：相机沿 +Z 悬在地表上方 `altitude` 处（场景的 `updateCamera` 同一口径）。
- *
- * 不能放在球心（审查 P1-5）：`fromScene` 的 cube 相机在原点时，天空 shader 的地平线判据
- * 处处是 90°，地平线白完全丢失 → IBL 只剩天顶深蓝 → 陶瓷白偏冷。
+ * IBL 的烘焙观察点：相机沿 +Z 悬在地表上方 `altitude` 处（不能在球心，见审查 P1-5）。
  */
 export function skyIblObserver(radius: number, altitude: number): THREE.Vector3 {
   return new THREE.Vector3(0, 0, radius + Math.max(altitude, 3.5));
@@ -441,35 +631,31 @@ export function createSkyEnvironment(
   /** 烘焙位置（世界坐标）：应在星球表面（相机高度附近），不能是球心（见 `skyIblObserver`）。 */
   observer = skyIblObserver(100, 3.5),
   planetRadius = 100,
+  biome: AtmosphereBiome = 'temperate',
 ): THREE.WebGLRenderTarget {
   const pmrem = new THREE.PMREMGenerator(renderer);
   const scene = new THREE.Scene();
   const dome = new SkyDome('high');
+  dome.setBiome(biome);
   dome.setSunDirection(sunDirection);
   dome.setPlanet(new THREE.Vector3(0, 0, 0), planetRadius);
-  // 烘焙相机放在地表上方：天空 shader 的地平线判据用 `cameraPosition`，放在球心时
-  // 「高于地平线」恒为 90°，地平线雾霾（白）完全丢失，IBL 只剩天顶深蓝 → 陶瓷白偏冷
-  // （审查 P1-5，也是第二轮 §13 的根因）。
   dome.mesh.position.copy(observer);
-  // 环境贴图要的是「全天空」的亮度：贴地机位的高度过渡在这里不适用。
   dome.uniforms.atmosphere.value = 1;
-  dome.uniforms.stars.value = 0.3;
-  // 去饱和 + 降强度：IBL 只作环境补光，不把材质染蓝（见上面白平衡说明）。
-  const desaturate = (color: THREE.Color) => {
+  dome.uniforms.stars.value = 0;
+  dome.uniforms.iblMode.value = 1;
+  dome.uniforms.sunDisc.value = 0;
+  // 适度去饱和并保留真实天光能量，避免金属表面发灰或暗部偏绿。
+  const balance = (color: THREE.Color) => {
     const luma = color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722;
     color.lerp(new THREE.Color(luma, luma, luma), SKY_IBL_DESATURATION);
     color.multiplyScalar(SKY_IBL_INTENSITY);
-  };
-  desaturate(dome.uniforms.zenith);
-  desaturate(dome.uniforms.horizon);
-  for (const color of [dome.uniforms.zenith, dome.uniforms.horizon]) {
     color.r *= SKY_IBL_RED;
     color.g *= SKY_IBL_GREEN;
-  }
-  // 环境贴图里不要太阳圆盘（会与 DirectionalLight 叠加过曝）。
-  dome.uniforms.sunDisc.value = 0;
+  };
+  balance(dome.uniforms.zenith);
+  balance(dome.uniforms.horizon);
   scene.add(dome.mesh);
-  const target = pmrem.fromScene(scene, 0.02, 0.1, 4000, { size: envSize, position: observer.clone() });
+  const target = pmrem.fromScene(scene, 0.015, 0.1, 4000, { size: envSize, position: observer.clone() });
   dome.dispose();
   pmrem.dispose();
   return target;
