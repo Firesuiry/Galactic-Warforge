@@ -34,15 +34,15 @@ export interface AtlasSet {
   raw?: AtlasRaw;
 }
 
-/** 宏观色（线性 0..1）：纹理未就绪/远景时使用；sRGB 编码写进图集。 */
+/** 宏观色（线性 0..1）：纹理未就绪/远景时使用；与校准后的电影级矿岩地层同口径，sRGB 编码写进图集。 */
 export const FINISH_COLORS: Record<string, [number, number, number]> = {
-  buildable: [0.29, 0.35, 0.18], plains: [0.29, 0.35, 0.18], plain: [0.29, 0.35, 0.18],
-  grass: [0.33, 0.40, 0.17], grassland: [0.33, 0.40, 0.17], forest: [0.26, 0.34, 0.19],
-  blocked: [0.16, 0.16, 0.17], rock: [0.16, 0.16, 0.17], mountain: [0.16, 0.16, 0.17], mountains: [0.16, 0.16, 0.17],
+  buildable: [0.19, 0.22, 0.14], plains: [0.19, 0.22, 0.14], plain: [0.19, 0.22, 0.14],
+  grass: [0.22, 0.26, 0.15], grassland: [0.22, 0.26, 0.15], forest: [0.16, 0.21, 0.14],
+  blocked: [0.12, 0.12, 0.13], rock: [0.12, 0.12, 0.13], mountain: [0.12, 0.12, 0.13], mountains: [0.12, 0.12, 0.13],
   water: [0.012, 0.055, 0.075], sea: [0.012, 0.055, 0.075], ocean: [0.012, 0.055, 0.075],
-  desert: [0.58, 0.51, 0.38], sand: [0.58, 0.51, 0.38],
+  desert: [0.34, 0.30, 0.23], sand: [0.34, 0.30, 0.23],
   ice: [0.62, 0.76, 0.80], snow: [0.86, 0.89, 0.93],
-  swamp: [0.24, 0.30, 0.20], lava: [0.62, 0.22, 0.10],
+  swamp: [0.16, 0.20, 0.15], lava: [0.62, 0.22, 0.10],
 };
 export const UNKNOWN_COLOR: [number, number, number] = [0.21, 0.27, 0.33];
 

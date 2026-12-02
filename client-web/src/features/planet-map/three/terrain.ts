@@ -4,7 +4,7 @@ import { getFogState, getTerrainTile, type PlanetRenderView } from '../model';
 import { SHADER_COLOR, SHADER_HEADER } from './terrain/surface-shader';
 import { buildAtlas, disposeAtlas, localSampler, SDF_SUPERSAMPLE, type AtlasSet } from './terrain/atlas';
 import { biomeProfile } from './terrain/biome';
-import { loadTerrainTextures, createPlaceholderTerrainTextures, type TerrainTextures } from './terrain/texture-library';
+import { loadTerrainTextures, createPlaceholderTerrainTextures, setTerrainTexturesAnisotropy, type TerrainTextures } from './terrain/texture-library';
 
 export { SHADER_COLOR, SHADER_HEADER };
 
@@ -91,6 +91,8 @@ function neutralWaterNormal() {
 }
 
 let waterNormalPromise: Promise<THREE.Texture | null> | null = null;
+/** 最近一次场景下发的地表各向异性上限（供异步加载完成的水法线/岩浆贴图复用）。 */
+let terrainAnisotropyCap = 8;
 function loadWaterNormal() {
   if (!waterNormalPromise) {
     waterNormalPromise = new Promise((resolve) => {
@@ -100,8 +102,8 @@ function loadWaterNormal() {
         texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
         texture.minFilter = THREE.LinearMipmapLinearFilter; texture.magFilter = THREE.LinearFilter;
         texture.generateMipmaps = true;
-        // 掠射角下水纹沿视线拉伸，默认各向异性 1 会产生细密条纹：开到硬件上限。
-        texture.anisotropy = 8;
+        // 掠射角下水纹沿视线拉伸，按渲染器与画质档位上限启用各向异性过滤。
+        texture.anisotropy = terrainAnisotropyCap;
         texture.colorSpace = THREE.NoColorSpace;
         texture.needsUpdate = true;
         resolve(texture);
@@ -203,11 +205,13 @@ export function createPlanetSurface(radius: number): PlanetSurface {
   states.set(mesh, state);
   // 纹理异步加载：同一个 DataArrayTexture 原地换数据，不需要重建材质，也不需要换引用。
   void sharedTerrainTextures().then(() => {
+    if (sharedPlaceholder) setTerrainTexturesAnisotropy(sharedPlaceholder, terrainAnisotropyCap);
     uniforms.swLavaEmissionMap.value = sharedPlaceholder?.lavaEmissive ?? null;
     // 已编译的程序在下一次绘制时自动上传新数据（needsUpdate 已在加载器里置位）。
     material.needsUpdate = true;
   });
   const refresh = (loaded: TerrainTextures) => {
+    setTerrainTexturesAnisotropy(loaded, terrainAnisotropyCap);
     uniforms.swAlbedoArray.value = loaded.albedo;
     uniforms.swPackedArray.value = loaded.packed;
     uniforms.swLavaEmissionMap.value = loaded.lavaEmissive;
@@ -215,7 +219,12 @@ export function createPlanetSurface(radius: number): PlanetSurface {
   };
   textureListeners.add(refresh);
   mesh.userData.terrainTextureRefresh = refresh;
-  void loadWaterNormal().then((texture) => { if (texture) uniforms.swWaterNormal.value = texture; });
+  void loadWaterNormal().then((texture) => {
+    if (texture) {
+      texture.anisotropy = terrainAnisotropyCap;
+      uniforms.swWaterNormal.value = texture;
+    }
+  });
   if (new URLSearchParams(window.location.search).get('terrainDebug') === '1') uniforms.swDebug.value = 1;
   return mesh;
 }
@@ -287,10 +296,13 @@ export function updatePlanetSurface(mesh: PlanetSurface, { planet, overview, fog
   state.uniforms.swMapDimensions.value.set(planet.map_width, planet.map_height);
   state.uniforms.swLocalDimensions.value.set(localWidth, localHeight);
   state.uniforms.swOverviewDimensions.value.set(overviewWidth, overviewHeight);
-  // 群落（按星球 kind + ID 种子）：不同星球在同一套材质上一眼可分。
+  // 群落（按星球 kind + ID 种子）：不同星球在沉稳矿岩基底上呈现克制的冷暖微偏（修复旧版 hue≈0 落到纯红橙的偏色）。
   const profile = biomeProfile(planet.kind, planet.planet_id);
   state.uniforms.swSoilWeights.value.set(...profile.soilWeights);
-  const tint = new THREE.Color().setHSL((profile.hueShift + 1) % 1, 0.5, 0.5).lerp(new THREE.Color(1, 1, 1), 0.85);
+  const shift = profile.hueShift;
+  const tint = profile.kind === 'ice'
+    ? new THREE.Color(0.96 - shift * 0.3, 0.99, 1.03 + shift * 0.3)
+    : new THREE.Color(0.96 + shift * 0.45, 0.985 + shift * 0.15, 0.995 - shift * 0.35);
   state.uniforms.swBiomeTint.value.set(tint.r, tint.g, tint.b);
   state.uniforms.swBiomeSaturation.value = profile.saturation;
   state.uniforms.swBiomeBrightness.value = profile.brightness;
@@ -365,6 +377,19 @@ export function updatePlanetSurfaceView(mesh: PlanetSurface, sunObject: THREE.Ve
   if (!state) return;
   state.uniforms.swSunObject.value.copy(sunObject);
   state.uniforms.swCameraObject.value.copy(cameraObject);
+}
+
+/** 同步地表三平面纹理与水法线的各向异性过滤（由画质档位与 GPU 上限决定）。 */
+export function setPlanetSurfaceAnisotropy(mesh: PlanetSurface, anisotropy: number) {
+  const cap = Math.max(1, Math.round(anisotropy));
+  terrainAnisotropyCap = cap;
+  if (sharedPlaceholder) setTerrainTexturesAnisotropy(sharedPlaceholder, cap);
+  const state = states.get(mesh);
+  const waterNormal = state?.uniforms.swWaterNormal.value;
+  if (waterNormal && waterNormal.anisotropy !== cap) {
+    waterNormal.anisotropy = cap;
+    waterNormal.needsUpdate = true;
+  }
 }
 
 /** 测试钩子：当前状态（图集与 uniform）便于断言纹理通道语义。 */

@@ -6,7 +6,7 @@ import { getBuildingFootprint, toTilePoint } from '../model';
 import { getItemColorValue } from '../item-colors';
 import { createPbrMaterial, industrialMaterialsReady, onIndustrialMaterialsReady } from './industrial-materials';
 import { surfaceOffset } from '@shared/surface';
-import { occupiesGround, tierColor } from '../logistics-tier';
+import { logisticsTier, occupiesGround } from '../logistics-tier';
 import { OPPOSITE_DIRECTION, ROTATION_FACING, rotationTurns, stepTile, type CardinalDirection } from '../logistics-direction';
 import { BELT_BASE_LIFT, BELT_BODY_BOTTOM, BELT_DECK_TOP } from './conveyor-geometry';
 import { conveyorAllowedInputs } from '../sorter-filter';
@@ -31,12 +31,12 @@ import { SorterMotion, poseAt, type SorterPose } from './sorter-animation';
  * 分拣器再多也只有固定的 draw 数。
  */
 
-/** 摆臂横轴高度（带体基准坐标，地面 −.02）。 */
-export const SORTER_PIVOT_Y = .33;
+/** 摆臂肩轴高度（带体基准坐标，地面 −.02）。 */
+export const SORTER_PIVOT_Y = .35;
 /** 夹爪腕轴 → 物品中心的垂距。 */
-export const SORTER_HANG = .155;
-/** 夹爪下的物品方块边长（与带上方块同一量级）。 */
-export const SORTER_PAYLOAD = .22;
+export const SORTER_HANG = .16;
+/** 夹爪下的物品方块边长（与带上货物基准 0.24 cell 同口径）。 */
+export const SORTER_PAYLOAD = .24;
 /** 夹爪悬停高度（取/放点上方），悬停时指尖高过带上物品。 */
 const HOVER = .14;
 /** 物品中心的取/放高度：带子 = 坐在带面上；建筑 = 外壁中段。 */
@@ -153,11 +153,56 @@ export function sorterArmPose(span: SorterSpan, pose: Pick<SorterPose, 'swing' |
   return out;
 }
 
+/**
+ * 双节机械臂解析肘关节（2-link IK，局部 X/Y 平面）：
+ * 肘部始终平滑向上拱起，过头顶（dx=0）时 C¹ 连续拉直，无翻转跳变。
+ */
+export function sorterElbowPosition(wrist: THREE.Vector2, out = new THREE.Vector2()): THREE.Vector2 {
+  const dx = wrist.x;
+  const dy = wrist.y - SORTER_PIVOT_Y;
+  const dist = Math.max(0.01, Math.hypot(dx, dy));
+  const upperLen = Math.max(0.30, dist * 0.56);
+  const halfDist = dist * 0.5;
+  const arch = Math.min(0.38, Math.sqrt(Math.max(0, upperLen * upperLen - halfDist * halfDist)));
+  const archWeight = THREE.MathUtils.smoothstep(Math.abs(dx) / dist, 0.04, 0.36);
+  const sign = dx >= 0 ? 1 : -1;
+  // 垂直于连线且 y >= 0 的单位法向量，确保肘关节始终优雅向上拱起。
+  const px = (-dy / dist) * sign;
+  const py = (dx / dist) * sign;
+  return out.set(dx * 0.5 + px * arch * archWeight, SORTER_PIVOT_Y + dy * 0.5 + py * arch * archWeight);
+}
+
+export type SorterFlashKind = 'pickup' | 'drop';
+
+/**
+ * 分拣器抓放交接瞬间的世界空间脉冲描述（供 `@vfx-camera-v2` 在夹爪尖端发射微电弧/抓放火花）。
+ * 坐标位于 `SorterRigs.group`（即星球 `world` 局部系）内，与 `VfxLayer` 完全同坐标系。
+ */
+export interface SorterTransferFlash {
+  position: [number, number, number];
+  normal: [number, number, number];
+  tier: 1 | 2 | 3;
+  kind: SorterFlashKind;
+}
+
+function flashTierOf(type: string): 1 | 2 | 3 {
+  const tier = logisticsTier(type);
+  return tier === 'pile' ? 3 : tier;
+}
+
+function sorterAccentColor(type: string): { main: string; servo: string } {
+  const tier = logisticsTier(type);
+  if (tier === 1) return { main: '#f5b942', servo: '#ffdb78' };
+  if (tier === 2) return { main: '#26dfb5', servo: '#7ff7e8' };
+  if (tier === 3) return { main: '#3ea6ff', servo: '#ffd15c' };
+  return { main: '#b48cff', servo: '#ffd15c' };
+}
+
 type MaterialKey = 'graphite' | 'ceramic' | 'alloy' | 'light' | 'dock' | 'payload';
 type GeometryKey = 'box' | 'cylinder' | 'prism';
 interface PartSpec { geometry: GeometryKey; material: MaterialKey; dynamic: boolean; shadow: boolean }
 
-/** 静态件（布局变化才重写）与动态件（逐帧）分开成两组 InstancedMesh。 */
+/** 静态件（布局变化才重写）与动态件（逐帧）分开成固定 13 组 InstancedMesh。 */
 const PARTS = {
   plate: { geometry: 'box', material: 'graphite', dynamic: false, shadow: true },
   strip: { geometry: 'box', material: 'light', dynamic: false, shadow: false },
@@ -174,16 +219,19 @@ const PARTS = {
   payload: { geometry: 'box', material: 'payload', dynamic: true, shadow: true },
 } satisfies Record<string, PartSpec>;
 type PartName = keyof typeof PARTS;
-/** 每台分拣器各部件的实例数。 */
-const COUNTS: Record<PartName, number> = { plate: 1, strip: 2, dock: 2, pointer: 1, ceramic: 3, cheekCap: 2, hub: 1, axleCap: 2,
-  sleeve: 3, stripe: 2, rod: 4, wrist: 1, payload: 1 };
+/** 每台分拣器各部件的实例数（双节大臂/小臂 + 肘/腕伺服鼓 + 分体磁力夹爪，保持 13 draw）。 */
+const COUNTS: Record<PartName, number> = {
+  plate: 1, strip: 2, dock: 2, pointer: 1, ceramic: 3, cheekCap: 2, hub: 1, axleCap: 2,
+  sleeve: 3, stripe: 4, rod: 4, wrist: 2, payload: 1,
+};
 const PART_NAMES = Object.keys(PARTS) as PartName[];
 
-const DOCK_COLOR = '#95a4ab';
-const DIM_LIGHT = '#59646a';
+const DOCK_COLOR = '#5e6e7a';
+const DIM_LIGHT = '#4c565e';
 export const SORTER_GHOST_COLOR = '#7df7b0';
 const GHOST_WARN = '#ffd166';
 const GHOST_MISSING = '#ff6b6b';
+const MAX_PENDING_FLASHES = 64;
 
 interface Rig {
   building: Building;
@@ -191,6 +239,7 @@ interface Rig {
   frame: THREE.Matrix4;
   motion: SorterMotion;
   tile: TilePoint;
+  wasCarrying: boolean;
 }
 
 export interface SorterRigOptions {
@@ -213,9 +262,26 @@ export class SorterRigs {
   private readonly motions = new Map<string, SorterMotion>();
   private signature = '';
   private ghostTime = 0;
-  private readonly scratch = { matrix: new THREE.Matrix4(), local: new THREE.Matrix4(), position: new THREE.Vector3(),
-    rotation: new THREE.Quaternion(), scale: new THREE.Vector3(), euler: new THREE.Euler(),
-    arm: { wrist: new THREE.Vector2(), angle: 0, length: 0 } as SorterArmPose };
+  private readonly scratch = {
+    matrix: new THREE.Matrix4(),
+    local: new THREE.Matrix4(),
+    position: new THREE.Vector3(),
+    rotation: new THREE.Quaternion(),
+    scale: new THREE.Vector3(),
+    euler: new THREE.Euler(),
+    arm: { wrist: new THREE.Vector2(), angle: 0, length: 0 } as SorterArmPose,
+    elbow: new THREE.Vector2(),
+    flashPos: new THREE.Vector3(),
+    flashNormal: new THREE.Vector3(),
+  };
+  /** 预分配的零分配抓放脉冲队列：每帧由 `consumeTransferFlashes(out)` 消费清空。 */
+  private readonly pendingFlashes: SorterTransferFlash[] = Array.from({ length: MAX_PENDING_FLASHES }, () => ({
+    position: [0, 0, 0],
+    normal: [0, 1, 0],
+    tier: 1,
+    kind: 'pickup',
+  }));
+  private pendingFlashCount = 0;
   /** 灯色/物品色缓存：逐帧 setColorAt 不再每次 new Color。 */
   private readonly colors = new Map<string, THREE.Color>();
   private readonly hidden = new THREE.Matrix4().makeScale(0, 0, 0);
@@ -223,32 +289,27 @@ export class SorterRigs {
   constructor(private readonly options: SorterRigOptions = {}) {
     this.group.name = options.ghost ? 'sorter-rig-ghost' : 'sorter-rigs';
     const cylinder = new THREE.CylinderGeometry(.5, .5, 1, 18); cylinder.rotateX(Math.PI / 2);
-    this.geometries = { box: new RoundedBoxGeometry(1, 1, 1, 1, 0.10), cylinder, prism: prismGeometry() };
+    this.geometries = { box: new RoundedBoxGeometry(1, 1, 1, 1, 0.12), cylinder, prism: prismGeometry() };
     this.pbr = !options.ghost && industrialMaterialsReady();
     this.materials = this.buildMaterials();
     // 贴图异步就绪：原地换金属材质并重建实例网格。
     if (!this.pbr) onIndustrialMaterialsReady(() => this.upgradeMaterials());
   }
 
-  /**
-   * 分拣臂材质。PBR 贴图是异步加载的：构造时多半还没就绪，先给纯色；
-   * 场景在贴图加载完成后调 `upgradeMaterials()` 原地换掉（并重建实例网格）。
-   * ghost 永远是半透明绿，不贴图。
-   */
-  /** 构建三类金属/陶瓷外壳材质（PBR 就绪时带贴图，ghost 走半透明绿）。 */
+  /** 构建三类重装工业金属/陶瓷外壳材质（PBR 就绪时带贴图，ghost 走半透明绿）。 */
   private buildPbrMaterials(ghost: boolean): Pick<Record<MaterialKey, THREE.Material>, 'graphite' | 'ceramic' | 'alloy'> {
-    // ghost 三档明度（深绿杆件 / 中绿合金 / 浅绿闸座）：纯一色半透明绿在绿色地表上会糊成一团（试玩 1018）。
     const solid = (parameters: THREE.MeshStandardMaterialParameters, ghostColor: string, opacity: number) => ghost
       ? new THREE.MeshStandardMaterial({ color: ghostColor, roughness: .5, metalness: .1, transparent: true, opacity, depthWrite: false })
       : new THREE.MeshStandardMaterial(parameters);
-    // 分拣臂金属 + 关节暗色（3A 画质 §7）：PBR 贴图就绪时用拉丝钛/石墨板的真实材质。
     const pbr = (family: 'alloy' | 'graphite' | 'ceramic', parameters: THREE.MeshStandardMaterialParameters, ghostColor: string, opacity: number) =>
       (!ghost && createPbrMaterial(family, String(parameters.color), parameters, 1)) || solid(parameters, ghostColor, opacity);
     return {
-      graphite: pbr('graphite', { color: '#273138', roughness: .46, metalness: .54 }, '#0d3a26', .78),
-      ceramic: pbr('ceramic', { color: '#e5eae8', roughness: .38, metalness: .16 }, '#b4ffd6', .6),
-      // 液压杆与拉丝合金臂：接地 IBL 下高金属度拉出机械高光，粗糙度 .30 保锐利质感不溢出 Bloom。
-      alloy: pbr('alloy', { color: '#9aaab2', roughness: .30, metalness: .84 }, '#45c987', .7),
+      // 重装深钛石墨底座与前臂
+      graphite: pbr('graphite', { color: '#212a33', roughness: .54, metalness: .48 }, '#0d3a26', .78),
+      // 装甲肩座壳体（微压明度避免日光过曝）
+      ceramic: pbr('ceramic', { color: '#cfd9df', roughness: .46, metalness: .16 }, '#b4ffd6', .6),
+      // 拉丝钛合金大臂与伺服鼓（克制高光不冲破 Bloom）
+      alloy: pbr('alloy', { color: '#788894', roughness: .42, metalness: .76 }, '#45c987', .7),
     };
   }
 
@@ -256,13 +317,13 @@ export class SorterRigs {
     const ghost = Boolean(this.options.ghost);
     return {
       ...this.buildPbrMaterials(ghost),
-      // 档位灯：不受光照，按实例色（档位色）清晰辨识。
+      // 档位伺服灯：不受光照，按实例色（档位色）清晰辨识。
       light: new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false, transparent: ghost, opacity: ghost ? .8 : 1, depthWrite: !ghost }),
-      // 端点小座：实例色（正常 = 合金灰；ghost = 绿/黄/红表示端点接没接上）。
+      // 端点钳口座：实例色（正常 = 深钛灰；ghost = 绿/红表示端点接没接上）。
       dock: ghost
         ? new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: .75, depthWrite: false, toneMapped: false })
-        : new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: .36, metalness: .72 }),
-      payload: new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: .44, metalness: .08, transparent: ghost, opacity: ghost ? .6 : 1 }),
+        : new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: .48, metalness: .66 }),
+      payload: new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: .40, metalness: .08, transparent: ghost, opacity: ghost ? .6 : 1 }),
     };
   }
 
@@ -299,7 +360,10 @@ export class SorterRigs {
       if (!this.options.ghost) motion.sync(building, tick, undefined, Math.max(1, spans[index].pickup.steps + spans[index].drop.steps - 1));
     });
     if (signature === this.signature) {
-      this.rigs.forEach((rig, index) => { rig.building = sorters[index]; });
+      this.rigs.forEach((rig, index) => {
+        rig.building = sorters[index];
+        rig.wasCarrying = rig.motion.pose().carrying;
+      });
       return false;
     }
     this.signature = signature;
@@ -316,20 +380,70 @@ export class SorterRigs {
         .multiply(new THREE.Matrix4().makeRotationY(yaw))
         .premultiply(new THREE.Matrix4().makeTranslation(normal.clone().multiplyScalar(radius + size * BELT_BASE_LIFT)))
         .multiply(new THREE.Matrix4().makeScale(size, size, size));
-      return { building, span: spans[index], frame, motion: this.motions.get(building.id)!, tile };
+      const motion = this.motions.get(building.id)!;
+      return { building, span: spans[index], frame, motion, tile, wasCarrying: motion.pose().carrying };
     });
+    this.pendingFlashCount = 0;
     this.rebuildMeshes();
     this.writeStatic();
     this.writeDynamic();
     return true;
   }
 
-  /** 逐帧：推进节拍并写动态件。`active=false`（冻结/减弱动效）时保持原姿态。 */
+  /**
+   * 逐帧：推进节拍、记录抓/放交接瞬间的微电弧脉冲并更新动态机械臂实例。
+   * `active=false`（`?freeze=1` 冻结/减弱动效）时保持原姿态且不产生瞬态脉冲。
+   */
   animate(delta: number, active = true) {
     if (!this.rigs.length || this.options.staticPose) return;
-    if (this.options.ghost) this.ghostTime += active ? delta : 0;
-    else for (const rig of this.rigs) rig.motion.advance(delta, active && rig.building.runtime?.state === 'running');
+    if (this.options.ghost) {
+      this.ghostTime += active ? delta : 0;
+    } else {
+      for (const rig of this.rigs) {
+        const running = active && rig.building.runtime?.state === 'running';
+        const prevCarrying = rig.wasCarrying;
+        const nextPose = rig.motion.advance(delta, running);
+        rig.wasCarrying = nextPose.carrying;
+        if (running && prevCarrying !== nextPose.carrying && this.pendingFlashCount < MAX_PENDING_FLASHES) {
+          const arm = sorterArmPose(rig.span, nextPose, this.scratch.arm);
+          const pos = this.scratch.flashPos.set(arm.wrist.x, arm.wrist.y - SORTER_HANG * 0.55, 0).applyMatrix4(rig.frame);
+          const norm = this.scratch.flashNormal.copy(pos).normalize();
+          const slot = this.pendingFlashes[this.pendingFlashCount++];
+          slot.position[0] = pos.x; slot.position[1] = pos.y; slot.position[2] = pos.z;
+          slot.normal[0] = norm.x; slot.normal[1] = norm.y; slot.normal[2] = norm.z;
+          slot.tier = flashTierOf(rig.building.type);
+          slot.kind = nextPose.carrying ? 'pickup' : 'drop';
+        }
+      }
+    }
     this.writeDynamic();
+  }
+
+  /**
+   * 零分配消费本帧积累的分拣器抓放交接脉冲，写入调用方复用的 `out` 数组并返回有效条数。
+   * 场景渲染循环在 `sorterRigs.animate(...)` 之后调用，直接喂给 `VfxLayer` 发射抓/放焊花微火花。
+   */
+  consumeTransferFlashes(out: SorterTransferFlash[]): number {
+    const count = this.pendingFlashCount;
+    for (let i = 0; i < count; i++) {
+      const src = this.pendingFlashes[i];
+      let dst = out[i];
+      if (!dst) {
+        dst = { position: [0, 0, 0], normal: [0, 1, 0], tier: 1, kind: 'pickup' };
+        out[i] = dst;
+      }
+      dst.position[0] = src.position[0]; dst.position[1] = src.position[1]; dst.position[2] = src.position[2];
+      dst.normal[0] = src.normal[0]; dst.normal[1] = src.normal[1]; dst.normal[2] = src.normal[2];
+      dst.tier = src.tier;
+      dst.kind = src.kind;
+    }
+    this.pendingFlashCount = 0;
+    return count;
+  }
+
+  /** 只读查看当前尚未消费的活跃脉冲切片（诊断/测试用）。 */
+  getActiveTransferFlashes(): readonly SorterTransferFlash[] {
+    return this.pendingFlashes.slice(0, this.pendingFlashCount);
   }
 
   resolveHit(hit: THREE.Intersection): { tile: TilePoint; id: string } | null {
@@ -348,6 +462,7 @@ export class SorterRigs {
   }
 
   dispose() {
+    this.pendingFlashCount = 0;
     this.clearMeshes();
     Object.values(this.geometries).forEach(geometry => geometry.dispose());
     Object.values(this.materials).forEach(material => material.dispose());
@@ -410,32 +525,37 @@ export class SorterRigs {
     this.rigs.forEach((rig, index) => {
       const { pickup, drop } = rig.span;
       const connected = pickup.kind !== null && drop.kind !== null;
-      const tier = tierColor(rig.building.type);
-      const light = this.options.ghost ? (connected ? SORTER_GHOST_COLOR : GHOST_WARN) : connected ? tier : DIM_LIGHT;
-      // 底板只占本格（DSP 的分拣器机座就是 1 格，跨 2–3 格时伸长的是摆臂，不是底座）。
+      const accent = sorterAccentColor(rig.building.type);
+      const light = this.options.ghost ? (connected ? SORTER_GHOST_COLOR : GHOST_WARN) : connected ? accent.main : DIM_LIGHT;
+      const servoLight = this.options.ghost ? (connected ? SORTER_GHOST_COLOR : GHOST_WARN) : connected ? accent.servo : DIM_LIGHT;
+      // 重装深钛钳口底座（占满本格 0.94×0.44，厚实稳固地咬合带体/建筑边缘）。
       const start = -.47, end = .47, length = end - start, middle = 0;
-      this.put('plate', index, 0, [middle, GROUND + .015, 0], [length, .03, .34]);
-      for (const [slot, z] of [[0, .172], [1, -.172]] as const) {
-        this.put('strip', index, slot, [middle, GROUND + .022, z], [length - .06, .014, .014]);
+      this.put('plate', index, 0, [middle, GROUND + .028, 0], [length, .056, .44]);
+      for (const [slot, z] of [[0, .222], [1, -.222]] as const) {
+        this.put('strip', index, slot, [middle, GROUND + .038, z], [length - .10, .020, .022]);
         this.color('strip', index, slot, light);
       }
-      // 底板两端的小座：ghost 里按这一侧的端点接没接上分别着色（绿 / 红）。
-      for (const [slot, x, side] of [[0, start + .025, pickup], [1, end - .025, drop]] as const) {
-        this.put('dock', index, slot, [x, GROUND + .03, 0], [.05, .05, .36]);
+      // 底板两端重型机械钳口块：ghost 按两侧端点分别绿/红着色。
+      for (const [slot, x, side] of [[0, start + .042, pickup], [1, end - .042, drop]] as const) {
+        this.put('dock', index, slot, [x, GROUND + .052, 0], [.095, .095, .48]);
         this.color('dock', index, slot, this.options.ghost ? (side.kind ? SORTER_GHOST_COLOR : GHOST_MISSING) : DOCK_COLOR);
       }
-      // 放货端三角：一眼看出流向（取 → 放）。
-      this.put('pointer', index, 0, [end - .13, GROUND + .036, 0], [.12, .012, .17]);
+      // 放货端流向三角：宽大锐利，中远景一眼辨认取→放方向。
+      this.put('pointer', index, 0, [end - .16, GROUND + .062, 0], [.16, .018, .24]);
       this.color('pointer', index, 0, light);
-      // 闸座：底座块 + 一对叉形侧板（侧板顶端是圆头，横轴从中间穿过）。
-      this.put('ceramic', index, 0, [0, GROUND + .06, 0], [.24, .06, .3]);
-      const cheekBottom = GROUND + .09, cheekHeight = SORTER_PIVOT_Y - cheekBottom;
-      for (const [slot, z] of [[1, .1], [2, -.1]] as const) this.put('ceramic', index, slot, [0, cheekBottom + cheekHeight / 2, z], [.16, cheekHeight, .035]);
-      for (const [slot, z] of [[0, .1], [1, -.1]] as const) this.put('cheekCap', index, slot, [0, SORTER_PIVOT_Y, z], [.16, .16, .035]);
-      this.put('hub', index, 0, [0, SORTER_PIVOT_Y, 0], [.1, .1, .165]);
-      for (const [slot, z] of [[0, .1235], [1, -.1235]] as const) {
-        this.put('axleCap', index, slot, [0, SORTER_PIVOT_Y, z], [.064, .064, .012]);
-        this.color('axleCap', index, slot, light);
+      // 重装肩部回转塔座 + 加厚双侧装甲颊板 + 圆轴承鼓 + 发光伺服环。
+      this.put('ceramic', index, 0, [0, GROUND + .095, 0], [.36, .11, .40]);
+      const cheekBottom = GROUND + .13, cheekHeight = SORTER_PIVOT_Y - cheekBottom;
+      for (const [slot, z] of [[1, .14], [2, -.14]] as const) {
+        this.put('ceramic', index, slot, [0, cheekBottom + cheekHeight / 2, z], [.25, cheekHeight, .064]);
+      }
+      for (const [slot, z] of [[0, .14], [1, -.14]] as const) {
+        this.put('cheekCap', index, slot, [0, SORTER_PIVOT_Y, z], [.24, .24, .068]);
+      }
+      this.put('hub', index, 0, [0, SORTER_PIVOT_Y, 0], [.15, .15, .25]);
+      for (const [slot, z] of [[0, .178], [1, -.178]] as const) {
+        this.put('axleCap', index, slot, [0, SORTER_PIVOT_Y, z], [.105, .105, .022]);
+        this.color('axleCap', index, slot, servoLight);
       }
     });
     for (const name of PART_NAMES) {
@@ -445,9 +565,9 @@ export class SorterRigs {
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.computeBoundingSphere();
     }
-    // 动态件（摆臂/夹爪）逐帧在动：包围球取底板的再外扩 1.6 格（最长臂展 + 物品），拾取不随摆角丢失。
+    // 动态件（双节机械臂/分体磁爪）逐帧在动：包围球取底板的再外扩 1.8 格，拾取不随摆角丢失。
     const plate = this.meshes.get('plate')!.boundingSphere!;
-    const reach = (this.rigs[0]?.frame.getMaxScaleOnAxis() ?? 1) * 1.6;
+    const reach = (this.rigs[0]?.frame.getMaxScaleOnAxis() ?? 1) * 1.8;
     for (const name of PART_NAMES) {
       if (!PARTS[name].dynamic) continue;
       this.meshes.get(name)!.boundingSphere = new THREE.Sphere(plate.center.clone(), plate.radius + reach);
@@ -459,33 +579,60 @@ export class SorterRigs {
     this.rigs.forEach((rig, index) => {
       const pose = this.poseOf(rig);
       const arm = sorterArmPose(rig.span, pose, this.scratch.arm);
+      const elbow = sorterElbowPosition(arm.wrist, this.scratch.elbow);
       const connected = rig.span.pickup.kind !== null && rig.span.drop.kind !== null;
-      const light = this.options.ghost ? SORTER_GHOST_COLOR : connected ? tierColor(rig.building.type) : DIM_LIGHT;
-      // 双平行摆臂：合金套筒（定长）+ 石墨伸缩杆（到腕轴），套筒顶上一道档位色灯条。
-      const along = (distance: number): [number, number] => [Math.cos(arm.angle) * distance, SORTER_PIVOT_Y + Math.sin(arm.angle) * distance];
-      const rodStart = .3, rodEnd = Math.max(rodStart + .01, arm.length - .02);
-      // 跨格长臂（2–3 格）按长度加粗伸缩杆，否则远看只剩一根细线；相邻格的短臂保持原截面。
-      const reachBeyond = Math.min(1.6, Math.max(0, arm.length - 1));
-      const rodHeight = .04 + reachBeyond * .016, rodDepth = .026 + reachBeyond * .01;
-      const liftX = -Math.sin(arm.angle) * .035, liftY = Math.cos(arm.angle) * .035;
-      for (const [pair, z] of [[0, .05], [1, -.05]] as const) {
-        const [sx, sy] = along(.18);
-        this.put('sleeve', index, pair, [sx, sy, z], [.3, .065, .038], arm.angle);
-        this.put('stripe', index, pair, [sx + liftX, sy + liftY, z], [.22, .008, .022], arm.angle);
+      const accent = sorterAccentColor(rig.building.type);
+      const light = this.options.ghost ? SORTER_GHOST_COLOR : connected ? accent.main : DIM_LIGHT;
+      const servoLight = this.options.ghost ? SORTER_GHOST_COLOR : connected ? accent.servo : DIM_LIGHT;
+
+      // 第一节：肩轴 (0, SORTER_PIVOT_Y) → 肘关节 (elbow.x, elbow.y) 重型双梁大臂 + 顶面液压伺服灯条
+      const udx = elbow.x, udy = elbow.y - SORTER_PIVOT_Y;
+      const upperLen = Math.max(0.08, Math.hypot(udx, udy));
+      const upperAngle = Math.atan2(udy, udx);
+      const uMidX = udx * 0.5, uMidY = SORTER_PIVOT_Y + udy * 0.5;
+      const uLiftX = -Math.sin(upperAngle) * 0.048, uLiftY = Math.cos(upperAngle) * 0.048;
+
+      // 第二节：肘关节 → 腕轴 (wrist.x, wrist.y) 粗壮深钛双联前臂
+      const fdx = arm.wrist.x - elbow.x, fdy = arm.wrist.y - elbow.y;
+      const foreLen = Math.max(0.08, Math.hypot(fdx, fdy));
+      const foreAngle = Math.atan2(fdy, fdx);
+      const fMidX = (elbow.x + arm.wrist.x) * 0.5, fMidY = (elbow.y + arm.wrist.y) * 0.5;
+      const reachBoost = Math.min(1.6, Math.max(0, arm.length - 1));
+      const foreHeight = 0.068 + reachBoost * 0.016;
+      const foreDepth = 0.048 + reachBoost * 0.012;
+
+      for (const [pair, zBoom, zFore] of [[0, .072, .056], [1, -.072, -.056]] as const) {
+        this.put('sleeve', index, pair, [uMidX, uMidY, zBoom], [upperLen + 0.04, .088, .056], upperAngle);
+        this.put('stripe', index, pair, [uMidX + uLiftX, uMidY + uLiftY, zBoom], [Math.max(0.06, upperLen * 0.72), .016, .030], upperAngle);
         this.color('stripe', index, pair, light);
-        const [rx, ry] = along((rodStart + rodEnd) / 2);
-        this.put('rod', index, pair, [rx, ry, z], [rodEnd - rodStart, rodHeight, rodDepth], arm.angle);
+        this.put('rod', index, pair, [fMidX, fMidY, zFore], [foreLen + 0.03, foreHeight, foreDepth], foreAngle);
       }
-      // 腕轴 + 始终朝下的夹爪（壳体 + 两指），物品挂在两指之间。
+
+      // 肘部重型伺服鼓 + 双侧发光液压伺服环（slot 2/3）
+      this.put('wrist', index, 0, [elbow.x, elbow.y, 0], [.118, .118, .205]);
+      for (const [slot, z] of [[2, .106], [3, -.106]] as const) {
+        this.put('stripe', index, slot, [elbow.x, elbow.y, z], [.066, .066, .016], upperAngle);
+        this.color('stripe', index, slot, servoLight);
+      }
+
+      // 腕轴伺服鼓 + 分体式工业磁力夹爪（夹持时双指内收锁紧货物，空载时张开）
       const { wrist } = arm;
-      this.put('wrist', index, 0, [wrist.x, wrist.y, 0], [.044, .044, .14]);
-      this.put('sleeve', index, 2, [wrist.x, wrist.y - .045, 0], [.28, .05, .12]);
-      for (const [slot, x] of [[2, .125], [3, -.125]] as const) this.put('rod', index, slot, [wrist.x + x, wrist.y - .105, 0], [.022, .1, .1]);
+      this.put('wrist', index, 1, [wrist.x, wrist.y, 0], [.084, .084, .18]);
+      this.put('sleeve', index, 2, [wrist.x, wrist.y - .052, 0], [.34, .072, .17]);
+      const clamped = pose.carrying || Boolean(this.options.ghost);
+      const jawSpread = clamped ? .138 : .168;
+      const jawTilt = clamped ? .14 : -.16;
+      this.put('rod', index, 2, [wrist.x + jawSpread, wrist.y - .126, 0], [.044, .135, .135], -jawTilt);
+      this.put('rod', index, 3, [wrist.x - jawSpread, wrist.y - .126, 0], [.044, .135, .135], jawTilt);
+
+      // 搬运中的迷你货物包裹（颜色精确对齐 item-colors，清晰悬于双磁力爪之间）
       if (pose.carrying || this.options.ghost) {
         this.put('payload', index, 0, [wrist.x, wrist.y - SORTER_HANG, 0], [SORTER_PAYLOAD, SORTER_PAYLOAD, SORTER_PAYLOAD]);
         this.color('payload', index, 0, this.options.ghost ? '#ffffff' : getItemColorValue(pose.itemId ?? ''));
         if (this.options.ghost && !pose.carrying) this.hide('payload', index, 0);
-      } else this.hide('payload', index, 0);
+      } else {
+        this.hide('payload', index, 0);
+      }
     });
     for (const name of PART_NAMES) {
       if (!PARTS[name].dynamic) continue;

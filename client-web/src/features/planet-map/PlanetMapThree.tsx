@@ -23,6 +23,7 @@ import { PlanetHoverTip } from './PlanetHoverTip';
 import { useHudRailTop } from './use-hud-rail-top';
 import { describeHover } from './hover-info';
 import { RENDER_QUALITY_STORAGE_KEY, readPlanetRenderQuality, type PlanetRenderQuality } from './three/render-quality';
+import { MAX_CAMERA_TILT } from './three/camera-motion';
 import { sfx } from '@/engine/audio';
 import { subscribeBattleEvents } from '@/engine/battle-events';
 import { useSessionSnapshot } from '@/hooks/use-session';
@@ -76,7 +77,7 @@ export function PlanetMapThree(props: Props) {
   const session = useSessionSnapshot();
   const [error, setError] = useState('');
   const [ready, setReady] = useState(false);
-  const [tilt, setTilt] = useState(() => Math.min(1.1, Math.max(0, props.initialTilt ?? 0.65)));
+  const [tilt, setTilt] = useState(() => Math.min(MAX_CAMERA_TILT, Math.max(0, props.initialTilt ?? 0.65)));
   const tiltRef = useRef(tilt);
   tiltRef.current = tilt;
   /** 深链 `?zoom=` 的绝对高度：首次聚焦后重新落回该高度（分享链接的视角优先）。 */
@@ -1064,7 +1065,7 @@ export function PlanetMapThree(props: Props) {
               {/* 俯仰/画质只有 3D 场景能消费（scene.current 是本组件的 ref），
                   所以这一层留在组件内，不通过 props 注入。 */}
               <label className="planet-three__tilt">镜头俯仰
-                <input aria-label="镜头俯仰" type="range" min="0" max="1.1" step="0.05" value={tilt}
+                <input aria-label="镜头俯仰" type="range" min="0" max={MAX_CAMERA_TILT} step="0.02" value={tilt}
                   onChange={event => { const value = Number(event.target.value); setTilt(value); scene.current?.setTilt(value); }} />
               </label>
               <label className="planet-three__quality">画面质量

@@ -255,7 +255,7 @@ function createDefaultLayers(): PlanetLayerState {
     grid: false,
     selection: true,
     logistics: true,
-    power: false,
+    power: true,
     pipelines: false,
     construction: true,
     threat: false,

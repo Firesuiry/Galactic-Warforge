@@ -195,4 +195,30 @@ describe('SorterMotion (authoritative playback)', () => {
     expect(cycleOf(20)).toBeCloseTo(4.5, 1);
     expect(cycleOf(5) / cycleOf(1)).toBeCloseTo(5, 0);
   });
+
+  it('starts a recent first-observed transfer deterministically mid-stroke and keeps sweeping while next_trip_tick is scheduled', () => {
+    const recent = sorter({ tick: 47, sequence: 1005, cycleTicks: 3, itemId: 'circuit_board' });
+    recent.sorter!.next_trip_tick = 51;
+    const m1 = new SorterMotion();
+    const m2 = new SorterMotion();
+    m1.sync(recent, 50);
+    m2.sync(recent, 50);
+    // 确定性初始相位（?freeze=1 两次渲染严格一致，且已处于搬运中段）。
+    expect(m1.pose()).toEqual(m2.pose());
+    expect(m1.pose().carrying).toBe(true);
+    expect(m1.pose().itemId).toBe('circuit_board');
+    // 冻结时保持静止。
+    expect(m1.advance(.2, false)).toEqual(m2.pose());
+    // 非冻结（?live=1）且 next_trip_tick > tick：持续平滑挥臂跨越多拍。
+    const swings = sample(m1, 2.2, .02, true).map(p => p.swing);
+    expect(Math.max(...swings)).toBeGreaterThan(.95);
+    expect(Math.min(...swings)).toBeLessThan(.05);
+    // 收到新快照且 tick >= next_trip_tick、无新 sequence：完成当前周期后停止，绝不伪造。
+    const stale = sorter({ tick: 47, sequence: 1005, cycleTicks: 3, itemId: 'circuit_board' });
+    stale.sorter!.next_trip_tick = 51;
+    m1.sync(stale, 60);
+    sample(m1, 2.0, .02, true);
+    expect(m1.pose().carrying).toBe(false);
+    expect(m1.pose().swing).toBe(0);
+  });
 });

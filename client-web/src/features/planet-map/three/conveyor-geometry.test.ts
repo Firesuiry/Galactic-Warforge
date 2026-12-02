@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { surfaceStep, type SurfaceDirection } from '@shared/surface';
 import type { Building, BuildingFractionationState, BuildingSprayCoaterState, LogisticsStationState, PortDirection, SplitterConfig } from '@shared/types';
-import { ConveyorGeometry, conveyorCaps, conveyorPaths, groundOccupancy,
+import { ConveyorGeometry, conveyorCaps, conveyorPaths, conveyorShaderTime, groundOccupancy,
+  setConveyorAnisotropy, updateConveyorShaderTime,
   BELT_BASE_LIFT, BELT_BODY_BOTTOM, BELT_BODY_HALF, BELT_DECK_HALF, BELT_DECK_TOP, BELT_RAIL_OUTER, BELT_RAIL_TOP,
   BELT_TOTAL_WIDTH } from './conveyor-geometry';
+import { AtmosphericFog, applyAtmosphericFog, createFogUniforms } from './atmospheric-fog';
 import { BELT_LEVEL_HEIGHT, MAX_BELT_ELEVATION } from '../logistics-tier';
 import { surfaceTileSize, tileFrame, tileNormal } from './projection';
 
@@ -383,20 +385,75 @@ describe('multi-layer belts (contract §3.3)', () => {
     expect(hitHeight(byId('cross-high').point(.5),16)).toBeGreaterThan(.3);
   });
 
-  it('only pillars elevated spans when the ground below is free', () => {
+  it('pillars free elevated spans with H-frame steel pylons, straddles ground belts, and never pierces buildings', () => {
     const high = elevated('high',5,5,'east',1);
     // groundOccupancy：地面建筑展开 footprint，高架带不占地面。
     const occupancy = groundOccupancy([high, belt('ground',6,5,'east'), { ...smelter(8,8), runtime: { params: { footprint: { width: 2, height: 2 } } } } as Building],16);
     expect(occupancy.has('5:5')).toBe(false);
     expect(occupancy.has('6:5')).toBe(true);
     for (const cell of ['8:8','9:8','8:9','9:9']) expect(occupancy.has(cell), cell).toBe(true);
-    // 高架格地面空着 → 立柱；压在地面建筑/带子上方 → 不立柱。
+    // 高架格地面空着 → 双柱 H 型桥墩（2 立柱 + 2 地脚 + 连系梁 + 马鞍横梁 = 6 盒 = 180 顶点）；
+    // 压在实体建筑上方 → 不立穿模竖柱（仅保留桥底纵梁）。
     const free = new ConveyorGeometry(); free.refresh([high],16);
     const covered = new ConveyorGeometry(); covered.refresh([high, smelter(5,5)],16);
     const withPillars = structureVertices(free), withoutPillars = structureVertices(covered);
-    // 立柱 30 顶点（中灰）+ 底座/横托 60 顶点（石墨）。
-    expect(withPillars - withoutPillars).toBe(90);
-    free.dispose(); covered.dispose();
+    expect(withPillars - withoutPillars).toBe(180);
+    // 2 层高架增加中横撑（额外 1 盒 = 30 顶点）。
+    const tallFree = new ConveyorGeometry(); tallFree.refresh([elevated('tall',5,5,'east',2)],16);
+    const tallCovered = new ConveyorGeometry(); tallCovered.refresh([elevated('tall',5,5,'east',2), smelter(5,5)],16);
+    expect(structureVertices(tallFree) - structureVertices(tallCovered)).toBe(210);
+    // 垂直跨越地面传送带（偶数格）→ 车道间隙落门式桥墩（5 盒 = 150 顶点），不再悬空。
+    const crossBus = new ConveyorGeometry();
+    crossBus.refresh([elevated('over', 6, 6, 'east', 1), belt('lane', 6, 6, 'south', 'north')], 16);
+    const crossBuilding = new ConveyorGeometry();
+    crossBuilding.refresh([elevated('over', 6, 6, 'east', 1), smelter(6, 6)], 16);
+    expect(structureVertices(crossBus)).toBeGreaterThan(structureVertices(crossBuilding));
+    free.dispose(); covered.dispose(); tallFree.dispose(); tallCovered.dispose(); crossBus.dispose(); crossBuilding.dispose();
+  });
+
+  it('uses matte anti-glare belt materials, chains GPU shader hooks with fog, and propagates anisotropy', () => {
+    const renderer = new ConveyorGeometry();
+    renderer.refresh([
+      belt('a', 5, 5, 'east', 'west', 'p', 'conveyor_belt_mk1'),
+      belt('b', 6, 5, 'east', 'west', 'p', 'conveyor_belt_mk2'),
+      belt('c', 7, 5, 'east', 'west', 'p', 'conveyor_belt_mk3'),
+    ], 16);
+    const structures = renderer.group.children.filter(c => c instanceof THREE.Mesh && !c.name.startsWith('conveyor-deck')) as THREE.Mesh[];
+    for (const mesh of structures) {
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      expect(mat.roughness).toBeGreaterThanOrEqual(0.48);
+    }
+    const deck = renderer.group.children.find(c => c.name === 'conveyor-deck-mk3') as THREE.Mesh;
+    const deckMat = deck.material as THREE.MeshStandardMaterial;
+    expect(deckMat.roughness).toBeGreaterThanOrEqual(0.68);
+    expect(deckMat.roughness).toBeLessThanOrEqual(0.78);
+    expect(deckMat.metalness).toBeGreaterThanOrEqual(0.15);
+    expect(deckMat.metalness).toBeLessThanOrEqual(0.28);
+    expect(deckMat.customProgramCacheKey()).toContain('sw-belt-deck-v2-mk3');
+
+    // 与 AtmosphericFog 链式兼容：保留 fog_fragment、lights_physical_fragment 与 lights_fragment_end。
+    applyAtmosphericFog(deckMat, createFogUniforms());
+    expect(deckMat.customProgramCacheKey()).toContain('sw-belt-deck-v2-mk3');
+    expect(deckMat.customProgramCacheKey()).toContain('sw-atmosphere-fog-');
+    const mockShader = {
+      uniforms: {} as Record<string, { value: unknown }>,
+      vertexShader: '#include <common>\n#include <uv_vertex>\n#include <fog_pars_vertex>\n#include <fog_vertex>',
+      fragmentShader: '#include <common>\n#include <map_fragment>\n#include <roughnessmap_fragment>\n#include <metalnessmap_fragment>\n#include <emissivemap_fragment>\n#include <lights_physical_fragment>\n#include <shadowmap_pars_fragment>\n#include <lights_fragment_begin>\n#include <lights_fragment_end>\n#include <fog_pars_fragment>\n#include <fog_fragment>',
+    };
+    deckMat.onBeforeCompile(mockShader as never, {} as never);
+    expect(mockShader.uniforms.uBeltTime).toBeTruthy();
+    expect(mockShader.fragmentShader).toContain('fwidth(vSwBeltUv)');
+    expect(mockShader.fragmentShader).toContain('swFogStrength');
+
+    // 全局时钟与各向异性钩子。
+    updateConveyorShaderTime(3.25);
+    expect(conveyorShaderTime()).toBeCloseTo(3.25, 6);
+    updateConveyorShaderTime(0);
+    expect(conveyorShaderTime()).toBe(0);
+    setConveyorAnisotropy(12);
+    expect(deckMat.map!.anisotropy).toBe(12);
+    setConveyorAnisotropy(8);
+    renderer.dispose();
   });
 
   it('picks the exact stacked belt via resolveBuilding (same tile, different layers)', () => {
@@ -507,7 +564,19 @@ describe('conveyor rendering batches', () => {
   });
 });
 
-const pbrState = vi.hoisted(() => ({ ready: false }));
+const pbrState = vi.hoisted(() => ({
+  ready: false,
+  listeners: [] as (() => void)[],
+  notifyReady() {
+    this.ready = true;
+    const queued = this.listeners.splice(0);
+    for (const cb of queued) cb();
+  },
+  reset() {
+    this.ready = false;
+    this.listeners.length = 0;
+  },
+}));
 vi.mock('./industrial-materials', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./industrial-materials')>();
   const THREE = await import('three');
@@ -515,10 +584,18 @@ vi.mock('./industrial-materials', async (importOriginal) => {
   return {
     ...actual,
     industrialMaterialsReady: () => pbrState.ready || actual.industrialMaterialsReady(),
-    // 贴图就绪后：结构件返回 PBR 材质（带法线贴图），带面拿到橡胶贴图组。
+    onIndustrialMaterialsReady: (cb: () => void) => {
+      if (pbrState.ready || actual.industrialMaterialsReady()) cb();
+      else pbrState.listeners.push(cb);
+    },
+    // 贴图就绪后：结构件返回带三平面着色器与法线贴图的 PBR 材质，带面拿到橡胶贴图组。
     createPbrMaterial: (family: Parameters<typeof actual.createPbrMaterial>[0], color: string,
-      parameters: Parameters<typeof actual.createPbrMaterial>[2]) =>
-      pbrState.ready ? new THREE.MeshStandardMaterial({ ...parameters, color, normalMap: fake() }) : actual.createPbrMaterial(family, color, parameters),
+      parameters: Parameters<typeof actual.createPbrMaterial>[2]) => {
+      if (!pbrState.ready) return actual.createPbrMaterial(family, color, parameters);
+      const material = new THREE.MeshStandardMaterial({ ...parameters, color, normalMap: fake() });
+      actual.applyTriplanar(material, { albedo: fake(), orm: fake(), normal: fake() }, 1);
+      return material;
+    },
     materialTextures: (family: Parameters<typeof actual.materialTextures>[0]) =>
       pbrState.ready ? { albedo: fake(), orm: fake(), normal: fake() } : actual.materialTextures(family),
   };
@@ -560,7 +637,127 @@ describe('conveyor PBR upgrade (M3)', () => {
       expect(mesh.geometry.getAttribute('tileIndex')).toBeTruthy();
       // 已升级过：再调是幂等的。
       expect(renderer.upgradeMaterials()).toBe(false);
-    } finally { pbrState.ready = false; }
+    } finally { pbrState.reset(); }
     renderer.dispose();
+  });
+
+  it('notifies setOnMaterialsUpgraded after async PBR upgrade and chains AtmosphericFog cleanly on all tiers and structures', () => {
+    pbrState.reset();
+    const renderer = new ConveyorGeometry();
+    const disposedRenderer = new ConveyorGeometry();
+    const ctorNotified = vi.fn();
+    const ctorRenderer = new ConveyorGeometry({ onMaterialsUpgraded: ctorNotified });
+    const fog = new AtmosphericFog('high');
+
+    const upgradedBatches: THREE.MeshStandardMaterial[][] = [];
+    const disposedSpy = vi.fn();
+    disposedRenderer.setOnMaterialsUpgraded(disposedSpy);
+    renderer.setOnMaterialsUpgraded((materials) => {
+      upgradedBatches.push(materials);
+      fog.applyTo(renderer.group);
+      fog.apply(materials);
+    });
+
+    const sampleBelts = [
+      belt('a', 5, 5, 'east', 'west', 'p', 'conveyor_belt_mk1'),
+      belt('b', 6, 5, 'east', 'west', 'p', 'conveyor_belt_mk2'),
+      belt('c', 7, 5, 'east', 'west', 'p', 'conveyor_belt_mk3'),
+    ];
+    renderer.refresh(sampleBelts, 16);
+    ctorRenderer.refresh(sampleBelts, 16);
+    fog.applyTo(renderer.group);
+
+    const preUpgradeDecks = new Map(
+      ([1, 2, 3] as const).map((tier) => [
+        tier,
+        (renderer.group.children.find(c => c.name === `conveyor-deck-mk${tier}`) as THREE.Mesh).material as THREE.MeshStandardMaterial,
+      ]),
+    );
+
+    // 异步贴图到达前已销毁的实例不得在回调中升级或触发通知。
+    disposedRenderer.dispose();
+
+    const makeShader = (withProject = false) => ({
+      uniforms: {} as Record<string, { value: unknown }>,
+      vertexShader: `#include <common>\n#include <uv_vertex>${withProject ? '\n#include <project_vertex>' : ''}\n#include <fog_pars_vertex>\n#include <fog_vertex>`,
+      fragmentShader: '#include <common>\n#include <map_fragment>\n#include <roughnessmap_fragment>\n#include <metalnessmap_fragment>\n#include <normal_fragment_maps>\n#include <emissivemap_fragment>\n#include <lights_physical_fragment>\n#include <shadowmap_pars_fragment>\n#include <lights_fragment_begin>\n#include <lights_fragment_end>\n#include <fog_pars_fragment>\n#include <fog_fragment>',
+    });
+
+    try {
+      pbrState.notifyReady();
+
+      expect(upgradedBatches).toHaveLength(1);
+      expect(upgradedBatches[0]).toHaveLength(6);
+      expect(ctorNotified).toHaveBeenCalledTimes(1);
+      expect(disposedSpy).not.toHaveBeenCalled();
+
+      // 1. 升级后、挂雾前：3 档带面着色器完整保留 lights_physical_fragment / lights_fragment_end / fog_fragment 钩子。
+      for (const tier of [1, 2, 3] as const) {
+        const rawDeck = ctorRenderer.group.children.find(c => c.name === `conveyor-deck-mk${tier}`) as THREE.Mesh;
+        const rawMat = rawDeck.material as THREE.MeshStandardMaterial;
+        const deckOnly = makeShader();
+        rawMat.onBeforeCompile(deckOnly as never, {} as never);
+        expect(deckOnly.fragmentShader).toContain('#include <lights_physical_fragment>');
+        expect(deckOnly.fragmentShader).toContain('#include <lights_fragment_end>');
+        expect(deckOnly.fragmentShader).toContain('#include <fog_fragment>');
+        expect(deckOnly.fragmentShader).toContain('fwidth(vSwBeltUv)');
+      }
+
+      // 2. 回调挂雾后：3 档带面全部完成新 PBR 替换，并链式保留 sw-belt-deck-v2-mk{1,2,3} + sw-atmosphere-fog-v4。
+      for (const tier of [1, 2, 3] as const) {
+        const mesh = renderer.group.children.find(c => c.name === `conveyor-deck-mk${tier}`) as THREE.Mesh;
+        const mat = mesh.material as THREE.MeshStandardMaterial;
+        expect(mat).not.toBe(preUpgradeDecks.get(tier));
+        expect(mat.normalMap).toBeTruthy();
+        expect(mat.roughnessMap).toBeTruthy();
+        expect(mat.userData.swBeltDeck).toBeTruthy();
+        expect(mat.userData.swFog).toBe(fog.uniforms);
+        expect(mat.customProgramCacheKey()).toContain(`sw-belt-deck-v2-mk${tier}`);
+        expect(mat.customProgramCacheKey()).toContain('sw-atmosphere-fog-v4');
+
+        const chained = makeShader();
+        mat.onBeforeCompile(chained as never, {} as never);
+        expect(chained.uniforms.uBeltTime).toBeTruthy();
+        expect(chained.uniforms.uBeltDeltaOffset).toBeTruthy();
+        expect(chained.uniforms.uBeltSpeed).toBeTruthy();
+        expect(chained.uniforms.uBeltTier).toBeTruthy();
+        expect(chained.uniforms.uBeltPrimary).toBeTruthy();
+        expect(chained.uniforms.uBeltSecondary).toBeTruthy();
+        expect(chained.uniforms.swFogColor).toBeTruthy();
+        expect(chained.uniforms.swFogStrength).toBeTruthy();
+        expect(chained.uniforms.swCloudShadowTime).toBeTruthy();
+        expect(chained.fragmentShader).toContain('fwidth(vSwBeltUv)');
+        expect(chained.fragmentShader).toContain('swNormalVar');
+        expect(chained.fragmentShader).toContain('swTotalLuma');
+        expect(chained.fragmentShader).toContain('#include <lights_physical_fragment>');
+        expect(chained.fragmentShader).toContain('#include <lights_fragment_end>');
+        expect(chained.fragmentShader).toContain('swFogStrength');
+        expect(chained.fragmentShader).toContain('swCloudGroundShadow');
+      }
+
+      // 3. 升级后的三平面 PBR 骨架/护栏同样挂载了 AtmosphericFog 且链式保留两套 cache key 与 uniform。
+      const structures = renderer.group.children.filter(c => c instanceof THREE.Mesh && !c.name.startsWith('conveyor-deck')) as THREE.Mesh[];
+      expect(structures.length).toBeGreaterThan(0);
+      for (const mesh of structures) {
+        const mat = mesh.material as THREE.MeshStandardMaterial;
+        expect(mat.userData.triplanar).toBeTruthy();
+        expect(mat.userData.swFog).toBe(fog.uniforms);
+        expect(mat.customProgramCacheKey()).toContain('industrial-triplanar');
+        expect(mat.customProgramCacheKey()).toContain('sw-atmosphere-fog-v4');
+
+        const chained = makeShader(true);
+        mat.onBeforeCompile(chained as never, {} as never);
+        expect(chained.uniforms.uTriAlbedo).toBeTruthy();
+        expect(chained.uniforms.swFogStrength).toBeTruthy();
+        expect(chained.fragmentShader).toContain('triplanarSample');
+        expect(chained.fragmentShader).toContain('swNormalVar');
+        expect(chained.fragmentShader).toContain('swTotalLuma');
+        expect(chained.fragmentShader).toContain('swFogStrength');
+      }
+    } finally {
+      pbrState.reset();
+      renderer.dispose();
+      ctorRenderer.dispose();
+    }
   });
 });

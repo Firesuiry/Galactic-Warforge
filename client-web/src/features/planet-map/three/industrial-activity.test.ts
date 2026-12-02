@@ -2,7 +2,17 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import type { Building } from '@shared/types';
 import type { PlanetThreeData } from '../planet-three-scene';
-import { collectActivity, itemColor, IndustrialActivity, BELT_CARGO_CELL, BELT_CARGO_MAX_PER_STACK } from './industrial-activity';
+import {
+  collectActivity,
+  itemColor,
+  IndustrialActivity,
+  BELT_CARGO_CELL,
+  BELT_CARGO_MAX_PER_STACK,
+  CARGO_ARCHETYPES,
+  CARGO_TOTAL_LIMIT,
+  classifyCargoArchetype,
+  type CargoArchetype,
+} from './industrial-activity';
 import { conveyorPaths, BELT_BASE_LIFT, BELT_DECK_TOP, type ConveyorPath } from './conveyor-geometry';
 import { BELT_LEVEL_HEIGHT, beltVisualSpeed } from '../logistics-tier';
 import { getItemColorValue } from '../item-colors';
@@ -37,11 +47,11 @@ function sorter(x: number, y: number, rotation = '90'): Building {
     sorter: { cycle_ticks: 6, range: 1, filter: { mode: 'allow', items: [] } }, runtime: { state: 'running' },
   } as unknown as Building;
 }
-function scene(buildings: Building[]) {
+function scene(buildings: Building[], archetype: CargoArchetype = 'ore') {
   const data = fixture();
   data.planet.buildings = Object.fromEntries(buildings.map(building => [building.id, building]));
   const world = new THREE.Group(), activity = new IndustrialActivity(world);
-  return { data, world, activity, cargo: () => world.children[0].children[0] as THREE.InstancedMesh };
+  return { data, world, activity, cargo: (kind: CargoArchetype = archetype) => activity.getCargoMesh(kind) };
 }
 /** 从实例矩阵位置反推带上的行程 u（sampling 最近点；物品中心恰好在 path.point(u) 的正上方）。 */
 function locate(path: ConveyorPath, position: THREE.Vector3, size: number): number {
@@ -167,46 +177,54 @@ describe('authoritative industrial activity', () => {
     expect(collectActivity(data).some(source => source.kind === 'mining')).toBe(false);
   });
 
-  it('freezes cargo on pause and immediately removes stopped production effects', () => {
+  it('freezes cargo on pause and renders zero legacy floating THREE.Points dot clouds', () => {
     const data = fixture(); data.planet.buildings!.b = factory();
     const world = new THREE.Group(); const activity = new IndustrialActivity(world);
     activity.update(data); activity.animate(.1, 0);
-    const cargo = world.children[0].children[0] as THREE.InstancedMesh;
-    const particles = world.children[0].children[1] as THREE.Points;
-    const previous = cargo.instanceMatrix.array.slice(0, 16);
+    // 旧版建筑上方模糊光点云（THREE.Points）已彻底移除，仅保留 7 类 3D 货物原型 InstancedMesh。
+    expect(world.children[0].children.some(child => child instanceof THREE.Points)).toBe(false);
+    expect(world.children[0].children).toHaveLength(CARGO_ARCHETYPES.length);
+    const oreMesh = activity.getCargoMesh('ore');
+    const previous = oreMesh.instanceMatrix.array.slice(0, 16);
     activity.animate(.5, 20, { paused: true });
-    expect(cargo.instanceMatrix.array.slice(0, 16)).toEqual(previous);
+    expect(oreMesh.instanceMatrix.array.slice(0, 16)).toEqual(previous);
     data.planet.buildings!.b.runtime.state = 'idle';
     activity.update(data); activity.animate(.1, 21);
-    expect(particles.geometry.drawRange.count).toBe(0);
-    // 一堆 12 件画 BELT_CARGO_MAX_PER_STACK 个小方块（不是一件一个满格大方块）。
-    expect(cargo.count).toBe(BELT_CARGO_MAX_PER_STACK);
+    // 一堆 12 件画 BELT_CARGO_MAX_PER_STACK 个小物件（不是一件一个满格大方块）。
+    expect(oreMesh.count).toBe(BELT_CARGO_MAX_PER_STACK);
+    expect(activity.totalCargoCount()).toBe(BELT_CARGO_MAX_PER_STACK);
     activity.destroy(); expect(world.children).toHaveLength(0);
   });
 
-  it('draws one small cube per item up to the cap, each BELT_CARGO_CELL wide', () => {
+  it('draws one small cargo silhouette per item up to the cap, each BELT_CARGO_CELL wide', () => {
     const data = fixture(); const building = factory();
     building.conveyor!.buffer = [{ item_id: 'iron_ore', quantity: 2 }, { item_id: 'gear', quantity: 9 }];
     data.planet.buildings!.b = building;
     const world = new THREE.Group(); const activity = new IndustrialActivity(world);
     activity.update(data); activity.animate(.1, 0);
-    const cargo = world.children[0].children[0] as THREE.InstancedMesh;
-    // 2 件 → 2 个，9 件（超上限）→ BELT_CARGO_MAX_PER_STACK 个。
-    expect(cargo.count).toBe(2 + BELT_CARGO_MAX_PER_STACK);
+    const ore = activity.getCargoMesh('ore');
+    const gear = activity.getCargoMesh('gear');
+    // 2 件矿石 → 2 个 ore，9 件齿轮（超上限）→ BELT_CARGO_MAX_PER_STACK 个 gear。
+    expect(ore.count).toBe(2);
+    expect(gear.count).toBe(BELT_CARGO_MAX_PER_STACK);
+    expect(activity.totalCargoCount()).toBe(2 + BELT_CARGO_MAX_PER_STACK);
+    // 未使用的原型桶自动隐藏（0 draw call）。
+    expect(activity.getCargoMesh('matrix').visible).toBe(false);
     const size = surfaceTileSize(100, 4);
     const scale = new THREE.Vector3();
-    for (let i = 0; i < cargo.count; i++) {
-      const matrix = new THREE.Matrix4().fromArray(cargo.instanceMatrix.array, i * 16);
-      matrix.decompose(new THREE.Vector3(), new THREE.Quaternion(), scale);
-      // 方块边长 = 0.24 cell：远小于 0.47 cell 的带面宽，一格内密排 4 个。
-      // instanceMatrix 是 Float32，比较放到 1e-5 的相对精度即可。
-      expect(scale.x).toBeCloseTo(size * BELT_CARGO_CELL, 5);
-      expect(scale.x).toBeLessThan(size * .47);
+    for (const mesh of [ore, gear]) {
+      for (let i = 0; i < mesh.count; i++) {
+        const matrix = new THREE.Matrix4().fromArray(mesh.instanceMatrix.array, i * 16);
+        matrix.decompose(new THREE.Vector3(), new THREE.Quaternion(), scale);
+        // 基准尺度 = 0.24 cell：远小于 0.47 cell 的带面宽，一格内密排 4 个。
+        expect(scale.x).toBeCloseTo(size * BELT_CARGO_CELL, 5);
+        expect(scale.x).toBeLessThan(size * .47);
+      }
     }
     activity.destroy();
   });
 
-  it('writes each belt cube the item colour in sRGB, and keeps the cargo material non-metallic', () => {
+  it('writes each belt cargo the item colour in sRGB, and keeps every archetype material non-metallic', () => {
     const data = fixture(); const building = factory();
     // 目录只按大类给色（矿石同色、材料同色），带上必须用 item-colors 的逐物品色。
     data.catalog!.items = [
@@ -216,21 +234,86 @@ describe('authoritative industrial activity', () => {
     data.planet.buildings!.b = building;
     const world = new THREE.Group(); const activity = new IndustrialActivity(world);
     activity.update(data); activity.animate(.1, 0);
-    const cargo = world.children[0].children[0] as THREE.InstancedMesh;
-    const material = cargo.material as THREE.MeshStandardMaterial;
-    // 金属度过高时实例色几乎全部来自环境反射，浅色物品（铁块/石材）会被压成同一种白。
-    expect(material.metalness).toBeLessThanOrEqual(.1);
-    const read = (index: number) => {
-      const c = new THREE.Color(); cargo.getColorAt(index, c);
+    for (const mesh of activity.getCargoMeshes()) {
+      const material = mesh.material as THREE.MeshStandardMaterial;
+      // 金属度过高时实例色几乎全部来自环境反射，浅色物品（铁块/石材）会被压成同一种白。
+      expect(material.metalness).toBeLessThanOrEqual(.1);
+    }
+    const read = (mesh: THREE.InstancedMesh, index: number) => {
+      const c = new THREE.Color(); mesh.getColorAt(index, c);
       return c.getHexString();
     };
-    // 实例色必须与 item-colors 的 hex 同色（sRGB → 线性只做一次转换，不能两次或零次）。
-    // 期望值取自配色表本身（而不是把 hex 抄在这里）：换色时测试跟着走，
-    // 真正断言的是「目录色被忽略、走的是 item-colors、且只转了一次 sRGB」。
-    expect(read(0)).toBe(itemColor(getItemColorValue('iron_ingot', '#74c0fc')).getHexString());
-    expect(read(1)).toBe(itemColor(getItemColorValue('copper_ingot', '#74c0fc')).getHexString());
-    expect(read(2)).toBe(itemColor(getItemColorValue('gear', '#74c0fc')).getHexString());
-    expect(new Set([read(0), read(1), read(2)]).size).toBe(3);
+    const ingotMesh = activity.getCargoMesh('ingot');
+    const gearMesh = activity.getCargoMesh('gear');
+    expect(ingotMesh.count).toBe(2);
+    expect(gearMesh.count).toBe(1);
+    expect(read(ingotMesh, 0)).toBe(itemColor(getItemColorValue('iron_ingot', '#74c0fc')).getHexString());
+    expect(read(ingotMesh, 1)).toBe(itemColor(getItemColorValue('copper_ingot', '#74c0fc')).getHexString());
+    expect(read(gearMesh, 0)).toBe(itemColor(getItemColorValue('gear', '#74c0fc')).getHexString());
+    expect(new Set([read(ingotMesh, 0), read(ingotMesh, 1), read(gearMesh, 0)]).size).toBe(3);
+    activity.destroy();
+  });
+
+  it('classifies items into 7 distinct low-poly 3D archetypes grounded cleanly at y = -0.5', () => {
+    const samples: [string, CargoArchetype][] = [
+      ['iron_ingot', 'ingot'],
+      ['copper_ingot', 'ingot'],
+      ['steel', 'ingot'],
+      ['energetic_graphite', 'ingot'],
+      ['magnetic_coil', 'coil'],
+      ['super_magnetic_ring', 'coil'],
+      ['magnet', 'coil'],
+      ['circuit_board', 'circuit'],
+      ['processor', 'circuit'],
+      ['microcrystalline_component', 'circuit'],
+      ['gear', 'gear'],
+      ['electromagnetic_turbine', 'gear'],
+      ['electromagnetic_matrix', 'matrix'],
+      ['universe_matrix', 'matrix'],
+      ['hydrogen', 'canister'],
+      ['deuterium_fuel_rod', 'canister'],
+      ['refined_oil', 'canister'],
+      ['iron_ore', 'ore'],
+      ['silicon_ore', 'ore'],
+      ['titanium_ore', 'ore'],
+      ['coal', 'ore'],
+    ];
+    for (const [id, expected] of samples) {
+      expect(classifyCargoArchetype(id), id).toBe(expected);
+    }
+    const world = new THREE.Group();
+    const activity = new IndustrialActivity(world);
+    const vertexCounts = new Set<number>();
+    for (const archetype of CARGO_ARCHETYPES) {
+      const mesh = activity.getCargoMesh(archetype);
+      const pos = mesh.geometry.getAttribute('position');
+      vertexCounts.add(pos.count);
+      let minY = Infinity;
+      for (let i = 0; i < pos.count; i++) minY = Math.min(minY, pos.getY(i));
+      // 所有 7 类 3D 原型底面均严格落在 y = -0.5（±0.02），确保齐平坐在带面顶不穿模。
+      expect(minY, archetype).toBeGreaterThanOrEqual(-0.52);
+      expect(minY, archetype).toBeLessThanOrEqual(-0.48);
+    }
+    // 7 类轮廓拥有各自独立的几何拓扑。
+    expect(vertexCounts.size).toBeGreaterThanOrEqual(6);
+    activity.destroy();
+  });
+
+  it('scales cleanly beyond 4096 cargo instances up to 12,288+ megafactory capacity', () => {
+    expect(CARGO_TOTAL_LIMIT).toBeGreaterThanOrEqual(12288);
+    const data = fixture();
+    // 1,200 格单类铁锭传送带 × 每格 4 件 = 4,800 实例（超过旧版 4096 总上限且触发单桶自动扩容）。
+    const buildings: Record<string, Building> = {};
+    for (let i = 0; i < 1200; i++) {
+      buildings[`b${i}`] = belt(`b${i}`, i % 4, Math.floor(i / 4) % 4, 'east', 'west', [{ item_id: 'iron_ingot', quantity: 4 }]);
+    }
+    data.planet.buildings = buildings;
+    const world = new THREE.Group();
+    const activity = new IndustrialActivity(world);
+    activity.update(data);
+    activity.animate(.1, 0);
+    expect(activity.getCargoMesh('ingot').count).toBe(4800);
+    expect(activity.totalCargoCount()).toBe(4800);
     activity.destroy();
   });
 });

@@ -131,4 +131,22 @@ describe('AAA atmosphere upgrades (grounded IBL, space sun, biome presets)', () 
     expect(shell.mesh.children).toHaveLength(2);
     shell.dispose();
   });
+
+  it('keeps rich daylight through megafactory panorama altitude [40, 75] transition', () => {
+    const dome = new SkyDome('high');
+    dome.setAltitude(7.7);
+    expect(dome.uniforms.atmosphere.value).toBe(1);
+    dome.setAltitude(40);
+    expect(dome.uniforms.atmosphere.value).toBe(1);
+    dome.setAltitude(42);
+    expect(dome.uniforms.atmosphere.value).toBeGreaterThan(0.98);
+    dome.setAltitude(60);
+    expect(dome.uniforms.atmosphere.value).toBeGreaterThan(0.32);
+    expect(dome.uniforms.atmosphere.value).toBeLessThan(0.46);
+    dome.setAltitude(75);
+    expect(dome.uniforms.atmosphere.value).toBe(0);
+    dome.setAltitude(300);
+    expect(dome.uniforms.atmosphere.value).toBe(0);
+    dome.dispose();
+  });
 });

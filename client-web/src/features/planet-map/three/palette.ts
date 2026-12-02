@@ -72,8 +72,26 @@ export const STATUS_LIGHT = {
 
 /** 地表/环境常量（光照分支也会引用，这里只记录与工业资产共用的部分）。 */
 export const ENVIRONMENT = {
-  sun: '#ffe2bd',
+  sun: '#ffd9a8',
+  sunIce: '#eef6ff',
   sky: '#9cc7ff',
+  rim: '#8ec2ff',
+  rimIce: '#a8d8ff',
+} as const;
+
+/**
+ * 黄金时刻建筑级主光 / 轮廓光几何（相对地表焦点 `(0, 0, RADIUS)`）：
+ * - 主光 `offset = [-146, 118, 104]`：仰角 `atan2(104, hypot(146, 118)) ≈ 29.0°`，
+ *   建筑投射约 `1.80×` 自身高度的修长斜角阴影，侧逆 51° 方位角切开主总线与厂房沟壑，
+ *   同时避开低仰角斜视镜面反射正冲相机的炫光陷阱；
+ * - 轮廓光 `rimOffset = [155, -110, 52]`：背向主光、低掠角 `~15.3°` 冷钢蓝补边。
+ */
+export const SUN_RIG = {
+  offset: [-146, 118, 104] as readonly [number, number, number],
+  rimOffset: [155, -110, 52] as readonly [number, number, number],
+  sunIntensity: 4.25,
+  rimIntensity: 0.82,
+  hemiIntensity: 0.42,
 } as const;
 
 /** 铜/黄铜小件（管线接头、铜环）：保留金属高光，但比旧值暗一档，避免近景读成 LED。 */
@@ -136,14 +154,18 @@ export const UNIT_PAINT = {
 /**
  * 统一 HDR 自发光强度档位（配合 ACESFilmic 曝光 0.92 + UnrealBloomPass threshold 1.2）：
  * - `subtle`：低于 Bloom 阈值（警示条、带面箭头、玻璃微光、矿石微闪），保持锐利不发糊；
+ * - `beacon`：高密度微光信标（400+ 状态灯针脚、电力弧线导管），点状锐亮不糊成一片；
  * - `indicator`：刚好跨过阈值（状态灯、信标、通电饰条、矿脉发光），紧致柔光不溢出；
- * - `core`：主发光焦点（熔炉、矩阵研究站、机甲目镜/核心、能量导管、护盾），鲜明科幻辉光；
- * - `weapon` / `weaponPeak`：战斗爆发（激光/等离子束、枪口焰、冲击波、激光焊缝）。
+ * - `machinery`：工业主力自发光（熔炉炉窗、运行制造台焊光、发光能量/矩阵货物）；
+ * - `core`：天际线英雄焦点（矩阵研究站尖塔、星际物流塔冠、机甲核心、能量导管、护盾）；
+ * - `weapon` / `weaponPeak`：战斗爆发与瞬间焊花（激光/等离子束、枪口焰、冲击波、激光焊缝）。
  * 纯青/纯蓝/品红（Rec.709 亮度权重较低）建议乘以 `coolLuminanceBoost` 或加入亮白内核。
  */
 export const EMISSIVE_TIERS = {
   subtle: 0.40,
+  beacon: 1.45,
   indicator: 1.65,
+  machinery: 2.35,
   core: 3.40,
   weapon: 6.50,
   weaponPeak: 8.50,
@@ -157,8 +179,14 @@ export const LIGHTING_CALIBRATION = {
   exposure: 0.92,
   bloomThreshold: 1.2,
   bloomSmoothWidth: 0.24,
-  bloomStrength: 0.46,
-  bloomRadius: 0.46,
+  /** 近景英雄特写 Bloom 强度与半径（柔润电影光晕）。 */
+  bloomStrength: 0.44,
+  bloomRadius: 0.42,
+  /** 宽景大规模工厂高空收敛目标（400+ 发光建筑保持宝石般锐利，绝不晕成奶白雾）。 */
+  bloomStrengthWide: 0.34,
+  bloomRadiusWide: 0.26,
+  /** 5 级 Bloom Mip 权重：压低 1/16 与 1/32 粗级权重，防止全屏海量发光体叠加发糊。 */
+  bloomMipFactors: [1.0, 0.80, 0.54, 0.28, 0.12] as readonly [number, number, number, number, number],
   /** 非自发光受光地表/装甲的线性亮度上限：确保不会误触发 Bloom。 */
   maxDiffuseLinear: 1.05,
   /** 接地 PMREM IBL 强度（含真实暗地表下半球反射，金属高光清晰且不染蓝阴影）。 */

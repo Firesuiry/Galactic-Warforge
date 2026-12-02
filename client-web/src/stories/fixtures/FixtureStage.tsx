@@ -25,6 +25,8 @@ export type CameraView = {
   zoom: number;
   /** 绝对相机高度（覆盖 zoom；中空 / 远景机位用）。 */
   altitude?: number;
+  /** 绕视线轴旋转角（弧度），在 `focus()` 之后调用以对准主总线/地平线轴向。 */
+  rotate?: number;
   /**
    * 特效试验场相位（`?vfxPhase=`）：场景就绪后在固定位置注入合成特效并定格。
    * 仅夹具使用；见 `three/vfx/fixture-hooks.ts`。
@@ -34,11 +36,17 @@ export type CameraView = {
 
 type ThreeTestScene = {
   focus(tile: { x: number; y: number }, close?: boolean): void;
+  rotateView?(radians: number): void;
   setTilt(value: number): void;
   zoom(factor: number): void;
   setAltitude(altitude: number): void;
   getCenterTile(): { x: number; y: number } | null;
   vfxPhase?(phase: string, seconds?: number): number | Promise<number>;
+};
+
+type FixtureWindow = Window & {
+  __planetThree?: ThreeTestScene;
+  __fixtureReady?: boolean;
 };
 
 /**
@@ -65,15 +73,17 @@ export function FixtureStage({ fixture, view }: { fixture: Fixture; view: Camera
       playerKey: 'key_player_1',
     });
     // 冻结动画（带面滚动 / 分拣器摆动 / 水面流光）：与截图测试的 ?freeze=1 同口径。
+    // 传 `?live=1` 时显式退出冻结，用于动态流水线多帧对比与大厂实时帧率采集。
     // 必须在 3D 场景构造**之前**写进 URL——`PlanetThreeScene` 在构造函数里读一次
     // `location.search`（private frozen 字段），挂载后再改 URL 不会生效。
-    // 本组件在首次渲染的 layout effect 里设置，子组件的 effect（建场景）更晚执行。
+    (window as FixtureWindow).__fixtureReady = false;
     const url = new URL(window.location.href);
-    if (!url.searchParams.has('freeze')) {
+    if (!url.searchParams.has('freeze') && !url.searchParams.has('live')) {
       url.searchParams.set('freeze', '1');
       window.history.replaceState(null, '', url);
     }
     return () => {
+      (window as FixtureWindow).__fixtureReady = false;
       resetPlanetViewStore();
       resetSessionStore();
     };
@@ -84,12 +94,14 @@ export function FixtureStage({ fixture, view }: { fixture: Fixture; view: Camera
     let timer = 0;
     let attempts = 0;
     let injected = false;
+    (window as FixtureWindow).__fixtureReady = false;
     const apply = () => {
       if (cancelled) return;
-      const scene = (window as unknown as { __planetThree?: ThreeTestScene }).__planetThree;
+      const scene = (window as FixtureWindow).__planetThree;
       const center = scene?.getCenterTile();
       if (scene && center) {
         scene.focus(view.focus, true);
+        if (view.rotate) scene.rotateView?.(view.rotate);
         scene.setTilt(view.tilt);
         if (view.altitude != null) scene.setAltitude(view.altitude);
         else if (view.zoom !== 1) scene.zoom(view.zoom);
@@ -100,7 +112,11 @@ export function FixtureStage({ fixture, view }: { fixture: Fixture; view: Camera
           // 机位落位后注入特效试验场相位（只做一次；scene 内部按固定相位定格）。
           if (view.vfxPhase && !injected) {
             injected = true;
-            scene.vfxPhase?.(view.vfxPhase);
+            Promise.resolve(scene.vfxPhase?.(view.vfxPhase)).finally(() => {
+              if (!cancelled) (window as FixtureWindow).__fixtureReady = true;
+            });
+          } else {
+            (window as FixtureWindow).__fixtureReady = true;
           }
           return;
         }
@@ -111,6 +127,7 @@ export function FixtureStage({ fixture, view }: { fixture: Fixture; view: Camera
     apply();
     return () => {
       cancelled = true;
+      (window as FixtureWindow).__fixtureReady = false;
       window.clearTimeout(timer);
     };
   }, [view]);

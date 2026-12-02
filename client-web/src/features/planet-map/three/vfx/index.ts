@@ -1,15 +1,15 @@
 /**
- * 3A 画质 vfx 层总入口：把粒子、战斗视觉、工业氛围、施工全息、选中反馈、
- * 镜头震动组合成一个场景可调用的模块。
+ * 3A 画质 vfx 层总入口：把粒子、战斗视觉、工业氛围、垂链高压电网、巡航物流无人机、
+ * 施工全息、选中反馈、镜头震动组合成一个场景可调用的模块。
  *
  * 场景侧的接入面（只在这里，不散落）：
  * - 构造：`new VfxLayer(world, { radius, scale, quality, frozen, reducedMotion })`
- * - 数据：`setActivity(sources)`（权威活动源）、`setConstruction(tasks)`（施工任务）
- * - 事件：`combatEvent(event, resolve)`（战斗事件总线）
- * - 每帧：`update(dt, time, cameraHeight)`；渲染前后 `shake.apply(camera)` / restore
+ * - 数据：`setActivity(sources)`、`syncPowerGrid(links, faceSize)`、`syncLogisticsHubs(hubs, faceSize)`、`syncConstruction(tasks)`
+ * - 事件：`combatEvent(event, resolve)`、`emitSorterFlashes(flashes, count, focusNormal, altitude)`
+ * - 每帧：`update(dt, cameraHeight, faceSize, focusNormal?)`（帧末自动合并粒子 GPU 上传）
  * - 销毁：`dispose()`
  *
- * 冻结（`?freeze=1`）下时间固定为 `FROZEN_TIME`，所有粒子/扫描线/虚线停在固定相位。
+ * 冻结（`?freeze=1`）下时间固定为 `FROZEN_TIME`，所有粒子/脉冲/无人机/扫描线停在固定相位。
  */
 
 import * as THREE from 'three';
@@ -21,17 +21,32 @@ import { collectActivity, type ActivitySource } from '../industrial-activity';
 import type { PlanetThreeData } from '../../planet-three-scene';
 import { getBuildingFootprint } from '../../model';
 import { VFX_QUALITY, type VfxQualitySettings } from './common';
-import { ParticleSystem } from './particles';
+import { PARTICLE_STYLES, ParticleSystem } from './particles';
 import { CombatVfx } from './combat-vfx';
 import { combatVfxFromEvent, type CombatPointLike } from './combat-vfx-specs';
 import { IndustryEmitters, registerBuildingType } from './emitters';
 import { ConstructionFlash, ConstructionHolo, HoloMaterials, type HoloTask } from './construction-holo';
 import { SelectionOverlay, type SelectionItem } from './selection';
-import { SupplyAuraLayer, supplyAurasFrom, type SupplyAuraItem } from './supply-aura';
+import { SupplyAuraLayer, type SupplyAuraItem } from './supply-aura';
+import {
+  InstancedLogisticsUnits,
+  LogisticsDroneSwarm,
+  PowerGridCatenary,
+  type AuthoritativeLogisticsUnitInput,
+  type LogisticsHubNode,
+  type PowerGridLinkInput,
+} from './factory-vfx';
 import { ensureAtlas } from './atlas';
 
 /** 冻结下的固定时间（秒）：所有动画停在这个相位。 */
 export const FROZEN_TIME = 1.35;
+
+/** 分拣器电磁夹抓放瞬间微闪输入（兼容数组元组或 THREE.Vector3，零分配消费）。 */
+export interface SorterFlashInput {
+  position: readonly [number, number, number] | THREE.Vector3;
+  normal: readonly [number, number, number] | THREE.Vector3;
+  tier?: 1 | 2 | 3;
+}
 
 export interface VfxLayerOptions {
   radius: number;
@@ -49,6 +64,16 @@ export interface VfxLayerOptions {
   shakeEnabled?: () => boolean;
 }
 
+const _flashPos = new THREE.Vector3();
+const _flashNorm = new THREE.Vector3();
+const _flashVel = new THREE.Vector3();
+
+const SORTER_TIER_TINTS: Record<1 | 2 | 3, [number, number, number]> = {
+  1: [1.0, 0.78, 0.36], // Mk.I 暖琥珀
+  2: [0.38, 0.94, 1.0], // Mk.II 工业青
+  3: [0.64, 0.80, 1.0], // Mk.III 钴蓝金白
+};
+
 export class VfxLayer {
   readonly particles: ParticleSystem;
   readonly combat: CombatVfx;
@@ -58,12 +83,18 @@ export class VfxLayer {
   readonly construction: ConstructionHolo;
   readonly selection: SelectionOverlay;
   readonly auras: SupplyAuraLayer;
+  readonly powerGrid: PowerGridCatenary;
+  readonly drones: LogisticsDroneSwarm;
+  readonly logisticsUnits: InstancedLogisticsUnits;
   private readonly emitters: IndustryEmitters;
   private readonly settings: VfxQualitySettings;
+  private readonly radius: number;
+  private readonly scale: () => number;
   private readonly frozen: boolean;
   private readonly reducedMotion: boolean;
   private sources: ActivitySource[] = [];
   private time = 0;
+  private flashSeed = 1;
   /** 冻结相位（夹具可覆盖；每帧 update 都用它，避免被 animate 循环重置）。 */
   private frozenPhase = FROZEN_TIME;
   /** 上一帧的相机高度（夹具推进短命对象时沿用，避免淡出距离跳变）。 */
@@ -71,6 +102,8 @@ export class VfxLayer {
 
   constructor(parent: THREE.Object3D, options: VfxLayerOptions) {
     this.settings = VFX_QUALITY[options.quality];
+    this.radius = options.radius;
+    this.scale = options.scale;
     this.frozen = options.frozen;
     this.reducedMotion = options.reducedMotion;
     ensureAtlas();
@@ -83,6 +116,9 @@ export class VfxLayer {
     this.selection = new SelectionOverlay(parent, options.radius, options.scale);
     this.auras = new SupplyAuraLayer(options.radius);
     parent.add(this.auras.group);
+    this.powerGrid = new PowerGridCatenary(parent, options.radius, options.scale, options.normalOf);
+    this.drones = new LogisticsDroneSwarm(parent, options.radius, options.scale, this.settings.maxDrones, options.normalOf);
+    this.logisticsUnits = new InstancedLogisticsUnits(parent, options.radius, options.scale);
   }
 
   /** 补给光环（运行/停机语义不变，画法换成细虚线 + 极淡渐变）。 */
@@ -98,6 +134,94 @@ export class VfxLayer {
   /** 施工全息（目标模型 + 按进度溶解）。 */
   syncConstruction(tasks: readonly HoloTask[], faceSize: number): void {
     this.construction.sync(tasks, faceSize);
+  }
+
+  /** 批量高压垂链电网（替代旧 150–300+ 条 `THREE.Line`）。 */
+  syncPowerGrid(links: readonly PowerGridLinkInput[], faceSize: number): void {
+    this.powerGrid.sync(links, faceSize);
+  }
+
+  /** 电力图层可见性联动。 */
+  setPowerGridVisible(visible: boolean): void {
+    this.powerGrid.setVisible(visible);
+  }
+
+  /** 巡航物流无人机群枢纽同步（≥2 座活跃枢纽时自动起飞高空航廊）。 */
+  syncLogisticsHubs(hubs: readonly LogisticsHubNode[], faceSize: number): void {
+    this.drones.syncHubs(hubs, faceSize);
+  }
+
+  /** 同步权威运行态物流载具（运输无人机 / 运输船 / 配送小机，≤5 次 InstancedMesh 绘制调用）。 */
+  syncLogisticsUnits(units: readonly AuthoritativeLogisticsUnitInput[]): void {
+    this.logisticsUnits.sync(units, this.frozen || this.reducedMotion);
+  }
+
+  /** 当前是否存在由 `LogisticsDroneSwarm` 驱动的高空巡航航廊。 */
+  hasActiveLogisticsSwarm(): boolean {
+    return this.drones.stats().routes > 0;
+  }
+
+  /** 物流图层可见性联动（同时控制高空航廊无人机群与权威物流载具实例）。 */
+  setLogisticsDronesVisible(visible: boolean): void {
+    this.drones.setVisible(visible);
+    this.logisticsUnits.setVisible(visible);
+  }
+
+  /** 同步行星风向与烟柱漂移速率（与 `clouds.ts` 的 `PLANETARY_WIND` 一致）。 */
+  setWind(direction: readonly [number, number, number], speedTilesPerSec: number): void {
+    this.particles.setWind(direction, speedTilesPerSec);
+  }
+
+  /**
+   * 消费来自 `SorterRigs` 的分拣器抓放脉冲，发射紧致电磁夹微闪（带距离 LOD 限流）。
+   * 冻结或减弱动效下不发射（保持时间纯函数确定性）。
+   */
+  emitSorterFlashes(
+    flashes: readonly SorterFlashInput[],
+    count = flashes.length,
+    focusNormal?: THREE.Vector3,
+    altitude = this.lastCameraHeight,
+  ): number {
+    if (this.frozen || this.reducedMotion || !this.settings.industry || count <= 0) return 0;
+    const tileSize = Math.max(1e-4, this.scale());
+    // 高空全景下分拣器微闪小于半像素，自动静默省预算。
+    if (altitude > tileSize * 46) return 0;
+    const maxAngle = Math.min(0.65, (altitude / this.radius) * 1.9 + 0.08);
+    const minDot = Math.cos(maxAngle);
+    const maxPerFrame = Math.min(count, 24);
+    let emitted = 0;
+
+    for (let i = 0; i < count && emitted < maxPerFrame; i++) {
+      const flash = flashes[i];
+      if (!flash) continue;
+      if (Array.isArray(flash.position)) {
+        _flashPos.set(flash.position[0], flash.position[1], flash.position[2]);
+      } else {
+        _flashPos.copy(flash.position as THREE.Vector3);
+      }
+      if (Array.isArray(flash.normal)) {
+        _flashNorm.set(flash.normal[0], flash.normal[1], flash.normal[2]).normalize();
+      } else {
+        _flashNorm.copy(flash.normal as THREE.Vector3).normalize();
+      }
+      if (focusNormal && _flashNorm.dot(focusNormal) < minDot) continue;
+
+      const tier: 1 | 2 | 3 = flash.tier === 3 ? 3 : flash.tier === 2 ? 2 : 1;
+      _flashVel.copy(_flashNorm).multiplyScalar(0.95);
+      const written = this.particles.emit(PARTICLE_STYLES.clamp, {
+        position: _flashPos,
+        normal: _flashNorm,
+        velocity: _flashVel,
+        count: 2,
+        life: 0.22,
+        scale: 0.9,
+        spread: 0.55,
+        seed: (this.flashSeed = (this.flashSeed + 1013) | 0),
+        tint: SORTER_TIER_TINTS[tier],
+      });
+      if (written > 0) emitted += 1;
+    }
+    return emitted;
   }
 
   get qualitySettings(): VfxQualitySettings { return this.settings; }
@@ -149,15 +273,13 @@ export class VfxLayer {
     this.combat.setCamera(camera);
   }
 
-  /** 每帧推进（`dt` 秒；冻结时内部固定时间）。 */
-  update(dt: number, cameraHeight: number, faceSize: number): void {
+  /** 每帧推进（`dt` 秒；冻结时内部固定时间；帧末合并提交粒子 GPU 缓冲）。 */
+  update(dt: number, cameraHeight: number, faceSize: number, focusNormal?: THREE.Vector3): void {
     if (this.frozen) {
       this.time = this.frozenPhase;
     } else if (!this.reducedMotion) {
       this.time += Math.max(0, dt);
     }
-    // 冻结下**不推进**曳光/焦痕/冲击波/点光源的寿命：画面必须停在固定相位（硬约束 §2.3）。
-    // 夹具按相位注入时先显式 `update(AGE)` 推进到目标相位，之后每帧 dt=0 保持不变。
     this.lastCameraHeight = cameraHeight;
     this.combat.update(this.frozen ? 0 : dt, this.time, cameraHeight);
     this.shake.update(dt);
@@ -165,7 +287,13 @@ export class VfxLayer {
     this.constructionFlash.update(this.frozen ? 0 : dt);
     this.selection.animate(this.time, this.frozen);
     this.auras.animate(this.time, this.frozen);
-    this.emitters.update(this.sources, dt, this.time, faceSize, this.frozen);
+    this.powerGrid.update(this.time);
+    this.drones.update(this.time);
+    this.logisticsUnits.update(this.frozen ? 0 : dt, this.time, this.frozen || this.reducedMotion);
+    const lod = focusNormal ? { focusNormal, altitude: cameraHeight } : undefined;
+    this.emitters.update(this.sources, dt, this.time, faceSize, this.frozen, lod);
+    // 帧末合并上传：把本帧所有战斗/工业/分拣火花写入合并为至多 1 次 BufferAttribute needsUpdate。
+    this.particles.flush();
   }
 
   /**
@@ -175,11 +303,12 @@ export class VfxLayer {
    */
   advanceTimed(dt: number): void {
     this.combat.update(Math.max(0, dt), this.time, this.lastCameraHeight);
+    this.particles.flush();
   }
 
   /**
    * 夹具定格：把 VFX 时钟拨到指定相位（冻结截图用；真机不调用）。
-   * 粒子/曳光/冲击波都按 `uTime` 解析求值，拨时钟后立刻处于该相位。
+   * 粒子/曳光/冲击波/电网脉冲/无人机都按 `uTime` 解析求值，拨时钟后立刻处于该相位。
    */
   setFrozenPhase(seconds: number): void {
     this.frozenPhase = seconds;
@@ -187,15 +316,34 @@ export class VfxLayer {
     this.particles.setTime(seconds);
     this.combat.setTime(seconds);
     this.holo.setTime(seconds);
+    this.powerGrid.update(seconds);
+    this.drones.update(seconds);
+    this.logisticsUnits.update(0, seconds, true);
   }
-
 
   /** 当前时间（秒，冻结下固定）。 */
   get currentTime(): number { return this.time; }
 
-  /** 诊断：粒子/战斗对象计数。 */
+  /** 诊断：粒子 / 战斗 / 电网 / 巡航无人机 / 权威物流载具完整遥测。 */
   stats() {
-    return { time: this.time, particles: this.particles.counts(), combat: this.combat.counts(), emitters: this.emitters.activeEmitters, sources: this.sources.length, debug: this.particles.debugInfo() };
+    const power = this.powerGrid.stats();
+    const droneStats = this.drones.stats();
+    const unitStats = this.logisticsUnits.stats();
+    return {
+      time: this.time,
+      particles: this.particles.counts(),
+      combat: this.combat.counts(),
+      emitters: this.emitters.activeEmitters,
+      emitterLod: this.emitters.lodStats(),
+      sources: this.sources.length,
+      powerLinks: power.powerLinks,
+      powerCrownNodes: power.crownNodes,
+      powerDrawCalls: power.drawCalls,
+      drones: droneStats.drones,
+      droneDrawCalls: droneStats.drawCalls,
+      logisticsUnits: unitStats,
+      debug: this.particles.debugInfo(),
+    };
   }
 
   /** 诊断：活动源集合（切档重建后核对用）。 */
@@ -204,6 +352,9 @@ export class VfxLayer {
   dispose(): void {
     this.combat.dispose();
     this.particles.dispose();
+    this.powerGrid.dispose();
+    this.drones.dispose();
+    this.logisticsUnits.dispose();
     this.constructionFlash.dispose();
     this.construction.dispose();
     this.selection.dispose();
@@ -212,3 +363,5 @@ export class VfxLayer {
     this.shake.clear();
   }
 }
+
+export type { AuthoritativeLogisticsUnitInput, PowerGridLinkInput, LogisticsHubNode } from './factory-vfx';

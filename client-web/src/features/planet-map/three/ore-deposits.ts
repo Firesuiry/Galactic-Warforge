@@ -204,19 +204,83 @@ export function preloadOreRocks(onReady?: () => void) {
   return scannedPromise;
 }
 
-/** 扫描岩石矿座：2–3 块 Poly Haven 真实扫描岩石，按 variant 确定性拼成露头并微嵌地表。 */
+/**
+ * 扫描岩石矿座：1 块 Poly Haven 真实扫描主岩 + 低面数伴生碎岩（按 variant 确定性拼成露头并微嵌地表）。
+ * 相比旧版 3 块主岩（~5,400 面/点），保留真实扫描主岩轮廓与微法线细节，同时把单点三角预算降到 ~1,860 面。
+ */
 function scannedRockGeometry(variant: number, count: number, squashY = 1) {
   const parts: THREE.BufferGeometry[] = [];
-  for (let index = 0; index < count; index++) {
+  const scannedCount = Math.max(1, Math.min(count, 1));
+  for (let index = 0; index < scannedCount; index++) {
     const asset = scannedRocks[(variant + index) % scannedRocks.length];
-    const angle = index * 2.399963 + hash(variant, index, 3) * 0.7;
-    const spread = index === 0 ? 0 : 0.14 + hash(variant, index, 7) * 0.14;
-    const scale = index === 0 ? 0.28 : 0.13 + hash(variant, index, 11) * 0.08;
+    const scale = 0.31;
     parts.push(baked(
       asset.geometry.clone(),
-      [Math.cos(angle) * spread, -0.015, Math.sin(angle) * spread],
-      [scale, scale * squashY * (0.72 + hash(variant, index, 13) * 0.36), scale * (0.8 + hash(variant, index, 17) * 0.35)],
+      [0, -0.015, 0],
+      [scale, scale * squashY * (0.76 + hash(variant, index, 13) * 0.28), scale * (0.86 + hash(variant, index, 17) * 0.26)],
       [0, hash(variant, index, 19) * Math.PI * 2, 0],
+    ));
+  }
+  const screeCount = Math.max(2, count);
+  for (let index = 0; index < screeCount; index++) {
+    const angle = (index + 1) * 2.399963 + hash(variant, index, 3) * 0.7;
+    const spread = 0.16 + hash(variant, index, 7) * 0.14;
+    const size = 0.08 + hash(variant, index, 11) * 0.06;
+    parts.push(baked(
+      new THREE.IcosahedronGeometry(1, 0),
+      [Math.cos(angle) * spread, size * 0.22 * squashY, Math.sin(angle) * spread],
+      [size, size * squashY * (0.48 + hash(variant, index, 13) * 0.26), size * (0.78 + hash(variant, index, 17) * 0.35)],
+      [hash(variant, index, 23) * 0.7, angle, hash(variant, index, 29) * 0.7],
+    ));
+  }
+  return merge(parts);
+}
+
+/** 石矿层理岩板伴生件（低面数棱角花岗岩片，替代原先额外 1,800 面的第 4 块扫描岩）。 */
+function stoneSlabGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  for (let index = 0; index < 5; index++) {
+    const angle = index * 1.26 + hash(variant, index, 241) * 0.45;
+    const r = index === 0 ? 0.03 : 0.11 + hash(variant, index, 251) * 0.15;
+    const w = 0.13 + hash(variant, index, 257) * 0.08;
+    const h = 0.055 + hash(variant, index, 263) * 0.055;
+    const d = 0.10 + hash(variant, index, 269) * 0.07;
+    parts.push(baked(
+      new THREE.BoxGeometry(w, h, d),
+      [Math.cos(angle) * r, h * 0.5 + 0.03, Math.sin(angle) * r],
+      [1, 1, 1],
+      [(hash(variant, index, 271) - 0.5) * 0.24, angle, (hash(variant, index, 277) - 0.5) * 0.24],
+    ));
+  }
+  return merge(parts);
+}
+
+/**
+ * 被建筑/传送带压盖时的低矮碎矿基床（顶点高度直接烘焙在 <= 0.052，远离传送带带面）：
+ * 彻底取代旧版 `group.scale.y *= 0.1` 的 10:1 非均匀压扁，杜绝掠射角法线矩阵奇异与法线贴图 NaN/Inf 爆屏，
+ * 同时把被采矿机压住的矿点从数千面扫描岩降到 ~80 面。
+ */
+function coveredBedGeometry(variant: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  // 中心浅矿层基盘（高度 0.036，略微嵌地）
+  parts.push(baked(
+    new THREE.CylinderGeometry(0.32, 0.37, 0.036, 7),
+    [0, 0.014, 0],
+    [1, 1, 0.94 + hash(variant, 0, 281) * 0.12],
+    [0, hash(variant, 0, 283) * Math.PI * 2, 0],
+  ));
+  // 4 块低矮外缘碎矿块（顶高 <= 0.052，保留建筑底座边缘的矿脉辨识度）
+  for (let index = 0; index < 4; index++) {
+    const angle = index * 1.57 + hash(variant, index, 293) * 0.55;
+    const radius = 0.18 + hash(variant, index, 307) * 0.14;
+    const w = 0.10 + hash(variant, index, 311) * 0.06;
+    const h = 0.028 + hash(variant, index, 313) * 0.016;
+    const d = 0.08 + hash(variant, index, 317) * 0.05;
+    parts.push(baked(
+      new THREE.BoxGeometry(w, h, d),
+      [Math.cos(angle) * radius, h * 0.5 + 0.006, Math.sin(angle) * radius],
+      [1, 1, 1],
+      [0, angle, 0],
     ));
   }
   return merge(parts);
@@ -466,6 +530,34 @@ function depletedMaterial(kind: string, profile: OreProfile) {
   return material;
 }
 
+const coveredMaterialCache = new Map<string, THREE.MeshStandardMaterial>();
+const coveredGeometryCache = new Map<number, THREE.BufferGeometry>();
+
+/** 被建筑压盖时的无 normalMap 哑光矿床材质（保留矿种辨识度，杜绝切空间偏导奇异）。 */
+function coveredMaterial(kind: string, profile: OreProfile) {
+  const cached = coveredMaterialCache.get(kind);
+  if (cached) return cached;
+  const blended = color(profile.base).lerp(color(profile.accent), 0.28);
+  const material = new THREE.MeshStandardMaterial({
+    color: blended,
+    roughness: Math.max(0.84, profile.roughness),
+    metalness: Math.min(profile.metalness, 0.32),
+    flatShading: true,
+  });
+  material.name = `ore-${kind}-covered`;
+  coveredMaterialCache.set(kind, material);
+  return material;
+}
+
+function coveredGeometry(variant: number) {
+  const slot = variant % VARIANTS;
+  const cached = coveredGeometryCache.get(slot);
+  if (cached) return cached;
+  const geometry = coveredBedGeometry(slot);
+  coveredGeometryCache.set(slot, geometry);
+  return geometry;
+}
+
 interface OreAssets {
   base: THREE.MeshStandardMaterial;
   accent: THREE.MeshStandardMaterial;
@@ -533,7 +625,7 @@ function materialFor(profile: OreProfile, accent: boolean) {
     }
     if (scannedRocks[0].material.normalMap) {
       material.normalMap = scannedRocks[0].material.normalMap;
-      material.normalScale = new THREE.Vector2(0.75, 0.75);
+      material.normalScale = new THREE.Vector2(0.65, 0.65);
     }
   }
   material.name = `ore-${accent ? 'accent' : 'base'}`;
@@ -575,7 +667,7 @@ export function oreAssets(kind: string, variant = 0): OreAssets {
   let accentGeometry: THREE.BufferGeometry;
   switch (profile.kind) {
     case 'crystal':
-      baseGeometry = scannedRocks.length ? scannedRockGeometry(variant, 2, 0.72) : rockGeometry(variant);
+      baseGeometry = scannedRocks.length ? scannedRockGeometry(variant, 1, 0.72) : rockGeometry(variant);
       accentGeometry = crystalGeometry(variant);
       break;
     case 'liquid':
@@ -591,14 +683,14 @@ export function oreAssets(kind: string, variant = 0): OreAssets {
       accentGeometry = bushAccentGeometry(variant);
       break;
     default: {
-      baseGeometry = scannedRocks.length ? scannedRockGeometry(variant, 3) : rockGeometry(variant);
+      baseGeometry = scannedRocks.length ? scannedRockGeometry(variant, 1) : rockGeometry(variant);
       switch (profile.silhouette) {
         case 'iron': accentGeometry = ironVeinGeometry(variant); break;
         case 'copper': accentGeometry = copperVeinGeometry(variant); break;
         case 'titanium': accentGeometry = titaniumBladeGeometry(variant); break;
         case 'coal': accentGeometry = coalSeamGeometry(variant); break;
         default:
-          accentGeometry = scannedRocks.length ? scannedRockGeometry(variant + 2, 1, 0.75) : rockGeometry(variant + 2);
+          accentGeometry = stoneSlabGeometry(variant);
           break;
       }
       break;
@@ -627,16 +719,31 @@ export interface OreDepositOptions {
 export function createOreDeposit(kind: string, options: OreDepositOptions = {}): THREE.Group {
   const profile = oreProfile(kind);
   const variant = Math.abs(options.variant ?? 0) % VARIANTS;
-  const assets = oreAssets(kind, variant);
   const group = new THREE.Group();
   group.name = `ore-deposit-${kind}`;
+
+  // 被建筑/传送带压盖的非液态矿点：改用直接烘焙的低矮碎矿基床（无 normalMap、无 0.1 极端压扁），
+  // 根治掠射角法线奇异导致 HDR NaN/Inf 污染 Bloom，并把被压矿点面数降到 ~80 面。
+  if (options.covered && (profile.kind !== 'liquid' || options.depleted)) {
+    const material = options.depleted ? depletedMaterial(kind, profile) : coveredMaterial(kind, profile);
+    const bed = new THREE.Mesh(coveredGeometry(variant), material);
+    bed.castShadow = false;
+    bed.receiveShadow = true;
+    group.add(bed);
+    group.userData.oreKind = profile.kind;
+    return group;
+  }
+
+  const assets = oreAssets(kind, variant);
+  // 只有高耸的树木投射阴影；低矮岩块/晶簇/灌木仅接收阴影（吃 GTAO 接触影与建筑长影），省下 500k+ 阴影面。
+  const castsShadow = profile.kind === 'tree' && !options.covered;
   const base = new THREE.Mesh(assets.baseGeometry, assets.base);
-  base.castShadow = true;
+  base.castShadow = castsShadow;
   base.receiveShadow = true;
   group.add(base);
   if (!options.depleted) {
     const accent = new THREE.Mesh(assets.accentGeometry, assets.accent);
-    accent.castShadow = profile.kind !== 'liquid';
+    accent.castShadow = castsShadow;
     accent.receiveShadow = true;
     if (profile.kind === 'liquid') {
       accent.position.y = 0.014;
@@ -651,9 +758,9 @@ export function createOreDeposit(kind: string, options: OreDepositOptions = {}):
     group.traverse((object) => {
       if (object instanceof THREE.Mesh) object.material = depleted;
     });
-  }
-  if (options.covered) {
-    group.scale.y *= 0.1;
+  } else if (options.covered) {
+    // 液态井口无 normalMap：使用安全比例 0.42（顶高 <= 0.065，无 10:1 奇异压扁）保留油/水井视觉。
+    group.scale.y *= 0.42;
   }
   group.userData.oreKind = profile.kind;
   return group;
@@ -673,6 +780,10 @@ export function disposeOreDeposits() {
   assetCache.clear();
   for (const material of depletedCache.values()) material.dispose();
   depletedCache.clear();
+  for (const material of coveredMaterialCache.values()) material.dispose();
+  coveredMaterialCache.clear();
+  for (const geometry of coveredGeometryCache.values()) geometry.dispose();
+  coveredGeometryCache.clear();
 }
 
 export { UP };

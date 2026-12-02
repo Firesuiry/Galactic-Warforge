@@ -5,6 +5,8 @@ import {
   AtmosphericFog,
   FOG_HORIZON_LINEAR,
   FOG_TUNING,
+  SPECULAR_AA_PATCH,
+  SPECULAR_GLARE_GUARD,
   canReceiveFog,
   createFogUniforms,
   fogDensityAtAltitude,
@@ -107,5 +109,68 @@ describe('空气透视雾（审查 P2-6 / P2-7 / P2-8）', () => {
     fog.setQuality('low', false);
     fog.setCloudShadows(5, 80, q);
     expect(fog.uniforms.cloudShadowStrength.value).toBe(0);
+  });
+
+  it('Round 2：fogDensityAtAltitude 在 altitude 20..48 平滑过渡（无 alt=25 突变），云影底色随高空微加深', () => {
+    // 消除旧版 altitude > 25 时的 42% 突变跳变。
+    const at25 = fogDensityAtAltitude(25);
+    const at25_1 = fogDensityAtAltitude(25.1);
+    expect(Math.abs(at25 - at25_1) / at25).toBeLessThan(0.01);
+    expect(fogDensityAtAltitude(48)).toBeLessThan(fogDensityAtAltitude(20));
+
+    const fog = new AtmosphericFog('high');
+    fog.setTileScale(0.386);
+    expect(fog.uniforms.tileScale.value).toBeCloseTo(0.386, 5);
+    fog.setCloudShadows(0, 7.7);
+    expect(fog.uniforms.cloudShadowFloor.value).toBeCloseTo(0.74, 3);
+    fog.setCloudShadows(0, 70);
+    expect(fog.uniforms.cloudShadowFloor.value).toBeCloseTo(0.68, 3);
+  });
+
+  it('Round 2：在 PBR 材质中链式注入高度分层谷雾、Toksvig/Kaplanyan Specular AA 与防眩光软膝，并生成独立缓存键', () => {
+    const fog = new AtmosphericFog('high');
+    const standard = new THREE.MeshStandardMaterial();
+    const prevCalled: string[] = [];
+    standard.onBeforeCompile = (shader) => {
+      prevCalled.push('prev');
+      shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\n// custom-prev');
+    };
+    standard.customProgramCacheKey = () => 'custom-pbr-v1';
+
+    fog.apply(standard);
+    expect(standard.customProgramCacheKey()).toBe('custom-pbr-v1|sw-atmosphere-fog-v4');
+
+    const shader = {
+      uniforms: {} as Record<string, unknown>,
+      vertexShader: '#include <fog_pars_vertex>\n#include <fog_vertex>',
+      fragmentShader: '#include <common>\n#include <fog_pars_fragment>\n#include <shadowmap_pars_fragment>\n#include <lights_physical_fragment>\n#include <lights_fragment_begin>\n#include <lights_fragment_end>\n#include <fog_fragment>',
+    } as unknown as THREE.WebGLProgramParametersWithUniforms;
+
+    standard.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+    expect(prevCalled).toEqual(['prev']);
+    expect(shader.fragmentShader).toContain('// custom-prev');
+    expect(shader.fragmentShader).toContain('swAltAboveGround');
+    expect(shader.fragmentShader).toContain('swValleyWeight');
+    expect(shader.fragmentShader).toContain('roughnessFactor = clamp( sqrt( roughnessFactor * roughnessFactor + swKappa )');
+    expect(shader.fragmentShader).toContain('swSpecHeadroom');
+    expect(shader.uniforms.swFogTileScale).toBe(fog.uniforms.tileScale);
+    expect(shader.uniforms.swCloudShadowFloor).toBe(fog.uniforms.cloudShadowFloor);
+    expect(SPECULAR_AA_PATCH).toContain('#include <lights_physical_fragment>');
+    expect(SPECULAR_AA_PATCH).toContain('any( isnan( normal ) ) || any( isinf( normal ) )');
+    expect(SPECULAR_GLARE_GUARD).toContain('#include <lights_fragment_end>');
+    expect(SPECULAR_GLARE_GUARD).toContain('any( isnan( reflectedLight.directSpecular ) )');
+
+    // 非 PBR 材质（无 lights_physical_fragment）只接雾，不注入 PBR Specular AA。
+    const basic = new THREE.MeshBasicMaterial();
+    fog.apply(basic);
+    const basicShader = {
+      uniforms: {} as Record<string, unknown>,
+      vertexShader: '#include <fog_pars_vertex>\n#include <fog_vertex>',
+      fragmentShader: '#include <fog_pars_fragment>\n#include <fog_fragment>',
+    } as unknown as THREE.WebGLProgramParametersWithUniforms;
+    basic.onBeforeCompile(basicShader, {} as THREE.WebGLRenderer);
+    expect(basicShader.fragmentShader).toContain('swValleyWeight');
+    expect(basicShader.fragmentShader).not.toContain('swKappa');
+    expect(basicShader.fragmentShader).not.toContain('swSpecHeadroom');
   });
 });

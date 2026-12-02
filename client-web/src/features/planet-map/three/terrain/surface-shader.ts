@@ -323,10 +323,10 @@ export const SHADER_COLOR = /* glsl */`
   float swBumpDetail = 1.0 - smoothstep(1.8, 8.0, swTexelsPerPixel);
   // 远景随像素脚印适度放宽粗糙度（Toksvig 抗锯齿），保留近中景物理镜面且不产生闪烁白点。
   float swSpecAA = smoothstep(1.5, 6.5, swTexelsPerPixel) * 0.18;
-  float swTexMacro = 1.0 / max(0.0001, swTileWorldSize * 11.0);
+  float swTexMacro = 1.0 / max(0.0001, swTileWorldSize * 14.0);
   vec3 swTriW = swTriplanarWeights(swSurfacePosition);
-  float swBiomeNoise = swFbm(swP * 5.3 + swSeed * 17.0);
-  float swBiomeNoise2 = swFbm(swP * 15.7 + swSeed * 31.0 + 7.0);
+  float swBiomeNoise = swFbm(swP * 3.8 + swSeed * 17.0);
+  float swBiomeNoise2 = swFbm(swP * 10.5 + swSeed * 31.0 + 7.0);
   // 服务端 height（0..1）只做颜色/潮湿度与坡度微差，不抬升几何（建筑与拾取都在数学球面上）。
   float swElevation = swHeat.b;
   vec3 swSurfaceAlbedo = swAlbedo;
@@ -458,15 +458,16 @@ export const SHADER_COLOR = /* glsl */`
           else if (wTop == wIce) { swLayerA = 9.0; swLayerB = wSnow >= wBare ? 8.0 : 7.0; }
           else { swLayerA = 7.0; swLayerB = wSnow >= wIce ? 8.0 : 9.0; }
         } else {
-          float wMoss = swSoilWeights.x * (0.45 + swBiomeNoise * 0.9);
-          float wSoil = swSoilWeights.y * (0.35 + swBiomeNoise2 * 0.9);
-          float wGravel = swSoilWeights.z * (0.4 + (1.0 - swBiomeNoise) * 0.8);
+          // 舒展矿物地层混合：消除高频硬分支豹纹泥斑，以大尺度苔草/火山土/细碎石柔和过渡。
+          float wMoss = swSoilWeights.x * (0.55 + swBiomeNoise * 0.60);
+          float wSoil = swSoilWeights.y * (0.55 + swBiomeNoise2 * 0.55);
+          float wGravel = swSoilWeights.z * (0.55 + (1.0 - swBiomeNoise) * 0.55);
           float total = wMoss + wSoil + wGravel;
           wMoss /= total; wSoil /= total; wGravel /= total;
           float wTop = max(wMoss, max(wSoil, wGravel));
           swWeightA = wTop;
           swWeightB = 1.0 - wTop;
-          if (wTop == wMoss) { swLayerA = swBiomeNoise2 > 0.52 ? 1.0 : 0.0; swLayerB = wSoil >= wGravel ? 2.0 : 3.0; }
+          if (wTop == wMoss) { swLayerA = 0.0; swLayerB = wSoil >= wGravel ? 2.0 : 3.0; }
           else if (wTop == wSoil) { swLayerA = 2.0; swLayerB = wMoss >= wGravel ? 0.0 : 3.0; }
           else { swLayerA = 3.0; swLayerB = wMoss >= wSoil ? 0.0 : 2.0; }
         }
@@ -477,28 +478,35 @@ export const SHADER_COLOR = /* glsl */`
         swRotated = vec3(swRotated.z * 0.94 + swRotated.x * 0.34, swRotated.y, -swRotated.x * 0.34 + swRotated.z * 0.94) + vec3(5.1, 3.7, 8.9);
         vec3 swMacroTint = texture2D(swAlbedoArray, vec3(swRotated.xz, swLayerA)).rgb * 0.5
           + texture2D(swAlbedoArray, vec3(swRotated.zy, swLayerA)).rgb * 0.5;
-        float swMacroMix = 0.28 + 0.16 * swBiomeNoise2;
+        float swMacroMix = 0.22 + 0.10 * swBiomeNoise2;
         float swBlend = swHeightBlend(swA.height, swB.height, swWeightA, swWeightB, swBiomeNoise2);
-        swBlend = smoothstep(0.22, 0.78, swBlend + (swBiomeNoise2 - 0.5) * 0.55);
+        swBlend = smoothstep(0.10, 0.90, swBlend + (swBiomeNoise2 - 0.5) * 0.22);
         swTextured = mix(swB.albedo, swA.albedo, swBlend);
-        swTextured = mix(swTextured, swTextured * (swMacro.albedo * 2.0 + 0.48), swMacroMix * swTexDetail);
-        swTextured *= mix(vec3(1.0), 0.84 + swMacroTint * 0.32, swTexDetail * 0.32);
-        swLandNormal = mix(swB.normalPerturb, swA.normalPerturb, swBlend) * 0.68 + swMacro.normalPerturb * 0.22;
+        // 仅用宏观纹理的亮度通道做柔和地层明暗调制，绝不平方色度造成刺眼橙斑。
+        float swMacroLuma = dot(swMacro.albedo, vec3(0.2126, 0.7152, 0.0722));
+        float swMacroMod = mix(0.89, 1.11, smoothstep(0.06, 0.34, swMacroLuma));
+        swTextured *= mix(1.0, swMacroMod, swMacroMix * swTexDetail);
+        float swRotLuma = dot(swMacroTint, vec3(0.2126, 0.7152, 0.0722));
+        swTextured *= mix(1.0, mix(0.93, 1.07, smoothstep(0.06, 0.34, swRotLuma)), swTexDetail * 0.28);
+        swLandNormal = mix(swB.normalPerturb, swA.normalPerturb, swBlend) * 0.72 + swMacro.normalPerturb * 0.16;
         float swRawRough = mix(swB.rough, swA.rough, swBlend);
         if (swBiomeIce > 0.5) {
           float swIceFactor = (swLayerA == 9.0 ? swBlend : 0.0) + (swLayerB == 9.0 ? (1.0 - swBlend) : 0.0);
-          swRoughTextured = mix(mix(0.56, 0.78, swRawRough), mix(0.20, 0.38, swRawRough), swIceFactor);
-          swSoilSpec = mix(0.45, 0.92, swIceFactor);
+          swRoughTextured = mix(mix(0.60, 0.80, swRawRough), mix(0.22, 0.38, swRawRough), swIceFactor);
+          swSoilSpec = mix(0.38, 0.88, swIceFactor);
         } else {
-          swRoughTextured = mix(0.76, 0.95, clamp(swRawRough, 0.0, 1.0));
-          swSoilSpec = mix(0.22, 0.42, 1.0 - swRawRough);
+          // 干地严格哑光矿土粗糙度（>= 0.78）：彻底消除平地塑料反光，凸显金属厂房与长阴影立体感。
+          swRoughTextured = mix(0.82, 0.96, clamp(swRawRough, 0.0, 1.0));
+          swSoilSpec = mix(0.10, 0.20, 1.0 - swRawRough);
         }
-        // 潮湿度：低洼（height 小）略湿、颜色偏冷偏暗、粗糙度更低。
-        float swWet = (1.0 - swElevation) * (0.32 + swBiomeNoise * 0.32);
-        swTextured *= mix(1.0, 0.80, swWet) * mix(0.93, 1.08, swElevation);
-        swTextured = mix(swTextured, swTextured * vec3(0.88, 0.95, 1.0), swWet * 0.45);
-        swRoughTextured = mix(swRoughTextured, max(0.42, swRoughTextured - 0.22), swWet * 0.6);
-        swLandHeight = (swA.height * swBlend + swB.height * (1.0 - swBlend) - 0.5) * 0.025;
+        // 低洼微潮层次：温和压暗并微偏冷石板，同时保底干地粗糙度 >= 0.78（绝不把平地 factory 地面刷油亮）。
+        float swWet = (1.0 - swElevation) * (0.14 + swBiomeNoise * 0.14);
+        swTextured *= mix(1.0, 0.88, swWet) * mix(0.95, 1.06, swElevation);
+        swTextured = mix(swTextured, swTextured * vec3(0.92, 0.96, 1.0), swWet * 0.40);
+        if (swBiomeIce <= 0.5) {
+          swRoughTextured = max(0.78, swRoughTextured - swWet * 0.05);
+        }
+        swLandHeight = (swA.height * swBlend + swB.height * (1.0 - swBlend) - 0.5) * 0.024;
       }
       if (swRockMix > 0.001) {
         // 玄武岩 / 地衣岩：三平面高度混合 + 清晰矿岩微法线 + 层理暗缝。
@@ -509,38 +517,39 @@ export const SHADER_COLOR = /* glsl */`
         vec3 swRockAlbedo = mix(swRockB.albedo, swRockA.albedo, swRockBlend);
         // 岩石过渡带轻微碎石/缝隙阴影，增强矿岩立体感。
         float swCrevice = smoothstep(0.18, 0.52, abs(swRockBlend - 0.5) * 2.0);
-        swRockAlbedo *= mix(0.82, 1.04, swCrevice);
+        swRockAlbedo *= mix(0.84, 1.04, swCrevice);
         vec3 swRockNormal = mix(swRockB.normalPerturb, swRockA.normalPerturb, swRockBlend) * 1.05;
-        float swRockRough = mix(0.60, 0.84, clamp(mix(swRockB.rough, swRockA.rough, swRockBlend), 0.0, 1.0));
+        float swRockRough = mix(0.78, 0.92, clamp(mix(swRockB.rough, swRockA.rough, swRockBlend), 0.0, 1.0));
         float swRockHeight = (swRockA.height * swRockBlend + swRockB.height * (1.0 - swRockBlend) - 0.5) * 0.032;
         swTextured = mix(swTextured, swRockAlbedo, swRockMix);
         swLandNormal = mix(swLandNormal, swRockNormal, swRockMix);
         swRoughTextured = mix(swRoughTextured, swRockRough, swRockMix);
-        swSoilSpec = mix(swSoilSpec, 0.55, swRockMix);
+        swSoilSpec = mix(swSoilSpec, 0.30, swRockMix);
         swLandHeight = mix(swLandHeight, swRockHeight, swRockMix);
       }
       swSurfaceAlbedo = mix(swAlbedo, swTextured, mix(0.74, 1.0, swTexDetail));
-      // 临水沙泥 + 拍岸湿沙润泽带（压暗 + 低粗糙高光，与浅水无缝衔接）。
+      // 临水沙泥 + 拍岸湿沙润泽带（干沙保持哑光 >= 0.80，紧贴水边湿沙保留润泽反光）。
       float swSand = swShoreNear;
       SwSurface swSandSurf = swSampleLayer(5.0, swSurfacePosition, swTriW, swTexScale);
       float swSandWeight = clamp(swSand * 0.78, 0.0, 1.0);
       swSurfaceAlbedo = mix(swSurfaceAlbedo, swSandSurf.albedo, swSandWeight);
       swLandNormal = mix(swLandNormal, swSandSurf.normalPerturb * 0.62, swSandWeight);
-      swRoughTextured = mix(swRoughTextured, mix(0.74, 0.90, swSandSurf.rough), swSandWeight);
+      swRoughTextured = mix(swRoughTextured, mix(0.80, 0.92, swSandSurf.rough), swSandWeight);
       // 紧贴水边的湿沙带：深色 + 光泽反光。
       swSurfaceAlbedo = mix(swSurfaceAlbedo, swSurfaceAlbedo * vec3(0.46, 0.48, 0.46), swWetShore * 0.88);
       swRoughTextured = mix(swRoughTextured, 0.24, swWetShore * 0.85);
-      swSoilSpec = mix(swSoilSpec, 0.88, swWetShore * 0.85);
+      swSoilSpec = mix(swSoilSpec, 0.84, swWetShore * 0.85);
       // 临岩浆焦土圈 + 近熔池玄武岩缝暖橙热光渗透，让熔池边缘自然融入焦黑岩岸。
       float swScorch = swLavaNear;
       swSurfaceAlbedo = mix(swSurfaceAlbedo, swSurfaceAlbedo * vec3(0.28, 0.24, 0.22), clamp(swScorch * 0.88, 0.0, 1.0));
-      swRoughTextured = mix(swRoughTextured, 0.68, clamp(swScorch * 0.65, 0.0, 1.0));
+      swRoughTextured = mix(swRoughTextured, 0.80, clamp(swScorch * 0.65, 0.0, 1.0));
       float swLavaRim = smoothstep(-1.45, 0.0, swLavaField) * (1.0 - swLava) * swKnown;
       float swRimCrack = 1.0 - smoothstep(0.0, 0.085, abs(swFbm(swWarpedSpace * 1.65 + 9.4) - 0.50));
       float swRimPulse = 0.52 + 0.48 * swFbm(swWarpedSpace * 2.2);
       swSurfaceAlbedo += vec3(0.10, 0.032, 0.006) * swLavaRim * (0.45 + swRimCrack * 0.75);
       swLavaEmissive += vec3(0.92, 0.21, 0.025) * swLavaRim * (swRimPulse * 0.55 + swRimCrack * 1.15);
-      swSurfaceRough = clamp(mix(0.88, swRoughTextured, swTexDetail) + swSpecAA, 0.20, 0.96);
+      float swMinLandRough = mix(0.78, 0.22, max(swWetShore, swBiomeIce));
+      swSurfaceRough = clamp(mix(0.90, swRoughTextured, swTexDetail) + swSpecAA, swMinLandRough, 0.97);
       swLandSpecular = swSoilSpec * mix(0.35, 1.0, swTexDetail);
       swSurfaceNormalPerturb = swLandNormal * (swTexDetail * swBumpDetail);
       swSurfaceHeight = mix(0.0, swLandHeight, swTexDetail * swBumpDetail);

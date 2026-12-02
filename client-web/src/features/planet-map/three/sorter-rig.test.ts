@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import type { Building } from '@shared/types';
-import { groundBuildingMap, sorterArmPose, sorterGripPoint, sorterSpan, SORTER_HANG, SORTER_GHOST_COLOR, SORTER_PIVOT_Y, SorterRigs } from './sorter-rig';
+import { groundBuildingMap, sorterArmPose, sorterElbowPosition, sorterGripPoint, sorterSpan, SORTER_HANG, SORTER_GHOST_COLOR, SORTER_PIVOT_Y, SorterRigs, type SorterTransferFlash } from './sorter-rig';
 import { poseAt } from './sorter-animation';
 import { getBuildingFootprint, toTilePoint } from '../model';
 import { ROTATION_FACING, OPPOSITE_DIRECTION } from '../logistics-direction';
@@ -311,6 +311,68 @@ describe('SorterRigs', () => {
     expect(moved.swing).not.toBe(start.swing);
     expect(moved).toEqual(poseAt((.4 / 1.6) % 1));
     ghost.dispose();
+  });
+
+  it('bends the 2-link articulated elbow upward on reach and straightens smoothly overhead', () => {
+    const pickElbow = sorterElbowPosition(new THREE.Vector2(-1, SORTER_PIVOT_Y));
+    const dropElbow = sorterElbowPosition(new THREE.Vector2(1, SORTER_PIVOT_Y));
+    const zenithElbow = sorterElbowPosition(new THREE.Vector2(0, SORTER_PIVOT_Y + 0.9));
+    // 抓取/放料外伸时肘部向上拱起，对称可读。
+    expect(pickElbow.y).toBeGreaterThan(SORTER_PIVOT_Y + 0.15);
+    expect(dropElbow.y).toBeCloseTo(pickElbow.y, 6);
+    expect(dropElbow.x).toBeCloseTo(-pickElbow.x, 6);
+    // 过顶（x = 0）时平滑拉直，无翻转跳变。
+    expect(Math.abs(zenithElbow.x)).toBeLessThan(1e-6);
+    expect(zenithElbow.y).toBeCloseTo(SORTER_PIVOT_Y + 0.45, 5);
+  });
+
+  it('emits zero-allocation pickup and drop transfer flashes when active and suppresses them when frozen', () => {
+    const rigs = new SorterRigs();
+    const active = sorter(8, 8, 90, 3, 'running', 'a');
+    active.type = 'sorter_mk3';
+    active.sorter!.cycle_ticks = 2;
+    active.sorter!.last_transfer = {
+      tick: 10, sequence: 1, source_id: 'w', target_id: 'e',
+      source_position: { x: 7, y: 8, z: 0 }, target_position: { x: 9, y: 8, z: 0 },
+      item_id: 'processor', quantity: 1,
+    };
+    rigs.refresh([active], [active, belt('west', 7, 8), belt('east', 9, 8)], FACE, 100, 10);
+
+    // 冻结状态（active=false）不产生瞬态脉冲。
+    rigs.animate(0.1, false);
+    const out: SorterTransferFlash[] = [];
+    expect(rigs.consumeTransferFlashes(out)).toBe(0);
+
+    // 运行一个完整周期：应依次捕获 pickup 与 drop 两次脉冲，并复用 out 槽位零分配。
+    const seen: { kind: string; tier: number; radius: number; normalLen: number }[] = [];
+    let firstObjRef: SorterTransferFlash | undefined;
+    for (let i = 0; i < 40; i++) {
+      rigs.animate(0.025, true);
+      const count = rigs.consumeTransferFlashes(out);
+      if (count > 0) {
+        if (!firstObjRef) firstObjRef = out[0];
+        else expect(out[0]).toBe(firstObjRef);
+        for (let k = 0; k < count; k++) {
+          const f = out[k];
+          seen.push({
+            kind: f.kind,
+            tier: f.tier,
+            radius: Math.hypot(...f.position),
+            normalLen: Math.hypot(...f.normal),
+          });
+        }
+      }
+    }
+    expect(seen.map(s => s.kind)).toEqual(['pickup', 'drop']);
+    for (const s of seen) {
+      expect(s.tier).toBe(3);
+      expect(s.radius).toBeGreaterThan(99);
+      expect(s.radius).toBeLessThan(105);
+      expect(s.normalLen).toBeCloseTo(1, 5);
+    }
+    // 消费后队列自动清空。
+    expect(rigs.getActiveTransferFlashes()).toHaveLength(0);
+    rigs.dispose();
   });
 });
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import type { Building, BuildingSorterState, SplitterConfig } from '@shared/types';
 
-import { LogisticsDirectionMarks, beltDeckTexture, directionArrowTexture, filterLabelTexture } from './logistics-marks';
+import { LogisticsDirectionMarks, beltDeckTexture, directionArrowTexture, filterLabelTexture, getLogisticsTextureAnisotropy, setLogisticsTextureAnisotropy } from './logistics-marks';
 import { TIER_COLOR } from '../logistics-tier';
 import { tileFrame, tileNormal, surfaceTileSize } from './projection';
 
@@ -119,5 +119,18 @@ describe('3D 物流方向标记', () => {
     expect(TIER_COLOR[1]).toBe('#f5b942');
     expect(TIER_COLOR[2]).toBe('#46d483');
     expect(TIER_COLOR[3]).toBe('#3ea6ff');
+  });
+
+  it('clamps and propagates anisotropy updates to cached logistics textures', () => {
+    const tex = beltDeckTexture(1);
+    setLogisticsTextureAnisotropy(16);
+    expect(getLogisticsTextureAnisotropy()).toBe(16);
+    expect(tex.anisotropy).toBe(16);
+    setLogisticsTextureAnisotropy(99);
+    expect(getLogisticsTextureAnisotropy()).toBe(16);
+    setLogisticsTextureAnisotropy(0);
+    expect(getLogisticsTextureAnisotropy()).toBe(1);
+    expect(tex.anisotropy).toBe(1);
+    setLogisticsTextureAnisotropy(8);
   });
 });

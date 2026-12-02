@@ -1,5 +1,13 @@
 import * as THREE from 'three';
-import { CLOUD_RADIUS, createClouds, disposeClouds, updateClouds } from './clouds';
+import {
+  CLOUD_RADIUS,
+  PLANETARY_WIND,
+  PLANETARY_WIND_OBJECT,
+  createClouds,
+  disposeClouds,
+  planetaryWindTangent,
+  updateClouds,
+} from './clouds';
 
 function uniforms(clouds: ReturnType<typeof createClouds>) {
   return clouds.material.uniforms as Record<string, { value: unknown }>;
@@ -17,8 +25,8 @@ describe('planet clouds', () => {
 
   it('is transparent at ground level and fully visible high up, without time in the shader uniforms', () => {
     const shader = (createClouds(100).material as THREE.ShaderMaterial).fragmentShader;
-    // 高度淡入：30 以下透明、90 以上满显（贴地视角看不到云壳盖顶）。
-    expect(shader).toContain('smoothstep(30.0, 90.0, swCloudAltitude)');
+    // 高度淡入：38 以下透明（宽景全景不被遮挡）、95 以上满显。
+    expect(shader).toContain('smoothstep(38.0, 95.0, swCloudAltitude)');
     // 云只由时间 uniform 驱动；覆盖率不读任何图集/迷雾纹理（不泄露信息）。
     expect(shader).toContain('swCloudTime');
     expect(shader).not.toContain('swLocalProperties');
@@ -52,5 +60,32 @@ describe('planet clouds', () => {
     expect(clouds.material.fragmentShader).toContain('dot(nObj, sun)');
     expect(clouds.material.fragmentShader).toContain('nightCol');
     disposeClouds(clouds);
+  });
+
+  it('exports the locked planetary wind contract and projects clean tangent vectors even at collinear poles', () => {
+    expect(PLANETARY_WIND_OBJECT).toEqual([-0.83205, 0, -0.5547]);
+    expect(PLANETARY_WIND.objectDirection).toBe(PLANETARY_WIND_OBJECT);
+    expect(PLANETARY_WIND.plumeSpeedTilesPerSec).toBe(0.75);
+
+    const windLen = Math.hypot(...PLANETARY_WIND_OBJECT);
+    expect(windLen).toBeCloseTo(1, 4);
+
+    const out = new THREE.Vector3();
+    const normals = [
+      new THREE.Vector3(0, 0, 1),
+      new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3(0, -1, 0),
+      new THREE.Vector3(0.4, 0.7, -0.5).normalize(),
+      // 与风向完全共线：必须走正交兜底，不返回零向量或 NaN。
+      new THREE.Vector3(...PLANETARY_WIND_OBJECT).normalize(),
+      new THREE.Vector3(...PLANETARY_WIND_OBJECT).negate().normalize(),
+    ];
+    for (const normal of normals) {
+      const tangent = planetaryWindTangent(normal, out);
+      expect(tangent).toBe(out);
+      expect(Number.isFinite(tangent.x) && Number.isFinite(tangent.y) && Number.isFinite(tangent.z)).toBe(true);
+      expect(tangent.length()).toBeCloseTo(1, 5);
+      expect(Math.abs(tangent.dot(normal))).toBeLessThan(1e-5);
+    }
   });
 });

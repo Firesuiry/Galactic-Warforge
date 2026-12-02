@@ -143,4 +143,39 @@ describe('工业氛围发射器（只认权威活动源）', () => {
     const fine = attributeSpeed(0.386);
     expect(Math.abs(coarse - fine) / coarse).toBeLessThan(0.05);
   });
+
+  it('距离/视锥分级 LOD：背面与超距建筑被裁剪，近景正常发射', () => {
+    const { system, calls } = recorder();
+    const emitters = new IndustryEmitters(
+      system,
+      VFX_QUALITY.high,
+      () => 0.4,
+      100,
+      (tile) => (tile.x < 10 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 0, -1)),
+    );
+    const nearSource: ActivitySource = { id: 'near:heat', kind: 'heat', position: { x: 2, y: 2 }, active: true, buildingId: 'b-smelt', color: '#ff9856' };
+    const backSource: ActivitySource = { id: 'back:heat', kind: 'heat', position: { x: 90, y: 2 }, active: true, buildingId: 'b-smelt', color: '#ff9856' };
+    emitters.update([nearSource, backSource], 0.5, 1, FACE, false, { focusNormal: new THREE.Vector3(0, 0, 1), altitude: 10 });
+    expect(calls.length).toBeGreaterThan(0);
+    expect(emitters.lodStats().visible).toBe(1);
+    expect(emitters.lodStats().culled).toBe(1);
+  });
+
+  it('巨型工厂均衡冻结预发射：160 座熔炉按轮次均匀覆盖且不撑爆粒子池', () => {
+    const system = new ParticleSystem(new THREE.Group(), VFX_QUALITY.high, true);
+    const sources: ActivitySource[] = [];
+    for (let i = 0; i < 160; i++) {
+      const id = `b-mega-smelt-${i}`;
+      registerBuildingType(id, 'arc_smelter', { width: 3, height: 3 });
+      sources.push({ id: `${id}:heat`, kind: 'heat', position: { x: 40 + (i % 16), y: 130 + Math.floor(i / 16) }, active: true, buildingId: id, color: '#ff9856' });
+    }
+    const emitters = new IndustryEmitters(system, VFX_QUALITY.high, () => 0.386, 100, () => new THREE.Vector3(0, 0, 1));
+    emitters.update(sources, 0, 1.35, FACE, true, { focusNormal: new THREE.Vector3(0, 0, 1), altitude: 22 });
+    const counts = system.counts();
+    expect(counts.total).toBeGreaterThan(300);
+    // 均衡软预算：远低于 8000 饱和上限，不会覆盖掉早期建筑。
+    expect(counts.total).toBeLessThan(VFX_QUALITY.high.particleLimit * 0.9);
+    expect(emitters.activeEmitters).toBe(160);
+    system.dispose();
+  });
 });

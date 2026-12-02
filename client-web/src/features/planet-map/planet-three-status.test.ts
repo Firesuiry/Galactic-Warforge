@@ -125,7 +125,7 @@ describe('3D 相机状态读取（R20-A ⑥）', () => {
     expect(parseTiltParam(null, 0.65)).toBe(0.65);
     expect(parseTiltParam('abc', 0.65)).toBe(0.65);
     expect(parseTiltParam('0.4', 0.65)).toBe(0.4);
-    expect(parseTiltParam('9', 0.65)).toBe(1.1);
+    expect(parseTiltParam('9', 0.65)).toBe(1.24);
   });
 });
 

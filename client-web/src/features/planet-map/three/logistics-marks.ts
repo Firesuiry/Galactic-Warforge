@@ -19,14 +19,30 @@ import { surfaceTileSize, tileFrame, tileNormal } from './projection';
 import { TIER_COLOR } from '../logistics-tier';
 import type { TilePoint } from '../model';
 
-/** 带面底色：DSP 传送带的深色带面（比机身石墨再深一档）。 */
-const BELT_DECK = '#1c2428';
-/** 带面横向细纹：极淡，只让静止帧也看得出「是一条带」，滚动时给一点机械感。 */
-const BELT_GROOVE = '#242e33';
+/** 带面底色：深邃哑光橡胶/阳极氧化板岩底色（彻底消除高光发白刺眼）。 */
+const BELT_DECK = '#171e25';
+/** 带面横向细纹：机械防滑板条底纹。 */
+const BELT_GROOVE = '#222b34';
 /** 流向强调色（分拣器/分流器顶面箭头仍在用）。 */
 const CHEVRON = '#ffc76a';
 
 const textures = new Map<string, THREE.CanvasTexture>();
+let logisticsAnisotropy = 8;
+
+/** 同步物流贴图的各向异性过滤上限（与场景渲染档位联动，消除斜视角锯齿与模糊）。 */
+export function setLogisticsTextureAnisotropy(cap: number): void {
+  const next = Math.max(1, Math.min(16, Math.floor(Number.isFinite(cap) ? cap : 1)));
+  if (next === logisticsAnisotropy) return;
+  logisticsAnisotropy = next;
+  textures.forEach((texture) => {
+    texture.anisotropy = next;
+    texture.needsUpdate = true;
+  });
+}
+
+export function getLogisticsTextureAnisotropy(): number {
+  return logisticsAnisotropy;
+}
 
 function canvas(width: number, height: number): [HTMLCanvasElement, CanvasRenderingContext2D | null] {
   const element = document.createElement('canvas');
@@ -44,7 +60,7 @@ function toTexture(key: string, element: HTMLCanvasElement, repeat = false): THR
   texture.magFilter = THREE.LinearFilter;
   texture.generateMipmaps = true;
   // 各向异性：带面在斜视角/中景下会把箭头模糊掉，靠 anisotropy 保住。
-  texture.anisotropy = 8;
+  texture.anisotropy = logisticsAnisotropy;
   texture.colorSpace = THREE.SRGBColorSpace;
   textures.set(key, texture);
   return texture;

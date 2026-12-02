@@ -19,16 +19,16 @@ export const TERRAIN_LAYER_NAMES = [
 export type TerrainLayerName = typeof TERRAIN_LAYER_NAMES[number];
 export const TERRAIN_LAYER = Object.fromEntries(TERRAIN_LAYER_NAMES.map((name, index) => [name, index])) as Record<TerrainLayerName, number>;
 
-/** 程序化近似色：纹理未加载时用（与 albedo 的平均色一致，避免闪白）。 */
+/** 程序化近似色：纹理未加载时用（与校准后的电影级矿岩地层一致，避免闪白或橘斑）。 */
 export const TERRAIN_LAYER_TINT: [number, number, number][] = [
-  [0.30, 0.35, 0.17], // moss_grass
-  [0.36, 0.44, 0.16], // grass
-  [0.33, 0.29, 0.21], // volcanic_soil
-  [0.35, 0.31, 0.27], // gravel
-  [0.31, 0.27, 0.18], // mud
-  [0.58, 0.51, 0.38], // sand_mud
-  [0.14, 0.14, 0.15], // basalt
-  [0.30, 0.32, 0.21], // lichen_rock
+  [0.20, 0.24, 0.14], // moss_grass
+  [0.23, 0.27, 0.15], // grass
+  [0.16, 0.15, 0.13], // volcanic_soil
+  [0.21, 0.20, 0.19], // gravel
+  [0.14, 0.13, 0.10], // mud
+  [0.29, 0.26, 0.20], // sand_mud
+  [0.10, 0.10, 0.11], // basalt
+  [0.15, 0.17, 0.13], // lichen_rock
   [0.86, 0.89, 0.93], // snow
   [0.62, 0.76, 0.80], // ice
   [0.62, 0.22, 0.10], // lava
@@ -120,17 +120,17 @@ function loadImage(url: string): Promise<HTMLImageElement> {
  * 纹理只贡献「起伏与斑驳」。
  */
 const LAYER_TARGET: Partial<Record<TerrainLayerName, [number, number, number]>> = {
-  // 可建造地：苔草橄榄为主（H≈80°，L17 定色、L19 整体提亮一档），草地略亮更黄；
-  // 火山土是暖褐灰而不是黑（L19：真机里原先接近纯黑，士兵会融进地面）。
-  moss_grass: [0.591, 0.665, 0.364],
-  grass: [0.631, 0.710, 0.358],
-  volcanic_soil: [0.414, 0.378, 0.324],
-  gravel: [0.460, 0.445, 0.418],
-  mud: [0.375, 0.337, 0.272],
-  sand_mud: [0.568, 0.531, 0.449],
-  // 阻挡格：玄武岩仍是最暗的一档（冷调），但不再掉进纯黑；地衣岩是暗橄榄灰（不要黄）。
-  basalt: [0.261, 0.259, 0.275],
-  lichen_rock: [0.336, 0.358, 0.298],
+  // 可建造地（Round 2 电影级行星矿岩地层）：压低刺眼暖黄/橘斑，统一明度区间为沉稳苔灰橄榄 +
+  // 铁板岩火山土 + 细腻玄武碎石，让金属工厂、建筑长阴影与彩色传送带获得戏剧性的主客体分离。
+  moss_grass: [0.425, 0.468, 0.342],
+  grass: [0.462, 0.502, 0.358],
+  volcanic_soil: [0.388, 0.368, 0.336],
+  gravel: [0.436, 0.428, 0.412],
+  mud: [0.348, 0.326, 0.288],
+  sand_mud: [0.495, 0.468, 0.414],
+  // 阻挡格：冷调深玄武岩与风化地衣岩，稳固托底。
+  basalt: [0.255, 0.260, 0.278],
+  lichen_rock: [0.338, 0.356, 0.320],
 };
 
 const srgbToLinear = (value: number) => (value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4));
@@ -149,10 +149,27 @@ function calibrateLayer(name: TerrainLayerName, data: Uint8Array, offset: number
   const targetLinear = target.map(value => srgbToLinear(value));
   for (let i = offset; i < offset + length; i += 4) {
     for (let channel = 0; channel < 3; channel++) {
-      // 目标色 × (像素/均值)^0.8：均值落在目标色上，起伏被压缩到 0.8 次方（不出现硬块）。
-      const ratio = Math.pow(Math.max(1e-4, srgbToLinear(data[i + channel] / 255)) / mean[channel], 0.8);
+      // 目标色 × (像素/均值)^0.62：保留细腻矿物肌理，收敛原图里的硬亮斑/豹纹泥点。
+      const ratio = Math.pow(Math.max(1e-4, srgbToLinear(data[i + channel] / 255)) / mean[channel], 0.62);
       data[i + channel] = Math.round(Math.min(1, Math.max(0, linearToSrgb(targetLinear[channel] * ratio))) * 255);
     }
+  }
+}
+
+/** 统一设置地表纹理阵列的各向异性过滤（由渲染器硬件上限与画质档位决定）。 */
+export function setTerrainTexturesAnisotropy(textures: TerrainTextures, anisotropy: number) {
+  const cap = Math.max(1, Math.round(anisotropy));
+  if (textures.albedo.anisotropy !== cap) {
+    textures.albedo.anisotropy = cap;
+    textures.albedo.needsUpdate = true;
+  }
+  if (textures.packed.anisotropy !== cap) {
+    textures.packed.anisotropy = cap;
+    textures.packed.needsUpdate = true;
+  }
+  if (textures.lavaEmissive && textures.lavaEmissive.anisotropy !== cap) {
+    textures.lavaEmissive.anisotropy = cap;
+    textures.lavaEmissive.needsUpdate = true;
   }
 }
 

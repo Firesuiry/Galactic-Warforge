@@ -32,10 +32,10 @@ export interface GradeOptions {
 export const GRADE_TUNING: GradeOptions = {
   lift: 0.003,
   gamma: 0.965,
-  gain: 1.025,
-  saturation: 1.07,
-  contrast: 1.08,
-  splitTone: 0.45,
+  gain: 1.02,
+  saturation: 1.03,
+  contrast: 1.07,
+  splitTone: 0.48,
   vignette: 0.17,
   grain: 0.012,
   chromaticAberration: 0,
@@ -88,6 +88,21 @@ const FRAGMENT = /* glsl */ `
     } else {
       color = texture2D(tDiffuse, vUv).rgb;
     }
+
+    // 终极非有限像素护栏：无论上游经过何种极端掠射/后处理，调色输出永不出现 NaN/Inf。
+    #if __VERSION__ >= 300
+      color = vec3(
+        (isnan(color.r) || isinf(color.r)) ? 0.0 : clamp(color.r, 0.0, 1.0),
+        (isnan(color.g) || isinf(color.g)) ? 0.0 : clamp(color.g, 0.0, 1.0),
+        (isnan(color.b) || isinf(color.b)) ? 0.0 : clamp(color.b, 0.0, 1.0)
+      );
+    #else
+      color = vec3(
+        (color.r >= 0.0 && color.r <= 65000.0) ? clamp(color.r, 0.0, 1.0) : 0.0,
+        (color.g >= 0.0 && color.g <= 65000.0) ? clamp(color.g, 0.0, 1.0) : 0.0,
+        (color.b >= 0.0 && color.b <= 65000.0) ? clamp(color.b, 0.0, 1.0) : 0.0
+      );
+    #endif
 
     // ASC CDL 风格 lift / gamma / gain：深沉稳固的阴影底色 + 饱满中调 + 明亮日光高光。
     color = pow(max(color + lift * (1.0 - color), vec3(0.0)), vec3(gamma));

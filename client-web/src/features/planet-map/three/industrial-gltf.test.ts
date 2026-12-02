@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -9,19 +9,10 @@ import { BUILDING_GLTF, UNIT_GLTF, UNIT_HEIGHT, instantiateBuilding, instantiate
 
 const MODELS = resolve(__dirname, '../../../../public/assets/models');
 
-/** 读 GLB 的 JSON chunk（规整产物是 meshopt 压缩的二进制，节点名仍在 JSON 里）。 */
-function glbNodeNames(file: string): string[] {
-  const buffer = readFileSync(resolve(MODELS, file));
-  expect(buffer.readUInt32LE(0), `${file} 不是 GLB`).toBe(0x46546c67);
-  const jsonLength = buffer.readUInt32LE(12);
-  const json = JSON.parse(buffer.subarray(20, 20 + jsonLength).toString('utf8')) as { nodes?: { name?: string }[] };
-  return (json.nodes ?? []).map((node) => node.name ?? '');
-}
-
 describe('industrial GLB mapping', () => {
   it('points every mapped type at a file that exists in public/assets/models', () => {
     const specs = [...Object.entries(BUILDING_GLTF), ...Object.entries(UNIT_GLTF)];
-    expect(specs.length).toBeGreaterThan(30);
+    expect(specs.length).toBeGreaterThanOrEqual(13);
     for (const [type, spec] of specs) {
       const file = resolve(MODELS, spec.file);
       expect(() => statSync(file), `${type} → ${spec.file}`).not.toThrow();
@@ -29,14 +20,18 @@ describe('industrial GLB mapping', () => {
     }
   });
 
-  it('gives every turret a `turret-barrel` node so the scene can aim it', () => {
-    const turrets = Object.keys(BUILDING_GLTF).filter((type) => /turret|missile|cannon|defense/.test(type));
-    expect(turrets.length).toBeGreaterThanOrEqual(6);
-    for (const type of turrets) {
-      const names = glbNodeNames(BUILDING_GLTF[type].file);
-      expect(names, type).toContain('turret-barrel');
-      expect(names, type).toContain('turret-base');
+  it('graduates all buildings (factories, landmarks, space towers, and turrets) into unified hard-sci-fi procedural models', () => {
+    for (const graduated of [
+      'assembling_machine_mk1', 'assembling_machine_mk2', 'assembling_machine_mk3', 'recomposing_assembler',
+      'chemical_plant', 'quantum_chemical_plant', 'supply_station', 'barracks', 'water_pump',
+      'tesla_tower', 'thermal_power_plant', 'oil_extractor', 'oil_refinery', 'storage_tank', 'accumulator', 'artificial_star',
+      'ray_receiver', 'airfield', 'vehicle_factory', 'vertical_launching_silo',
+      'em_rail_ejector', 'planetary_shield_generator', 'signal_tower', 'jammer_tower', 'automatic_piler', 'orbital_collector',
+      'gauss_turret', 'laser_turret', 'missile_turret', 'plasma_turret', 'sr_plasma_turret', 'anti_air_turret',
+    ]) {
+      expect(BUILDING_GLTF[graduated], `${graduated} 应走硬科幻程序化英雄模型`).toBeUndefined();
     }
+    expect(Object.keys(BUILDING_GLTF)).toHaveLength(0);
   });
 
   it('marks every Sketchfab asset as palette-tinted and keeps Kenney assets on the light-multiply path', () => {
@@ -72,46 +67,15 @@ describe('industrial GLB mapping', () => {
     expect(UNIT_HEIGHT.attack_drone).toBeLessThan(UNIT_HEIGHT.soldier / 2);
   });
 
-  it('gives sr_plasma_turret its own template (bigger + brighter glow) than plasma_turret', () => {
-    // 两者共用同一 GLB：模板键必须不同，否则后加载的一方会拿到前者的发光色/缩放。
-    expect(BUILDING_GLTF.sr_plasma_turret.file).toBe(BUILDING_GLTF.plasma_turret.file);
-    expect(templateKey(BUILDING_GLTF.sr_plasma_turret)).not.toBe(templateKey(BUILDING_GLTF.plasma_turret));
-    expect(BUILDING_GLTF.sr_plasma_turret.scale).toBeGreaterThan(1);
-    expect(BUILDING_GLTF.sr_plasma_turret.glow).toMatch(/^#[0-9a-f]{6}$/i);
-    expect(BUILDING_GLTF.sr_plasma_turret.glow).not.toBe(BUILDING_GLTF.plasma_turret.glow);
+  it('distinguishes template keys when attach or glow overrides differ', () => {
+    expect(templateKey(UNIT_GLTF.worker)).not.toBe(templateKey(UNIT_GLTF.soldier));
+    expect(templateKey({ file: 'sketchfab/mecha.glb', glow: '#3fe6ff' }))
+      .not.toBe(templateKey({ file: 'sketchfab/mecha.glb', glow: '#ff5a36' }));
   });
 
   it('gives the worker a hard hat so it reads differently from the soldier', () => {
     expect(UNIT_GLTF.worker.attach).toBe('hardhat');
     expect(UNIT_GLTF.soldier.attach).toBe('rifle');
-  });
-
-  it('keeps every turret barrel centered on its rotation axis after meshopt quantization', () => {
-    // 量化在写文件阶段执行，会把节点原点挪到 mesh 自己的包围盒中心（laser 偏 0.3 模型单位）；
-    // 规整管线写完文件后按最终顶点重对齐，这里直接校验产物：barrel 的量化顶点 XZ 包围盒中心 = 节点原点。
-    for (const type of ['gauss_turret', 'laser_turret', 'missile_turret', 'plasma_turret', 'anti_air_turret']) {
-      const buffer = readFileSync(resolve(MODELS, BUILDING_GLTF[type].file));
-      const jsonLength = buffer.readUInt32LE(12);
-      const json = JSON.parse(buffer.subarray(20, 20 + jsonLength).toString('utf8')) as {
-        scenes: { nodes: number[] }[];
-        scene?: number;
-        nodes: { name?: string; mesh?: number; translation?: number[]; scale?: number[] }[];
-        meshes: { primitives: { attributes: { POSITION: number } }[] }[];
-        accessors: { min?: number[]; max?: number[]; normalized?: boolean; componentType: number }[];
-      };
-      const nodes = (json.scenes[json.scene ?? 0].nodes).map((index) => json.nodes[index]);
-      const barrel = nodes.find((node) => node.name === 'turret-barrel');
-      expect(barrel, type).toBeDefined();
-      const position = json.meshes[barrel!.mesh!].primitives[0].attributes.POSITION;
-      const accessor = json.accessors[position];
-      const denorm = accessor.normalized ? (accessor.componentType === 5122 ? 32767 : 65535) : 1;
-      const scale = barrel!.scale?.[0] ?? 1;
-      const translation = barrel!.translation ?? [0, 0, 0];
-      const centerX = (accessor.min![0] / denorm + accessor.max![0] / denorm) / 2 * scale + translation[0];
-      const centerZ = (accessor.min![2] / denorm + accessor.max![2] / denorm) / 2 * scale + translation[2];
-      // 单位：模型归一化后最长边 = 1，场景 2 格占地 × .86 → 约 1.7 格，容差 0.05 格 ≈ 0.03 模型单位。
-      expect(Math.hypot(centerX - translation[0], centerZ - translation[2]), type).toBeLessThan(0.03);
-    }
   });
 
   it('treats factor-only emissive materials as glow parts (thermal core, worker light)', () => {

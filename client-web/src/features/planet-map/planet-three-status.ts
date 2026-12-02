@@ -10,6 +10,7 @@ import { selectionLabel, type SelectedEntity } from './model';
 import { theaterZoneTypeLabel } from './squad-commands';
 import type { PlanetLayerVisibility } from './model';
 import type { PlanetInteractionMode } from './store';
+import { MAX_CAMERA_TILT } from './three/camera-motion';
 
 export interface PlanetThreeStatusInput {
   /** 悬停格坐标（无悬停时为 null）。 */
@@ -196,7 +197,7 @@ export function parseTiltParam(raw: string | null, fallback: number): number {
   if (raw === null || raw.trim() === '') return fallback;
   const value = Number(raw);
   if (!Number.isFinite(value)) return fallback;
-  return Math.min(1.1, Math.max(0, value));
+  return Math.min(MAX_CAMERA_TILT, Math.max(0, value));
 }
 
 /**

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { PlanetSceneView } from '@shared/types';
-import { SHADER_COLOR, SHADER_HEADER, createPlanetSurface, disposePlanetSurface, setPlanetSurfaceFog, updatePlanetSurface } from './terrain';
+import { SHADER_COLOR, SHADER_HEADER, createPlanetSurface, disposePlanetSurface, setPlanetSurfaceAnisotropy, setPlanetSurfaceFog, updatePlanetSurface } from './terrain';
 import { tileNormal } from './projection';
 import { surfaceFace, surfaceTile } from '@shared/surface';
 import { SDF_SUPERSAMPLE, buildAtlas, disposeAtlas } from './terrain/atlas';
@@ -203,6 +203,25 @@ describe('3A terrain shader contract', () => {
     const landBlock = SHADER_COLOR.slice(SHADER_COLOR.indexOf('} else {\n      // 陆地'));
     expect(landBlock).toContain('swScorch');
     expect(SHADER_COLOR).not.toContain('swLavaNear * (1.0 - swRock)');
+  });
+
+  it('Round 2 电影级矿岩地表：干地粗糙度严格 >= 0.78、消除硬分支豹纹泥斑并支持各向异性设置', () => {
+    expect(SHADER_COLOR).toContain('float swMinLandRough = mix(0.78');
+    expect(SHADER_COLOR).toContain('swMacroLuma');
+    expect(SHADER_COLOR).not.toContain('swMacro.albedo * 2.0');
+    expect(SHADER_COLOR).not.toContain('swBiomeNoise2 > 0.52');
+
+    const mesh = createPlanetSurface(100);
+    updatePlanetSurface(mesh, { planet: { ...scene(), planet_id: 'planet-1-1', kind: 'rocky' } });
+    const u = uniforms(mesh);
+    const tint = u.swBiomeTint.value as THREE.Color;
+    // 消除旧版 hue≈0 落到纯红橙的偏色（蓝绿通道不再被压低到远低于红通道）。
+    expect(tint.g).toBeGreaterThanOrEqual(tint.r * 0.95);
+    expect(tint.b).toBeGreaterThanOrEqual(tint.r * 0.95);
+    setPlanetSurfaceAnisotropy(mesh, 16);
+    expect((u.swAlbedoArray.value as THREE.DataArrayTexture).anisotropy).toBe(16);
+    expect((u.swPackedArray.value as THREE.DataArrayTexture).anisotropy).toBe(16);
+    disposePlanetSurface(mesh);
   });
 
   it('亚格边界：未探索格的类别权重恒为「未知」，平滑只在已探索格之间发生', () => {

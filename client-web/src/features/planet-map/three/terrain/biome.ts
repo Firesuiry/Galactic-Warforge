@@ -42,10 +42,11 @@ export function biomeProfile(kind: string | undefined, planetId: string): BiomeP
       soilWeights: [0.05, 0.25, 0.7], grassDensity: 0,
     };
   }
-  // 温带火山（rocky 及未知 kind 的兜底）：苔草为主，火山土与碎石按大尺度噪声穿插。
+  // 温带火山（rocky 及未知 kind 的兜底）：克制的电影感矿物地层，苔草 / 火山土 / 碎石自然交织，
+  // 降低过饱和暖黄泥斑，让深色金属工厂、长阴影与彩色传送带拥有高反差 3A 主体-背景分离度。
   return {
-    kind: 'temperate', hueShift: (seed - 0.5) * 0.10, saturation: 0.95 + seed * 0.18, brightness: 0.92 + seed * 0.12,
-    soilWeights: [0.55 + seed * 0.1, 0.25, 0.2 - seed * 0.05], grassDensity: 1,
+    kind: 'temperate', hueShift: (seed - 0.5) * 0.08, saturation: 0.78 + seed * 0.10, brightness: 0.88 + seed * 0.08,
+    soilWeights: [0.44 + seed * 0.08, 0.31, 0.25 - seed * 0.05], grassDensity: 1,
   };
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
-import { BUILDING_MATERIALS, EMISSIVE_TIERS, FACTION, GLOW, LIGHTING_CALIBRATION, STATUS_LIGHT, SURFACE, colorOf } from './palette';
+import { BUILDING_MATERIALS, EMISSIVE_TIERS, ENVIRONMENT, FACTION, GLOW, LIGHTING_CALIBRATION, STATUS_LIGHT, SUN_RIG, SURFACE, colorOf } from './palette';
 
 describe('3A palette', () => {
   it('matches the art-direction constants from docs/guide/3A画质.md §1', () => {
@@ -36,9 +36,30 @@ describe('3A palette', () => {
     expect(LIGHTING_CALIBRATION.bloomThreshold).toBeCloseTo(1.2, 4);
     expect(LIGHTING_CALIBRATION.maxDiffuseLinear).toBeLessThan(LIGHTING_CALIBRATION.bloomThreshold);
     expect(EMISSIVE_TIERS.subtle).toBeLessThan(LIGHTING_CALIBRATION.bloomThreshold);
-    expect(EMISSIVE_TIERS.indicator).toBeGreaterThan(LIGHTING_CALIBRATION.bloomThreshold);
-    expect(EMISSIVE_TIERS.core).toBeGreaterThan(EMISSIVE_TIERS.indicator);
+    expect(EMISSIVE_TIERS.beacon).toBeCloseTo(1.45, 4);
+    expect(EMISSIVE_TIERS.beacon).toBeGreaterThan(LIGHTING_CALIBRATION.bloomThreshold);
+    expect(EMISSIVE_TIERS.indicator).toBeGreaterThan(EMISSIVE_TIERS.beacon);
+    expect(EMISSIVE_TIERS.machinery).toBeCloseTo(2.35, 4);
+    expect(EMISSIVE_TIERS.machinery).toBeGreaterThan(EMISSIVE_TIERS.indicator);
+    expect(EMISSIVE_TIERS.core).toBeGreaterThan(EMISSIVE_TIERS.machinery);
     expect(EMISSIVE_TIERS.weapon).toBeGreaterThan(EMISSIVE_TIERS.core);
     expect(EMISSIVE_TIERS.weaponPeak).toBeGreaterThanOrEqual(EMISSIVE_TIERS.weapon);
+    expect(LIGHTING_CALIBRATION.bloomStrengthWide).toBeLessThan(LIGHTING_CALIBRATION.bloomStrength);
+    expect(LIGHTING_CALIBRATION.bloomRadiusWide).toBeLessThan(LIGHTING_CALIBRATION.bloomRadius);
+    expect(LIGHTING_CALIBRATION.bloomMipFactors).toHaveLength(5);
+    expect(LIGHTING_CALIBRATION.bloomMipFactors[4]).toBeLessThan(0.18);
+  });
+
+  it('positions the golden-hour key light at ~28–30° elevation (~1.8x architectural shadows) with cool rim', () => {
+    const [sx, sy, sz] = SUN_RIG.offset;
+    const horiz = Math.hypot(sx, sy);
+    const elevationDeg = THREE.MathUtils.radToDeg(Math.atan2(sz, horiz));
+    const shadowRatio = horiz / sz;
+    expect(elevationDeg).toBeGreaterThanOrEqual(27.5);
+    expect(elevationDeg).toBeLessThanOrEqual(30.0);
+    expect(shadowRatio).toBeGreaterThanOrEqual(1.7);
+    expect(shadowRatio).toBeLessThanOrEqual(1.95);
+    expect(ENVIRONMENT.sun).toMatch(/^#[0-9a-f]{6}$/);
+    expect(ENVIRONMENT.rim).toMatch(/^#[0-9a-f]{6}$/);
   });
 });

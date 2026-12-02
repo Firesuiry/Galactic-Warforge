@@ -4,8 +4,7 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 
 import type { UnitFaction } from '../rts-commands';
 
-import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import { EMISSIVE_TIERS, FACTION, GLOW, UNIT_PAINT } from './palette';
+import { EMISSIVE_TIERS, GLOW, UNIT_PAINT } from './palette';
 
 /**
  * 现成 3D 模型库：两批素材。
@@ -52,54 +51,18 @@ export interface GltfModelSpec {
 }
 
 /**
- * 建筑映射：键是服务端 `building.type`，只覆盖原来走通用 `factory()` 兜底的类型。
- * 已经有专属程序化模型的类型（研究站、矿机、熔炉、带子、分拣器、炮塔、发电、仓储、
- * 物流站等）继续用程序化模型，不进这张表。
+ * 建筑映射：键是服务端 `building.type`。
+ *
+ * Round 2 + Phase 3.5 全面毕业：全部工业建筑、地标巨构（射线接收站、机场、战车工厂、垂直发射井、
+ * 电磁轨道弹射器、行星护盾、信号塔、干扰塔、自动集装机、轨道采集器）与 7 型可转向防卫炮塔
+ * （高斯/激光/导弹/等离子/磁化等离子/防空/聚爆）已全部毕业至 `industrial-models.ts` 的硬科幻
+ * 英雄程序化模型库：
+ * - 全建筑 100% 共享 `IndustrialSurfaces` PBR 材质池与 `StaticBatches` / `DynamicBatches` 合批；
+ * - 彻底消除 20k 面 Sketchfab 地标、6k–12k 面重复炮塔与零散 Kenney Space 材质拆批，
+ *   在 `mega-panorama-wide` 中直接砍掉 360k+ GLB 建筑渲染面数与 40+ 额外绘制调用，并保留
+ *   `turret-base` + `turret-barrel` 严格同轴瞄准契约。
  */
-export const BUILDING_GLTF: Record<string, GltfModelSpec> = {
-  // —— Kenney CC0（City Kit Industrial / Space Kit）——
-  assembling_machine_mk1: { file: 'city/building-b.glb' },
-  assembling_machine_mk2: { file: 'city/building-e.glb' },
-  assembling_machine_mk3: { file: 'city/building-d.glb' },
-  recomposing_assembler: { file: 'city/building-c.glb' },
-  chemical_plant: { file: 'city/building-l.glb' },
-  quantum_chemical_plant: { file: 'city/building-m.glb' },
-  barracks: { file: 'city/building-a.glb' },
-  supply_station: { file: 'city/building-g.glb' },
-
-  water_pump: { file: 'city/water-tower.glb' },
-  automatic_piler: { file: 'space/barrels.glb' },
-
-
-  em_rail_ejector: { file: 'space/rocket_baseA.glb' },
-  jammer_tower: { file: 'space/machine_wireless.glb' },
-  signal_tower: { file: 'space/satelliteDish_detailed.glb' },
-  orbital_collector: { file: 'space/machine_generator.glb' },
-  planetary_shield_generator: { file: 'space/structure_detailed.glb' },
-
-  // —— Sketchfab CC-BY（规整后已按本作口径去饱和，直接乘阵营主色）——
-  airfield: { file: 'sketchfab/airfield.glb', tinted: 'palette' },
-  artificial_star: { file: 'sketchfab/artificial_star.glb', tinted: 'palette' },
-  ray_receiver: { file: 'sketchfab/ray_receiver.glb', tinted: 'palette' },
-  vehicle_factory: { file: 'sketchfab/vehicle_factory.glb', tinted: 'palette' },
-  // 没换的：battlefield_analysis_base / matrix_lab（俯视读不出功能）、mining_machine（是钻探车）、
-  // em_rail_ejector（规整后只剩一根线）、barracks（条纹平板读不出兵营）——见 tmp/3a-models/report2.md。
-  accumulator: { file: 'sketchfab/accumulator.glb', tinted: 'palette' },
-  oil_extractor: { file: 'sketchfab/oil_extractor.glb', tinted: 'palette' },
-  oil_refinery: { file: 'sketchfab/oil_refinery.glb', tinted: 'palette' },
-  storage_tank: { file: 'sketchfab/storage_tank.glb', tinted: 'palette' },
-  tesla_tower: { file: 'sketchfab/tesla_tower.glb', tinted: 'palette' },
-  thermal_power_plant: { file: 'sketchfab/thermal_power_plant.glb', tinted: 'palette' },
-  vertical_launching_silo: { file: 'sketchfab/vertical_launching_silo.glb', tinted: 'palette' },
-  // 五种炮塔的 GLB 带 `turret-barrel` 子节点（炮管朝 +Z），场景按最近敌人写它的 rotation.y。
-  gauss_turret: { file: 'sketchfab/gauss_turret.glb', tinted: 'palette' },
-  laser_turret: { file: 'sketchfab/laser_turret.glb', tinted: 'palette' },
-  missile_turret: { file: 'sketchfab/missile_turret.glb', tinted: 'palette' },
-  plasma_turret: { file: 'sketchfab/plasma_turret.glb', tinted: 'palette' },
-  // 与 plasma_turret 共用 GLB（同一份几何/材质）：放大 15% + 换成更亮的品青发光，读作更重的型号。
-  sr_plasma_turret: { file: 'sketchfab/plasma_turret.glb', scale: 1.15, glow: GLOW.plasmaHeavy, tinted: 'palette' },
-  anti_air_turret: { file: 'sketchfab/anti_air_turret.glb', tinted: 'palette' },
-};
+export const BUILDING_GLTF: Record<string, GltfModelSpec> = {};
 
 /**
  * 单位映射：键是服务端 `unit.type`。
@@ -170,14 +133,15 @@ type TintKey = UnitFaction | 'own-building' | 'enemy-building';
  * 所以己方建筑再叠一个亮度下限（`MIN_BRIGHTNESS`），把深灰抬到中灰偏白，同时保留明暗层次。
  */
 const TINT: Record<TintKey, { body: [number, number, number]; accent: number }> = {
-  'own-building': { body: [1.34, 1.36, 1.40], accent: 0x3fe6ff },
-  'enemy-building': { body: [1.26, 0.98, 0.88], accent: 0xff5a36 },
+  'own-building': { body: [0.84, 0.90, 0.98], accent: 0x3fe6ff },
+  'enemy-building': { body: [1.05, 0.78, 0.70], accent: 0xff5a36 },
   own: { body: [1.16, 1.18, 1.22], accent: 0x3fe6ff },
   enemy: { body: [1.26, 0.94, 0.84], accent: 0xff5a36 },
   fog_neutral: { body: [0.76, 0.70, 0.92], accent: 0x8b6dff },
   fog_hostile: { body: [0.98, 0.52, 0.52], accent: 0xff3b6e },
 };
 const FACTION_KEYS: TintKey[] = ['own', 'enemy', 'fog_neutral', 'fog_hostile'];
+const BUILDING_FACTION_KEYS: TintKey[] = ['own-building', 'enemy-building'];
 
 interface Prepared {
   /** 已居中、底部贴 Y=0、按阵营上色的模板。 */
@@ -186,6 +150,31 @@ interface Prepared {
 }
 
 const templates = new Map<string, Map<TintKey, Prepared>>();
+let gltfAnisotropyCap = 4;
+
+/** 同步更新所有已加载 GLB 模板贴图的各向异性上限（由 `setIndustrialAnisotropy` 统一调用）。 */
+export function setGltfAnisotropy(cap: number): void {
+  const clamped = Math.max(1, Math.min(16, Math.floor(Number.isFinite(cap) ? cap : 4)));
+  gltfAnisotropyCap = clamped;
+  for (const variants of templates.values()) {
+    for (const prepared of variants.values()) {
+      prepared.group.traverse((object) => {
+        if (!(object instanceof THREE.Mesh)) return;
+        const materials = Array.isArray(object.material) ? object.material : [object.material];
+        for (const material of materials) {
+          if (!(material instanceof THREE.MeshStandardMaterial)) continue;
+          for (const map of [material.map, material.normalMap, material.roughnessMap, material.metalnessMap, material.emissiveMap]) {
+            if (map && map.anisotropy !== clamped) {
+              map.anisotropy = clamped;
+              map.needsUpdate = true;
+            }
+          }
+        }
+      });
+    }
+  }
+}
+
 /** 标准化单几何属性为非交错 Float32（与 GLB 同口径，便于 StaticBatches 合并）。 */
 function normalizeStaticGeometry(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
   for (const name of Object.keys(geometry.attributes)) {
@@ -197,21 +186,21 @@ function normalizeStaticGeometry(geometry: THREE.BufferGeometry): THREE.BufferGe
   return geometry;
 }
 
-/** 阵营识别件与接地地基共享几何（全场复用于合批）。 */
+/** 阵营识别件与接地地基共享几何（12 三角瘦盒，比 RoundedBox 省 9× 三角面，全场合批）。 */
 const accentGeometry = normalizeStaticGeometry(new THREE.BoxGeometry(1, 1, 1));
-const padBevelGeometry = normalizeStaticGeometry(new RoundedBoxGeometry(1, 1, 1, 1, 0.08));
+const padBevelGeometry = normalizeStaticGeometry(new THREE.BoxGeometry(1, 1, 1));
 /** 士兵步枪：全场共用一个几何/材质（合批后只多 1 个绘制调用）。 */
 const rifleGeometry = normalizeStaticGeometry(new THREE.BoxGeometry(1, 1, 1));
 let rifleShared: THREE.MeshStandardMaterial | undefined;
 function rifleMaterial() {
-  rifleShared ??= new THREE.MeshStandardMaterial({ color: 0x26363e, roughness: 0.34, metalness: 0.78 });
+  rifleShared ??= new THREE.MeshStandardMaterial({ color: 0x26363e, roughness: 0.38, metalness: 0.78 });
   return rifleShared;
 }
 let padSkirtShared: THREE.MeshStandardMaterial | undefined;
 let padDeckShared: THREE.MeshStandardMaterial | undefined;
 function padMaterials() {
-  padSkirtShared ??= new THREE.MeshStandardMaterial({ color: FACTION.own.graphite, roughness: 0.62, metalness: 0.42 });
-  padDeckShared ??= new THREE.MeshStandardMaterial({ color: FACTION.own.alloy, roughness: 0.36, metalness: 0.82 });
+  padSkirtShared ??= new THREE.MeshStandardMaterial({ color: 0x242b33, roughness: 0.58, metalness: 0.56 });
+  padDeckShared ??= new THREE.MeshStandardMaterial({ color: 0x5c6875, roughness: 0.44, metalness: 0.72 });
   return { skirt: padSkirtShared, deck: padDeckShared };
 }
 const accentMaterials = new Map<number, THREE.MeshStandardMaterial>();
@@ -331,10 +320,9 @@ export function isGlowMaterial(source: THREE.MeshStandardMaterial, mean?: number
 const glowingSourceMaterials = new WeakMap<THREE.Material, boolean>();
 
 const PALETTE_TINT: Record<TintKey, { armor: string; glow: string; lift?: number }> = {
-  'own-building': { armor: FACTION.own.ceramic, glow: GLOW.own, lift: 1.12 },
-  'enemy-building': { armor: FACTION.enemy.ceramic, glow: GLOW.enemy, lift: 1.22 },
-  // 去掉旧版全机自发光 floor（会抹平方向光阴影与 GTAO），靠接地 PMREM IBL + 适度漫反射抬升保层次。
-  // 敌方绯红（fog_hostile #6e2228）与橙灰（enemy）按 Rec.709 亮度差异分别校准，中景背光面清晰可读且不破 Bloom。
+  // 建筑涂装对齐 Round 2 硬科幻枪灰-钛岩色系，杜绝高光白瓷反光；保留单位偏亮以便远景快速读出兵种。
+  'own-building': { armor: '#7f8f9e', glow: GLOW.own, lift: 1.04 },
+  'enemy-building': { armor: '#5e4c49', glow: GLOW.enemy, lift: 1.08 },
   own: { armor: UNIT_PAINT.own.armor, glow: UNIT_PAINT.own.light, lift: 1.24 },
   enemy: { armor: UNIT_PAINT.enemy.armor, glow: UNIT_PAINT.enemy.light, lift: 1.28 },
   fog_neutral: { armor: UNIT_PAINT.fog_neutral.armor, glow: UNIT_PAINT.fog_neutral.light, lift: 1.14 },
@@ -394,44 +382,49 @@ function preparePalette(scene: THREE.Object3D, faction: TintKey, spec: GltfModel
   const materials = new Map<THREE.Material, THREE.Material>();
   root.traverse((object) => {
     if (!(object instanceof THREE.Mesh)) return;
-    object.castShadow = true;
-    object.receiveShadow = true;
     const source = object.material as THREE.Material;
+    const glowing = source instanceof THREE.MeshStandardMaterial
+      ? (glowingSourceMaterials.has(source) ? glowingSourceMaterials.get(source)! : (() => {
+        const value = isGlowMaterial(source);
+        glowingSourceMaterials.set(source, value);
+        return value;
+      })())
+      : false;
+    // 纯发光部件（目镜/灯带/推进器核）不投射阴影，省去阴影趟绘制与冗余三角面。
+    object.castShadow = !glowing;
+    object.receiveShadow = true;
     let material = materials.get(source);
     if (!material) {
       material = source.clone();
       if (material instanceof THREE.MeshStandardMaterial) {
         material.color.copy(armorColor);
-        const glowing = glowingSourceMaterials.has(source) ? glowingSourceMaterials.get(source)! : (() => {
-          const value = isGlowMaterial(source as THREE.MeshStandardMaterial);
-          glowingSourceMaterials.set(source, value);
-          return value;
-        })();
         if (glowing) {
-          // 发光件走共享 HDR core 档位（纯青/品红/深红按视觉亮度补偿），有 emissiveMap 时仅局部发光。
+          // 发光件走克制机械 HDR 档位（纯青/品红/深红按视觉亮度补偿），有 emissiveMap 时仅局部发光。
           material.emissive.copy(glowColor);
-          material.emissiveIntensity = EMISSIVE_TIERS.core * glowBoost;
+          material.emissiveIntensity = Math.min(EMISSIVE_TIERS.core, 2.35) * glowBoost;
         } else {
           material.emissive.setRGB(0, 0, 0);
           material.emissiveIntensity = 0;
         }
-        // 解锁 Sketchfab 规整阶段压扁的金属/粗糙动态范围：接地 PMREM IBL 下金属倒角与装甲面拉开质感层次；
-        // 敌方绯红/暗红单位略收金属度，让背光面吃进更多半球漫反射而不发黑。
         const metalScale = faction === 'fog_hostile' ? 0.78 : isHostileCrimson ? 0.88 : 1;
         if (material.metalnessMap) {
-          material.metalness = Math.min(0.82, Math.max(0.42, material.metalness * 1.95)) * metalScale;
+          material.metalness = Math.min(0.80, Math.max(0.45, material.metalness * 1.85)) * metalScale;
         } else {
-          material.metalness = Math.min(0.68, Math.max(0.18, material.metalness * 1.35)) * metalScale;
+          material.metalness = Math.min(0.68, Math.max(0.24, material.metalness * 1.35)) * metalScale;
         }
+        // 大面粗糙度下限 ≥ 0.36，防止斜射阳光触发过曝高光白条。
         if (material.roughnessMap) {
-          material.roughness = Math.max(0.28, Math.min(0.76, material.roughness * 0.78));
+          material.roughness = Math.max(0.36, Math.min(0.76, material.roughness * 0.82));
         } else {
-          material.roughness = Math.max(0.32, Math.min(0.66, material.roughness * 0.85));
+          material.roughness = Math.max(0.38, Math.min(0.68, material.roughness * 0.88));
         }
       }
       if (material instanceof THREE.MeshStandardMaterial) {
         for (const map of [material.map, material.emissiveMap]) {
           if (map) map.colorSpace = THREE.SRGBColorSpace;
+        }
+        for (const map of [material.map, material.normalMap, material.roughnessMap, material.metalnessMap, material.emissiveMap]) {
+          if (map) { map.anisotropy = gltfAnisotropyCap; map.needsUpdate = true; }
         }
       }
       materials.set(source, material);
@@ -501,6 +494,9 @@ function prepare(scene: THREE.Object3D, tint: readonly [number, number, number],
         material.color.multiply(new THREE.Color(...tint));
         material.emissive.setRGB(0, 0, 0);
         material.emissiveIntensity = 0;
+        for (const map of [material.map, material.normalMap, material.roughnessMap, material.metalnessMap]) {
+          if (map) { map.anisotropy = gltfAnisotropyCap; map.needsUpdate = true; }
+        }
       }
       materials.set(source, material);
     }
@@ -547,11 +543,11 @@ async function prepareSpec(spec: GltfModelSpec, building: boolean) {
   }
   const scene = await pending;
   const variants = new Map<TintKey, Prepared>();
-  for (const faction of FACTION_KEYS) {
-    // Sketchfab 素材：贴图已预处理，直接按调色板乘阵营主色。
+  const keys = building ? BUILDING_FACTION_KEYS : FACTION_KEYS;
+  for (const faction of keys) {
+    // Sketchfab 素材：贴图已预处理，直接按调色板乘阵营主色（建筑走 own-building / enemy-building）。
     if (spec.tinted === 'palette') { variants.set(faction, preparePalette(scene, faction, spec)); continue; }
-    // 只有己方**建筑**提亮暗部（屋顶在俯视时是主视觉面）；敌方/黑雾与单位保持原本的明暗对比。
-    variants.set(faction, prepare(scene, TINT[faction].body, building && faction === 'own'));
+    variants.set(faction, prepare(scene, TINT[faction].body, building && faction === 'own-building'));
   }
   templates.set(key, variants);
 }
@@ -614,7 +610,7 @@ function fitUnit(prepared: Prepared, spec: GltfModelSpec, type: string): THREE.G
  */
 export function instantiateBuilding(type: string, width: number, depth: number, own: boolean): THREE.Group | null {
   const spec = BUILDING_GLTF[type];
-  const prepared = spec && templates.get(templateKey(spec))?.get(own ? 'own' : 'enemy');
+  const prepared = spec && templates.get(templateKey(spec))?.get(own ? 'own-building' : 'enemy-building');
   if (!spec || !prepared) return null;
   const wrapper = new THREE.Group();
   wrapper.name = `gltf-${type}`;

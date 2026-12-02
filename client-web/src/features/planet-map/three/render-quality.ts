@@ -48,6 +48,8 @@ export interface PlanetRenderSettings {
   chromaticAberration: boolean;
   /** 后处理 SMAA 抗锯齿（硬渲染下 samples==0 时开启；软件 WebGL 回退时关闭保帧率）。 */
   smaa: boolean;
+  /** 纹理各向异性过滤上限（实际使用时再按 GPU `getMaxAnisotropy()` 夹紧）。 */
+  anisotropy: number;
 }
 
 export interface RenderQualityOptions {
@@ -104,6 +106,7 @@ export function renderQualitySettings(
       cloudShadows: false,
       chromaticAberration: false,
       smaa: false,
+      anisotropy: 2,
     };
   }
   const pixelRatioCap = quality === 'high' ? 2 : quality === 'low' ? 1 : compact ? 1.25 : 1.75;
@@ -125,5 +128,6 @@ export function renderQualitySettings(
     cloudShadows: quality !== 'low',
     chromaticAberration: quality === 'high',
     smaa: effectiveSamples === 0,
+    anisotropy: quality === 'high' ? 16 : quality === 'low' ? 2 : 8,
   };
 }

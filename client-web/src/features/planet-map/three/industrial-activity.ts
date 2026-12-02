@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { EMISSIVE_TIERS } from './palette';
 import { surfaceStep } from '@shared/surface';
 import type { ConveyorDirection } from '@shared/types';
@@ -125,24 +124,42 @@ export function collectActivity(data: PlanetThreeData): ActivitySource[] {
   return sources;
 }
 
-interface SourcePosition {
+/** 7 类低面数高辨识 3D 传送带货物轮廓原型。 */
+export const CARGO_ARCHETYPES = [
+  'ingot',
+  'coil',
+  'circuit',
+  'gear',
+  'matrix',
+  'canister',
+  'ore',
+] as const;
+
+export type CargoArchetype = (typeof CARGO_ARCHETYPES)[number];
+
+/** 超级工厂总货位上限（支持 64×64+ 全线满载 12,288+ 件货物零丢件）。 */
+export const CARGO_TOTAL_LIMIT = 16384;
+const INITIAL_BUCKET_CAPACITY = 2048;
+
+interface CargoEntry {
   source: ActivitySource;
+  archetype: CargoArchetype;
   color: THREE.Color;
+  glow: number;
   normal: THREE.Vector3;
   tangent: THREE.Vector3;
   size: number;
-  /** 该方块在这一格带子上的序号（0 = 队首，离输出端最近）与这格画出的方块总数。 */
+  /** 该物料在这一格带子上的序号（0 = 队首，离输出端最近）与这格画出的总数。 */
   cargoOrdinal: number;
   beltCargoCount: number;
   /** 带上货物堵住了：不前进，向输出端排队堆叠。 */
   blocked: boolean;
-  prior?: THREE.Vector3;
   path?: ConveyorPath;
 }
-const LIMIT = 4096;
+
 /**
- * 单格物料方块的目标边长（cell）：DSP 式「带上的小物件」——0.24 cell，远小于带面宽（0.47 cell），
- * 一格内密排 4 个、朝流动方向、坐在带面上。
+ * 单格物料的目标基准尺度（cell）：DSP 式「带上的小物件」——0.24 cell，远小于带面宽（0.48 cell），
+ * 一格内密排 4 个、朝流动方向、底面严格坐在带面上。
  */
 export const BELT_CARGO_CELL = .24;
 
@@ -150,124 +167,327 @@ function beltTier(type: string): 1 | 2 | 3 {
   const tier = logisticsTier(type);
   return tier === 'pile' ? 1 : tier;
 }
-/** 单堆最多画几个方块：一格 1 cell 的行程里 0.24 cell 的方块按 .25 间距密排，正好 4 个。 */
+/** 单堆最多画几个实体：一格 1 cell 的行程里 0.24 cell 的货物按 .25 间距密排，正好 4 个。 */
 export const BELT_CARGO_MAX_PER_STACK = 4;
-/** 物品中心离带体中心线的高度 = 带面顶 + 半边长（坐在带面上，不能陷进带面）。 */
+/** 物品局部中心离带体中心线的高度 = 带面顶 + 半尺度（所有原型几何底面均严格落在 y = -0.5）。 */
 const BELT_CARGO_LIFT = BELT_DECK_TOP + BELT_CARGO_CELL / 2;
+
+/** 将 `item_id` 映射到 7 类 3D 工业轮廓原型（明确矿石优先，兜底落回矿石块）。 */
+export function classifyCargoArchetype(itemId?: string): CargoArchetype {
+  if (!itemId) return 'ore';
+  const id = itemId.toLowerCase();
+  // 1. 原始矿石优先（避免 silicon_ore / titanium_ore / grating_crystal 被归到芯片或矩阵）
+  if (/(^|_)ore$|(^|_)coal($|_)|stone_ore|^stone$|fire_ice|kimberlite|spiniform|fractal_silicon|grating_crystal|unipolar_magnet/.test(id)) {
+    return 'ore';
+  }
+  // 2. 能量矩阵 / 量子晶体核心（注意 crystal 用词边界避免误匹配 microcrystalline_component）
+  if (/matrix|photon|antimatter|strange_matter|casimir|graviton|warper|(^|_)crystal($|_)/.test(id)) {
+    return 'matrix';
+  }
+  // 3. 燃料棒 / 流体压力罐 / 反应釜容器（注意 oil 用词边界避免误匹配 magnetic_coil）
+  if (/hydrogen|deuterium|sulfuric|(^|_)acid($|_)|(^|_)oil($|_)|(^|_)water($|_)|plasma|fuel|capsule|canister|tank|barrel|plastic|particle_container|(^|_)cell($|_)|(^|_)rod($|_)/.test(id)) {
+    return 'canister';
+  }
+  // 4. 齿轮 / 涡轮 / 推进器 / 机械构件 / 弹药
+  if (/gear|turbine|thruster|frame_material|engine|rotor|propeller|ammo|missile|bullet|logistics_bot|logistics_drone|logistics_vessel|foundation/.test(id)) {
+    return 'gear';
+  }
+  // 5. 电磁线圈 / 磁环 / 电机
+  if (/coil|magnet|(^|_)ring($|_)|motor|annihilation/.test(id)) {
+    return 'coil';
+  }
+  // 6. 电路板 / 处理器 / 晶圆 / 光学玻璃棱镜
+  if (/circuit|processor|microcrystalline|quantum_chip|(^|_)chip($|_)|wafer|board|glass|prism|diamond|lens|mirror|sail|^silicon$/.test(id)) {
+    return 'circuit';
+  }
+  // 7. 金属锭 / 钢梁 / 合金板 / 砖块 / 石墨烯
+  if (/ingot|steel|alloy|brick|graphite|graphene|(^|_)bar($|_)|plate|beam|dyson_sphere/.test(id)) {
+    return 'ingot';
+  }
+  return 'ore';
+}
 
 /** 高能/矩阵类物品在传送带上触发克制 HDR 发光（与矩阵研究站/能源体系一致）。 */
 function cargoGlowFactor(itemId?: string): number {
   if (!itemId) return 0;
   if (/matrix|photon|antimatter|deuteron|graviton|strange_matter|quantum|casimir|fuel_rod|plasma|energy|cell|warper/.test(itemId)) {
-    return EMISSIVE_TIERS.indicator;
+    return EMISSIVE_TIERS.indicator * 0.88;
   }
-  if (/circuit|processor|microcrystalline|coil|electromagnetic/.test(itemId)) {
-    return EMISSIVE_TIERS.subtle * 0.65;
+  if (/circuit|processor|microcrystalline|coil|electromagnetic|super_magnetic/.test(itemId)) {
+    return EMISSIVE_TIERS.subtle * 0.72;
   }
   return 0;
 }
 
-/** 物品形状编码（写入每实例 attribute，零额外 draw call 实现按品类的轮廓辨识）。 */
-function cargoShapeCode(itemId?: string): number {
-  if (!itemId) return 0;
-  if (/matrix|photon|antimatter|deuteron|graviton|strange_matter|quantum|casimir|circuit|processor|chip|lens|warper/.test(itemId)) return 3;
-  if (/coil|ring|gear|motor|turbine|canister|barrel|tank|fuel|cell|plasma/.test(itemId)) return 2;
-  if (/ingot|plate|steel|beam|glass|stone_brick|magnet|silicon|titanium_alloy/.test(itemId)) return 1;
-  return 0;
+interface PartSpec {
+  geometry: THREE.BufferGeometry;
+  shade: number;
+  emissiveMask?: number;
 }
 
-function createCargoGeometry(styleArray: Float32Array): THREE.BufferGeometry {
-  // 倒角工业货箱/料块几何：取代尖锐普通方盒，近景捕捉倒角高光；每实例按 aCargoStyle 变形为矿块/金属锭/圆柱筒/矩阵核。
-  const geometry = new RoundedBoxGeometry(1, 1, 1, 2, 0.14);
-  geometry.setAttribute('aCargoStyle', new THREE.InstancedBufferAttribute(styleArray, 2).setUsage(THREE.DynamicDrawUsage));
-  return geometry;
+/** 将多个低面数零件合并为一份非索引 BufferGeometry，携带 per-part 质感明暗与发光遮罩。 */
+function mergeCargoParts(parts: PartSpec[]): THREE.BufferGeometry {
+  const expanded = parts.map((part) => {
+    const geom = part.geometry.index ? part.geometry.toNonIndexed() : part.geometry.clone();
+    if (!geom.getAttribute('normal')) geom.computeVertexNormals();
+    part.geometry.dispose();
+    return { geom, shade: part.shade, emissiveMask: part.emissiveMask ?? 1 };
+  });
+  let totalVertices = 0;
+  for (const item of expanded) totalVertices += item.geom.getAttribute('position').count;
+  const positions = new Float32Array(totalVertices * 3);
+  const normals = new Float32Array(totalVertices * 3);
+  const shades = new Float32Array(totalVertices);
+  const emissiveMasks = new Float32Array(totalVertices);
+  let cursor = 0;
+  for (const item of expanded) {
+    const pos = item.geom.getAttribute('position');
+    const norm = item.geom.getAttribute('normal');
+    for (let i = 0; i < pos.count; i++) {
+      const dst = (cursor + i) * 3;
+      positions[dst] = pos.getX(i);
+      positions[dst + 1] = pos.getY(i);
+      positions[dst + 2] = pos.getZ(i);
+      normals[dst] = norm.getX(i);
+      normals[dst + 1] = norm.getY(i);
+      normals[dst + 2] = norm.getZ(i);
+      shades[cursor + i] = item.shade;
+      emissiveMasks[cursor + i] = item.emissiveMask;
+    }
+    cursor += pos.count;
+    item.geom.dispose();
+  }
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('aPartShade', new THREE.BufferAttribute(shades, 1));
+  merged.setAttribute('aPartEmissive', new THREE.BufferAttribute(emissiveMasks, 1));
+  merged.computeBoundingSphere();
+  return merged;
 }
 
-function createCargoMaterial(): THREE.MeshStandardMaterial {
-  // 保持 metalness <= 0.1（保留物品固有色辨识度），降低粗糙度 + 按品类轮廓变形 + 凹槽/边棱高光 + 矩阵/能源 HDR 发光。
-  const material = new THREE.MeshStandardMaterial({ roughness: .42, metalness: .08 });
-  material.onBeforeCompile = (shader) => {
+/** 梯形铸锭单条几何：顶面收窄成铸造拔模斜度，近景/斜视角一眼辨识。 */
+function castIngotBar(length: number, width: number, height: number): THREE.BufferGeometry {
+  const geom = new THREE.BoxGeometry(length, height, width).toNonIndexed();
+  const pos = geom.getAttribute('position');
+  for (let i = 0; i < pos.count; i++) {
+    if (pos.getY(i) > 0) {
+      pos.setX(i, pos.getX(i) * 0.80);
+      pos.setZ(i, pos.getZ(i) * 0.72);
+    }
+  }
+  pos.needsUpdate = true;
+  geom.computeVertexNormals();
+  return geom;
+}
+
+/** 7 类独立低面数 3D 原型几何（所有原型底面严格位于 y = -0.5，贴合带面零穿模零悬空）。 */
+function buildArchetypeBaseGeometry(archetype: CargoArchetype): THREE.BufferGeometry {
+  switch (archetype) {
+    case 'ingot': {
+      // 三锭交错金字塔叠垛（底 2 根平行铸锭 + 顶 1 根居中铸锭）
+      const left = castIngotBar(1.06, 0.37, 0.32);
+      left.translate(0, -0.5 + 0.16, -0.22);
+      const right = castIngotBar(1.06, 0.37, 0.32);
+      right.translate(0, -0.5 + 0.16, 0.22);
+      const top = castIngotBar(1.00, 0.36, 0.32);
+      top.translate(0, -0.5 + 0.32 + 0.16, 0);
+      return mergeCargoParts([
+        { geometry: left, shade: 0.94, emissiveMask: 0.8 },
+        { geometry: right, shade: 0.94, emissiveMask: 0.8 },
+        { geometry: top, shade: 1.12, emissiveMask: 1.0 },
+      ]);
+    }
+    case 'coil': {
+      // 水平绕线磁环线圈 + 深色钢芯筒 + 上下压环
+      const torus = new THREE.TorusGeometry(0.32, 0.16, 7, 14);
+      torus.rotateX(Math.PI / 2);
+      torus.translate(0, -0.5 + 0.17, 0);
+      const bobbin = new THREE.CylinderGeometry(0.15, 0.15, 0.36, 10);
+      bobbin.translate(0, -0.5 + 0.18, 0);
+      const bottomFlange = new THREE.CylinderGeometry(0.24, 0.25, 0.05, 10);
+      bottomFlange.translate(0, -0.5 + 0.025, 0);
+      const topFlange = new THREE.CylinderGeometry(0.24, 0.24, 0.04, 10);
+      topFlange.translate(0, -0.5 + 0.34, 0);
+      return mergeCargoParts([
+        { geometry: torus, shade: 1.08, emissiveMask: 1.0 },
+        { geometry: bobbin, shade: 0.42, emissiveMask: 0.15 },
+        { geometry: bottomFlange, shade: 0.50, emissiveMask: 0.15 },
+        { geometry: topFlange, shade: 0.54, emissiveMask: 0.2 },
+      ]);
+    }
+    case 'circuit': {
+      // 精密阶梯式 PCB 电路板 / 硅晶圆 + 中央处理器封装 + 金手指排针
+      const board = new THREE.BoxGeometry(0.98, 0.14, 0.86);
+      board.translate(0, -0.5 + 0.07, 0);
+      const mainDie = new THREE.BoxGeometry(0.42, 0.12, 0.42);
+      mainDie.translate(-0.08, -0.5 + 0.14 + 0.06, 0);
+      const capA = new THREE.BoxGeometry(0.20, 0.09, 0.22);
+      capA.translate(0.28, -0.5 + 0.14 + 0.045, -0.20);
+      const capB = new THREE.BoxGeometry(0.20, 0.09, 0.22);
+      capB.translate(0.28, -0.5 + 0.14 + 0.045, 0.20);
+      const pins = new THREE.BoxGeometry(0.10, 0.05, 0.68);
+      pins.translate(-0.43, -0.5 + 0.14 + 0.025, 0);
+      return mergeCargoParts([
+        { geometry: board, shade: 0.82, emissiveMask: 0.4 },
+        { geometry: mainDie, shade: 1.18, emissiveMask: 1.0 },
+        { geometry: capA, shade: 0.48, emissiveMask: 0.3 },
+        { geometry: capB, shade: 0.48, emissiveMask: 0.3 },
+        { geometry: pins, shade: 1.24, emissiveMask: 0.9 },
+      ]);
+    }
+    case 'gear': {
+      // 8 齿工业机械齿轮（本体轮盘 + 凸起轴套 + 8 枚径向轮齿）
+      const parts: PartSpec[] = [];
+      const disc = new THREE.CylinderGeometry(0.33, 0.33, 0.26, 12);
+      disc.translate(0, -0.5 + 0.13, 0);
+      parts.push({ geometry: disc, shade: 0.96, emissiveMask: 0.6 });
+      const hub = new THREE.CylinderGeometry(0.14, 0.16, 0.38, 10);
+      hub.translate(0, -0.5 + 0.19, 0);
+      parts.push({ geometry: hub, shade: 0.50, emissiveMask: 0.2 });
+      for (let t = 0; t < 8; t++) {
+        const angle = (t / 8) * Math.PI * 2;
+        const tooth = new THREE.BoxGeometry(0.17, 0.24, 0.12);
+        tooth.rotateY(-angle);
+        tooth.translate(Math.cos(angle) * 0.38, -0.5 + 0.12, Math.sin(angle) * 0.38);
+        parts.push({ geometry: tooth, shade: 1.14, emissiveMask: 0.8 });
+      }
+      return mergeCargoParts(parts);
+    }
+    case 'matrix': {
+      // 能量矩阵晶体：深钛六角底座 + 发光多面体能量八面体水晶
+      const cradle = new THREE.CylinderGeometry(0.35, 0.42, 0.14, 6);
+      cradle.translate(0, -0.5 + 0.07, 0);
+      const crystal = new THREE.OctahedronGeometry(0.41, 0);
+      crystal.scale(0.96, 1.08, 0.96);
+      crystal.rotateY(Math.PI / 4);
+      crystal.translate(0, -0.5 + 0.14 + 0.42, 0);
+      return mergeCargoParts([
+        { geometry: cradle, shade: 0.32, emissiveMask: 0.0 },
+        { geometry: crystal, shade: 1.16, emissiveMask: 1.0 },
+      ]);
+    }
+    case 'canister': {
+      // 工业压力罐/燃料棒：底环 + 柱体 + 穹顶封盖 + 顶阀 + 双道暗金属加强箍
+      const base = new THREE.CylinderGeometry(0.32, 0.35, 0.10, 10);
+      base.translate(0, -0.5 + 0.05, 0);
+      const body = new THREE.CylinderGeometry(0.30, 0.30, 0.62, 10);
+      body.translate(0, -0.5 + 0.40, 0);
+      const dome = new THREE.CylinderGeometry(0.16, 0.30, 0.16, 10);
+      dome.translate(0, -0.5 + 0.79, 0);
+      const valve = new THREE.CylinderGeometry(0.10, 0.10, 0.08, 8);
+      valve.translate(0, -0.5 + 0.91, 0);
+      const bandLow = new THREE.CylinderGeometry(0.33, 0.33, 0.06, 10);
+      bandLow.translate(0, -0.5 + 0.24, 0);
+      const bandHigh = new THREE.CylinderGeometry(0.33, 0.33, 0.06, 10);
+      bandHigh.translate(0, -0.5 + 0.58, 0);
+      return mergeCargoParts([
+        { geometry: base, shade: 0.44, emissiveMask: 0.0 },
+        { geometry: body, shade: 1.06, emissiveMask: 1.0 },
+        { geometry: dome, shade: 0.92, emissiveMask: 0.6 },
+        { geometry: valve, shade: 0.46, emissiveMask: 0.0 },
+        { geometry: bandLow, shade: 0.40, emissiveMask: 0.0 },
+        { geometry: bandHigh, shade: 0.40, emissiveMask: 0.0 },
+      ]);
+    }
+    case 'ore':
+    default: {
+      // 不规则多面体矿石簇（主矿岩 + 伴生矿块 + 晶粒碎石，锐利棱面）
+      const deformRock = (raw: THREE.BufferGeometry, seed: number, offset: [number, number, number]): THREE.BufferGeometry => {
+        const geom = raw.index ? raw.toNonIndexed() : raw.clone();
+        const pos = geom.getAttribute('position');
+        for (let i = 0; i < pos.count; i++) {
+          const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+          const jitter = 1.0 + 0.18 * Math.sin(x * 7.3 + y * 11.1 + seed) * Math.cos(z * 9.7 - seed);
+          const ny = Math.max(-0.5, y * jitter * 0.88 + offset[1]);
+          pos.setXYZ(i, x * jitter + offset[0], ny, z * jitter + offset[2]);
+        }
+        pos.needsUpdate = true;
+        geom.computeVertexNormals();
+        raw.dispose();
+        return geom;
+      };
+      const mainChunk = deformRock(new THREE.DodecahedronGeometry(0.38, 0), 1.3, [-0.08, -0.5 + 0.30, -0.05]);
+      const sideChunk = deformRock(new THREE.DodecahedronGeometry(0.24, 0), 4.7, [0.25, -0.5 + 0.19, 0.18]);
+      const shard = deformRock(new THREE.OctahedronGeometry(0.17, 0), 8.2, [-0.24, -0.5 + 0.14, 0.24]);
+      return mergeCargoParts([
+        { geometry: mainChunk, shade: 1.00, emissiveMask: 0.4 },
+        { geometry: sideChunk, shade: 0.84, emissiveMask: 0.3 },
+        { geometry: shard, shade: 1.12, emissiveMask: 0.6 },
+      ]);
+    }
+  }
+}
+
+const ARCHETYPE_ROUGHNESS: Record<CargoArchetype, number> = {
+  ingot: 0.38,
+  coil: 0.40,
+  circuit: 0.34,
+  gear: 0.38,
+  matrix: 0.24,
+  canister: 0.42,
+  ore: 0.78,
+};
+
+function createArchetypeMaterial(archetype: CargoArchetype): THREE.MeshStandardMaterial {
+  // 保持 metalness <= 0.1（保留物品固有色高辨识度），通过每类原型粗糙度 + 部件明暗 + 克制 HDR 发光拉出工业层次。
+  const material = new THREE.MeshStandardMaterial({
+    roughness: ARCHETYPE_ROUGHNESS[archetype],
+    metalness: 0.08,
+  });
+  const previous = material.onBeforeCompile.bind(material);
+  const previousKey = material.customProgramCacheKey.bind(material);
+  material.onBeforeCompile = (shader, renderer) => {
+    previous(shader, renderer);
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 aCargoStyle;\nvarying vec3 vCargoLocal;\nvarying vec2 vCargoStyle;')
-      .replace('#include <begin_vertex>', /* glsl */`
-        #include <begin_vertex>
-        vCargoLocal = position;
-        vCargoStyle = aCargoStyle;
-        float cShape = aCargoStyle.y;
-        // 所有变形保持底面 (-0.5) 严格贴合带面顶，不浮空不穿模。
-        if (cShape > 0.5 && cShape < 1.5) {
-          // 金属锭/板材：扁长梯形棱柱（顶面略收窄，一眼区分锭与矿块）
-          float topTaper = mix(1.0, 0.86, clamp(transformed.y + 0.5, 0.0, 1.0));
-          transformed.x *= 1.12 * topTaper;
-          transformed.z *= 0.78 * topTaper;
-          transformed.y = -0.5 + (transformed.y + 0.5) * 0.68;
-        } else if (cShape >= 1.5 && cShape < 2.5) {
-          // 线圈/齿轮/燃料罐：将方截面平滑拉圆为工业圆柱筒
-          float rMax = max(abs(transformed.x), abs(transformed.z));
-          float rLen = max(length(transformed.xz), 0.0001);
-          transformed.xz = mix(transformed.xz, transformed.xz * (rMax / rLen), 0.78) * 0.94;
-          transformed.y = -0.5 + (transformed.y + 0.5) * 0.92;
-        } else if (cShape >= 2.5) {
-          // 矩阵/芯片/能源核心：规整精密立方体（微缩居中凸显棱框）
-          transformed.xz *= 0.94;
-          transformed.y = -0.5 + (transformed.y + 0.5) * 0.94;
-        } else {
-          // 原始矿石：顶部微敛的自然矿块轮廓
-          float oreTaper = mix(1.02, 0.78, clamp(transformed.y + 0.5, 0.0, 1.0));
-          transformed.xz *= oreTaper;
-          transformed.y = -0.5 + (transformed.y + 0.5) * 0.86;
-        }
-      `);
+      .replace(
+        '#include <common>',
+        '#include <common>\nattribute float aPartShade;\nattribute float aPartEmissive;\nattribute float aCargoGlow;\nvarying float vPartShade;\nvarying float vPartEmissive;\nvarying float vCargoGlow;',
+      )
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvPartShade = aPartShade;\nvPartEmissive = aPartEmissive;\nvCargoGlow = aCargoGlow;',
+      );
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vCargoLocal;\nvarying vec2 vCargoStyle;')
-      .replace('#include <color_fragment>', /* glsl */`
-        #include <color_fragment>
-        vec3 cAbs = abs(vCargoLocal);
-        float cEdge = smoothstep(0.32, 0.49, max(cAbs.x, max(cAbs.y, cAbs.z)));
-        float cShape = vCargoStyle.y;
-        float cBand = 1.0 - smoothstep(0.05, 0.12, abs(vCargoLocal.y));
-        float cSide = 1.0 - smoothstep(0.36, 0.46, cAbs.y);
-        float cGroove = cBand * cSide;
-        if (cShape >= 2.5) {
-          // 矩阵/芯片：外框偏暗钛金属、中心窗透出高亮色
-          float cFrame = smoothstep(0.28, 0.42, max(cAbs.x, max(cAbs.y, cAbs.z)));
-          diffuseColor.rgb *= mix(1.12, 0.62, cFrame * 0.78);
-        } else if (cShape >= 1.5) {
-          // 圆柱/线圈：双道金属箍筋高光
-          float cRib = 1.0 - smoothstep(0.04, 0.09, abs(abs(vCargoLocal.y) - 0.24));
-          diffuseColor.rgb *= mix(0.95, 1.18, cRib * 0.65) * mix(1.0, 0.74, cGroove * 0.55);
-        } else if (cShape >= 0.5) {
-          // 金属锭：顶部压印微槽 + 边缘拉丝高光
-          float cStamp = (1.0 - smoothstep(0.18, 0.28, cAbs.x)) * (1.0 - smoothstep(0.16, 0.24, cAbs.z)) * smoothstep(0.35, 0.48, vCargoLocal.y);
-          diffuseColor.rgb *= mix(0.96, 1.15, cEdge * 0.58) * mix(1.0, 0.78, cStamp * 0.65);
-        } else {
-          // 矿石块：粗砺微棱明暗对比
-          float cFacet = sin(vCargoLocal.x * 13.0 + vCargoLocal.z * 9.0) * sin(vCargoLocal.y * 11.0);
-          diffuseColor.rgb *= (0.94 + cFacet * 0.10) * mix(0.92, 1.08, cEdge * 0.45);
-        }
-      `)
-      .replace('#include <emissivemap_fragment>', /* glsl */`
-        #include <emissivemap_fragment>
-        if (vCargoStyle.x > 0.01) {
-          // diffuseColor.rgb 已包含 InstancedMesh 物品线性色，矩阵/高能件顶部核心与边槽透出克制 HDR 辉光。
-          float cCore = smoothstep(0.42, 0.10, length(vCargoLocal.xz));
-          totalEmissiveRadiance += diffuseColor.rgb * vCargoStyle.x * (0.55 + 0.70 * cCore);
-        }
-      `);
+      .replace(
+        '#include <common>',
+        '#include <common>\nvarying float vPartShade;\nvarying float vPartEmissive;\nvarying float vCargoGlow;',
+      )
+      .replace(
+        '#include <color_fragment>',
+        '#include <color_fragment>\ndiffuseColor.rgb *= vPartShade;',
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+        if (vCargoGlow > 0.01 && vPartEmissive > 0.01) {
+          totalEmissiveRadiance += diffuseColor.rgb * vCargoGlow * vPartEmissive;
+        }`,
+      );
   };
-  material.customProgramCacheKey = () => 'industrial-belt-cargo-v3';
+  material.customProgramCacheKey = () => `${previousKey()}|sw-cargo-archetype-v4-${archetype}`;
   return material;
 }
 
-/** Two draw calls at most: instanced physical cargo plus a single soft particle cloud. */
+interface CargoBucket {
+  archetype: CargoArchetype;
+  baseGeometry: THREE.BufferGeometry;
+  material: THREE.MeshStandardMaterial;
+  capacity: number;
+  glow: Float32Array;
+  mesh: THREE.InstancedMesh;
+  count: number;
+}
+
+/**
+ * 权威传送带 3D 物料合批渲染器：
+ * - 按 7 类低面数工业轮廓原型（铸锭/线圈/电路板/齿轮/能量矩阵/压力罐/矿石块）分别实例化合批；
+ * - 零实例的桶自动隐藏（0 draw call），支持 16,384 货位动态扩容；
+ * - 移除旧版建筑上方模糊光点云（THREE.Points），由独立 GPU VFX 粒子系统接管生产氛围。
+ */
 export class IndustrialActivity {
   private readonly group = new THREE.Group();
-  private readonly cargoStyle = new Float32Array(LIMIT * 2);
-  private readonly cargo = new THREE.InstancedMesh(createCargoGeometry(this.cargoStyle), createCargoMaterial(), LIMIT);
-  private readonly particles: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>;
-  private readonly positions = new Float32Array(LIMIT * 3);
-  private readonly colors = new Float32Array(LIMIT * 3);
-  private readonly sizes = new Float32Array(LIMIT);
+  private readonly buckets: Record<CargoArchetype, CargoBucket>;
   private readonly matrix = new THREE.Matrix4();
   private readonly frame = new THREE.Matrix4();
   private readonly rotation = new THREE.Quaternion();
@@ -276,45 +496,86 @@ export class IndustrialActivity {
   private readonly up = new THREE.Vector3(0, 1, 0);
   private readonly flowTangent = new THREE.Vector3();
   private readonly flowSide = new THREE.Vector3();
-  private entries: SourcePosition[] = [];
-  private observations = new Map<string, THREE.Vector3>();
+  private readonly slopeUp = new THREE.Vector3();
+  private entries: CargoEntry[] = [];
   private time = 0;
   /**
    * 每档一条共享的带面行程（格）：同档带子同一相位，直段上物品才连成一条密排的流；
    * 速度与带面箭头滚速同源（`beltVisualSpeed`，1 : 2 : 5），物品看起来是「贴在带面上走」。
    */
   private readonly beltTravel: Record<1 | 2 | 3, number> = { 1: 0, 2: 0, 3: 0 };
-  private readonly slopeUp = new THREE.Vector3();
-  private snapshotAge = 0;
-  private lastTick: number | undefined;
 
   constructor(world: THREE.Group, private readonly radius = 100) {
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(this.positions, 3).setUsage(THREE.DynamicDrawUsage));
-    geometry.setAttribute('color', new THREE.BufferAttribute(this.colors, 3).setUsage(THREE.DynamicDrawUsage));
-    geometry.setAttribute('particleSize', new THREE.BufferAttribute(this.sizes, 1).setUsage(THREE.DynamicDrawUsage));
-    const material = new THREE.ShaderMaterial({
-      vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
-      vertexShader: `attribute float particleSize; varying vec3 tint; void main(){ tint=color; vec4 view=modelViewMatrix*vec4(position,1.); gl_Position=projectionMatrix*view; gl_PointSize=clamp(particleSize*650./max(.01,-view.z),1.,24.); }`,
-      fragmentShader: `varying vec3 tint; void main(){ float r=length(gl_PointCoord-.5)*2.; if(r>1.) discard; gl_FragColor=vec4(tint,pow(1.-r,2.)*.7); }`,
-    });
-    this.particles = new THREE.Points(geometry, material);
-    this.particles.frustumCulled = false;
-    this.cargo.frustumCulled = false;
-    this.cargo.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    this.cargo.count = 0;
-    geometry.setDrawRange(0, 0);
     this.group.name = 'authoritative-industrial-activity';
-    this.group.add(this.cargo, this.particles);
+    const buckets = {} as Record<CargoArchetype, CargoBucket>;
+    for (const archetype of CARGO_ARCHETYPES) {
+      const baseGeometry = buildArchetypeBaseGeometry(archetype);
+      const material = createArchetypeMaterial(archetype);
+      const bucket = this.createBucket(archetype, baseGeometry, material, INITIAL_BUCKET_CAPACITY);
+      buckets[archetype] = bucket;
+      this.group.add(bucket.mesh);
+    }
+    this.buckets = buckets;
     world.add(this.group);
+  }
+
+  private createBucket(
+    archetype: CargoArchetype,
+    baseGeometry: THREE.BufferGeometry,
+    material: THREE.MeshStandardMaterial,
+    capacity: number,
+  ): CargoBucket {
+    const geometry = baseGeometry.clone();
+    const glow = new Float32Array(capacity);
+    geometry.setAttribute('aCargoGlow', new THREE.InstancedBufferAttribute(glow, 1).setUsage(THREE.DynamicDrawUsage));
+    const mesh = new THREE.InstancedMesh(geometry, material, capacity);
+    mesh.name = `cargo-${archetype}`;
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.count = 0;
+    mesh.visible = false;
+    return { archetype, baseGeometry, material, capacity, glow, mesh, count: 0 };
+  }
+
+  private ensureBucketCapacity(bucket: CargoBucket, needed: number) {
+    if (needed <= bucket.capacity) return;
+    let nextCapacity = bucket.capacity;
+    while (nextCapacity < needed && nextCapacity < CARGO_TOTAL_LIMIT) {
+      nextCapacity = Math.min(CARGO_TOTAL_LIMIT, nextCapacity * 2);
+    }
+    const oldMesh = bucket.mesh;
+    oldMesh.geometry.dispose();
+    oldMesh.dispose();
+    oldMesh.removeFromParent();
+    const resized = this.createBucket(bucket.archetype, bucket.baseGeometry, bucket.material, nextCapacity);
+    bucket.capacity = resized.capacity;
+    bucket.glow = resized.glow;
+    bucket.mesh = resized.mesh;
+    this.group.add(bucket.mesh);
+  }
+
+  /** 按原型查询对应的 InstancedMesh（诊断/测试用）。 */
+  getCargoMesh(archetype: CargoArchetype): THREE.InstancedMesh {
+    return this.buckets[archetype].mesh;
+  }
+
+  /** 返回全部 7 个货物原型的 InstancedMesh。 */
+  getCargoMeshes(): THREE.InstancedMesh[] {
+    return CARGO_ARCHETYPES.map((archetype) => this.buckets[archetype].mesh);
+  }
+
+  /** 当前活跃渲染的货物总实例数。 */
+  totalCargoCount(): number {
+    let total = 0;
+    for (const archetype of CARGO_ARCHETYPES) total += this.buckets[archetype].mesh.count;
+    return total;
   }
 
   update(data: PlanetThreeData) {
     const faceSize = data.planet.surface.face_size;
-    const tick = data.runtime?.tick ?? ('tick' in data.planet ? data.planet.tick as number : undefined);
-    const newSnapshot = tick !== this.lastTick;
-    const nextObservations = new Map<string, THREE.Vector3>();
-    const sources = collectActivity(data).slice(0, LIMIT);
+    const sources = collectActivity(data);
     const fog = data.fog ?? ('bounds' in data.planet ? data.planet : undefined);
     const buildings = Object.values(data.planet.buildings ?? {}).filter(building =>
       building.owner_id === data.playerId || Boolean(fog && getFogState(fog, building.position.x, building.position.y).visible));
@@ -323,29 +584,29 @@ export class IndustrialActivity {
     // 否则同一格上的货物会在两条路线之间来回跳。
     const paths = new Map<string, ConveyorPath>();
     for (const path of conveyorPaths(buildings, faceSize, this.radius)) if (!paths.has(path.building.id)) paths.set(path.building.id, path);
-    // 每格带子上画出的方块总数（堵住时按这个总数排队，队首贴输出端）。
+    // 每格带子上画出的实体总数（堵住时按这个总数排队，队首贴输出端）。
     const cubeTotals = new Map<string, number>();
-    for (const source of sources) if (source.kind === 'cargo') {
+    for (const source of sources) {
+      if (source.kind !== 'cargo') continue;
       // 同一格可能叠着地面带与高架带：按建筑 id 分开计数。
       const key = source.buildingId ?? `${source.position.x}:${source.position.y}`;
       cubeTotals.set(key, (cubeTotals.get(key) ?? 0) + Math.max(1, Math.min(source.quantity ?? 1, BELT_CARGO_MAX_PER_STACK)));
     }
     const ordinals = new Map<string, number>();
-    const entries: SourcePosition[] = [];
+    const archetypeCounts: Record<CargoArchetype, number> = {
+      ingot: 0, coil: 0, circuit: 0, gear: 0, matrix: 0, canister: 0, ore: 0,
+    };
+    const entries: CargoEntry[] = [];
     for (const source of sources) {
+      if (source.kind !== 'cargo') continue;
+      if (entries.length >= CARGO_TOTAL_LIMIT) break;
       const normal = source.normal ?? tileNormal(source.position, faceSize);
       const { east, south } = tileFrame(source.position, faceSize);
       const tangent = source.direction === 'north' ? south.negate() : source.direction === 'south' ? south
         : source.direction === 'west' ? east.negate() : east;
       const size = surfaceTileSize(this.radius, faceSize);
-      // 同一格可能叠着地面带与高架带：按建筑 id 分开计数。
       const key = source.buildingId ?? `${source.position.x}:${source.position.y}`;
-      const prior = this.observations.get(source.id);
-      if (source.kind === 'flight') nextObservations.set(source.id, normal.clone());
       const path = source.buildingId ? paths.get(source.buildingId) : undefined;
-      const base = { source, color: itemColor(source.color), normal, tangent, size, path,
-        prior: source.kind === 'flight' && prior && prior.distanceToSquared(normal) > 1e-12 ? prior : undefined };
-      if (source.kind !== 'cargo') { entries.push({ ...base, cargoOrdinal: 0, beltCargoCount: 1, blocked: false }); continue; }
       // 堵塞判定：停机、服务端 blocked_ticks（带上有货却一直没动出去）、或输出方向是
       // 死头（既没有连接的带体，也没有建筑能接货）。正对分拣器的带子拓扑上不连带体，
       // 但分拣器会从带上取货，不能画成堵死。
@@ -354,34 +615,41 @@ export class IndustrialActivity {
       const blocked = !source.active || (source.blockedTicks ?? 0) > 0 || deadEnd;
       const ordinal = ordinals.get(key) ?? 0;
       const quantity = Math.max(1, Math.min(source.quantity ?? 1, BELT_CARGO_MAX_PER_STACK));
+      const archetype = classifyCargoArchetype(source.itemId);
+      const color = itemColor(source.color);
+      const glow = cargoGlowFactor(source.itemId);
+      const beltCargoCount = cubeTotals.get(key) ?? 1;
       for (let cargoIndex = 0; cargoIndex < quantity; cargoIndex++) {
-        entries.push({ ...base, cargoOrdinal: ordinal + cargoIndex, beltCargoCount: cubeTotals.get(key) ?? 1, blocked });
+        if (entries.length >= CARGO_TOTAL_LIMIT) break;
+        entries.push({
+          source, archetype, color, glow, normal, tangent, size, path,
+          cargoOrdinal: ordinal + cargoIndex, beltCargoCount, blocked,
+        });
+        archetypeCounts[archetype]++;
       }
       ordinals.set(key, ordinal + quantity);
     }
+    for (const archetype of CARGO_ARCHETYPES) {
+      this.ensureBucketCapacity(this.buckets[archetype], archetypeCounts[archetype]);
+    }
     this.entries = entries;
-    if (newSnapshot) { this.observations = nextObservations; this.snapshotAge = 0; this.lastTick = tick; }
   }
 
   animate(dt: number, _time: number, options: ActivityOptions = {}) {
     const step = Math.min(Math.max(dt, 0), .1);
     if (!options.paused && !options.reducedMotion) {
       this.time += step;
-      for (const tier of [1, 2, 3] as const) this.beltTravel[tier] = (this.beltTravel[tier] + step * beltVisualSpeed(`conveyor_belt_mk${tier}`)) % 1;
+      for (const tier of [1, 2, 3] as const) {
+        this.beltTravel[tier] = (this.beltTravel[tier] + step * beltVisualSpeed(`conveyor_belt_mk${tier}`)) % 1;
+      }
     }
-    if (!options.paused) this.snapshotAge += Math.max(0, dt);
-    let cargoCount = 0, particleCount = 0;
-    const point = (position: THREE.Vector3, color: THREE.Color, size: number) => {
-      if (particleCount >= LIMIT) return;
-      position.toArray(this.positions, particleCount * 3);
-      color.toArray(this.colors, particleCount * 3);
-      this.sizes[particleCount++] = size;
-    };
-    for (const entry of this.entries) {
-      const { source, color, normal, tangent, size } = entry;
-      if (source.kind === 'flight' ? options.logistics === false : options.buildings === false) continue;
-      if (source.kind === 'energy' && options.power === false) continue;
-      if (source.kind === 'cargo') {
+    for (const archetype of CARGO_ARCHETYPES) this.buckets[archetype].count = 0;
+
+    if (options.buildings !== false) {
+      for (const entry of this.entries) {
+        const bucket = this.buckets[entry.archetype];
+        if (bucket.count >= bucket.capacity) continue;
+        const { source, color, glow, normal, tangent, size } = entry;
         const total = Math.max(1, entry.beltCargoCount);
         // 堵塞：不前进，向后堆到输出端：队首（ordinal 0）离输出端口最近。
         const phase = entry.blocked ? 1 - (entry.cargoOrdinal + .5) / total
@@ -389,13 +657,12 @@ export class IndustrialActivity {
         if (entry.path) {
           const u = phase, p = entry.path.point(u);
           const up = p.clone().normalize();
-          // 朝向随流向：弯道上用 u±ε 的切向，物品不能还是正南正北的方盒。
+          // 朝向随流向：弯道与立交坡道上沿切向平滑对准，物品紧贴带面坡度。
           const before = entry.path.point(Math.max(0, u - .002));
           const after = entry.path.point(Math.min(1, u + .002));
           this.flowTangent.copy(after).sub(before);
           if (this.flowTangent.lengthSq() < 1e-12) this.flowTangent.copy(entry.path.point(1)).sub(entry.path.point(0));
           this.flowTangent.normalize();
-          // 坡道上切向带径向分量：物品跟着带面倾斜（局部 +X 沿流向、+Y 垂直带面），平段上退化成水平。
           this.flowSide.crossVectors(this.flowTangent, up).normalize();
           this.slopeUp.crossVectors(this.flowSide, this.flowTangent).normalize();
           this.position.copy(p).addScaledVector(this.slopeUp, size * BELT_CARGO_LIFT);
@@ -410,50 +677,36 @@ export class IndustrialActivity {
         }
         this.scale.setScalar(size * BELT_CARGO_CELL);
         this.matrix.compose(this.position, this.rotation, this.scale);
-        this.cargoStyle[cargoCount * 2] = cargoGlowFactor(source.itemId);
-        this.cargoStyle[cargoCount * 2 + 1] = cargoShapeCode(source.itemId);
-        this.cargo.setMatrixAt(cargoCount, this.matrix);
-        this.cargo.setColorAt(cargoCount++, color);
-      } else if (source.kind === 'flight') {
-        // Exhaust follows the authoritative flight phase. Tapered wake uses only observed displacement,
-        // expires after one second without new state, and never predicts a target or creates cargo.
-        const alt = this.radius + size * (source.altitude ?? .5);
-        point(this.position.copy(normal).multiplyScalar(alt), color, size * .20);
-        if (entry.prior && this.snapshotAge < 1 && !options.reducedMotion) for (let i = 1; i <= 6; i++) {
-          const fade = 1 - i / 7;
-          point(this.position.copy(normal).lerp(entry.prior, i / 9).normalize().multiplyScalar(alt), color, size * .16 * fade * fade);
-        }
-      } else {
-        const pulse = .7 + Math.sin(this.time * 2.8) * .3;
-        const count = options.reducedMotion ? 1 : source.kind === 'energy' ? 2 : 3;
-        for (let i = 0; i < count; i++) {
-          const drift = (this.time * .35 + i / count) % 1;
-          const hot = source.kind === 'heat' || source.kind === 'process';
-          const height = hot ? .8 + drift * .65 : source.kind === 'mining' ? .2 + drift * .25 : .65 + i * .14;
-          this.position.copy(normal).multiplyScalar(this.radius + size * height);
-          if (source.kind !== 'energy') this.position.addScaledVector(tangent, Math.sin(i * 3 + this.time) * size * .1);
-          point(this.position, color, size * (hot ? .3 : .14) * pulse);
-        }
+        const slot = bucket.count++;
+        bucket.glow[slot] = glow;
+        bucket.mesh.setMatrixAt(slot, this.matrix);
+        bucket.mesh.setColorAt(slot, color);
       }
     }
-    this.cargo.count = cargoCount;
-    this.cargo.instanceMatrix.needsUpdate = true;
-    if (this.cargo.instanceColor) this.cargo.instanceColor.needsUpdate = true;
-    const styleAttr = this.cargo.geometry.getAttribute('aCargoStyle');
-    if (styleAttr) styleAttr.needsUpdate = true;
-    for (const attribute of ['position', 'color', 'particleSize']) this.particles.geometry.getAttribute(attribute).needsUpdate = true;
-    this.particles.geometry.setDrawRange(0, particleCount);
+
+    for (const archetype of CARGO_ARCHETYPES) {
+      const bucket = this.buckets[archetype];
+      bucket.mesh.count = bucket.count;
+      bucket.mesh.visible = bucket.count > 0;
+      if (bucket.count > 0) {
+        bucket.mesh.instanceMatrix.needsUpdate = true;
+        if (bucket.mesh.instanceColor) bucket.mesh.instanceColor.needsUpdate = true;
+        const glowAttr = bucket.mesh.geometry.getAttribute('aCargoGlow');
+        if (glowAttr) glowAttr.needsUpdate = true;
+      }
+    }
   }
 
   destroy() {
     this.group.removeFromParent();
-    this.cargo.geometry.dispose();
-    (this.cargo.material as THREE.Material).dispose();
-    this.cargo.dispose();
-    this.particles.geometry.dispose();
-    this.particles.material.dispose();
+    for (const archetype of CARGO_ARCHETYPES) {
+      const bucket = this.buckets[archetype];
+      bucket.mesh.geometry.dispose();
+      bucket.mesh.dispose();
+      bucket.baseGeometry.dispose();
+      bucket.material.dispose();
+    }
     this.entries = [];
-    this.observations.clear();
   }
 }
 

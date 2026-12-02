@@ -5,7 +5,7 @@
  * 约束：
  * - **信息诚实**：覆盖率只由世界/对象坐标确定性噪声决定，与探索/迷雾/地形无关；
  * - **冻结确定性**：仅依赖 `swCloudTime`，冻结时传 0（固定相位）；
- * - **相机高度淡入**：贴地（altitude < 30）全透明，中空至全球（90 以上）满显；
+ * - **相机高度淡入**：贴地与大规模全景（altitude < 38）全透明，中空至全球（95 以上）满显；
  * - **对象空间光照修复**：法线取 `normalize(position)`（对象空间），与 `swCloudSun` 同空间，
  *   夜面沉入深蓝夜影不再泛灰白，采用 `FrontSide` 消除背面浪费。
  */
@@ -17,6 +17,46 @@ export const CLOUD_RADIUS = 101.2;
 /** 与 atmospheric-fog.ts 地表云影共享的漂移速度常数，保证轨道云层与地表投影同向同频。 */
 export const CLOUD_DRIFT_A = [0.012, 0.0, 0.008] as const;
 export const CLOUD_DRIFT_B = [-0.017, 0.004, 0.0] as const;
+
+/** 行星对象空间盛行风单位向量（与低层积云视觉漂移 `-CLOUD_DRIFT_A` 严格一致）。 */
+export const PLANETARY_WIND_OBJECT = [-0.83205, 0, -0.55470] as const;
+
+/** 与 VFX 烟羽/蒸汽共享的行星盛行风契约（零循环依赖，冻结时保持确定性方向）。 */
+export const PLANETARY_WIND = {
+  objectDirection: PLANETARY_WIND_OBJECT,
+  plumeSpeedTilesPerSec: 0.75,
+} as const;
+
+/**
+ * 把行星对象空间盛行风投影到地表指定法线 `normal` 的局部切平面并归一化；
+ * 在与风向共线（或极点退化）时给出确定性切向兜底，保证零 NaN。
+ */
+export function planetaryWindTangent(
+  normal: THREE.Vector3,
+  out = new THREE.Vector3(),
+): THREE.Vector3 {
+  const nLenSq = normal.lengthSq();
+  if (nLenSq < 1e-10) {
+    return out.set(PLANETARY_WIND_OBJECT[0], PLANETARY_WIND_OBJECT[1], PLANETARY_WIND_OBJECT[2]).normalize();
+  }
+  const invN = 1 / Math.sqrt(nLenSq);
+  const ux = normal.x * invN;
+  const uy = normal.y * invN;
+  const uz = normal.z * invN;
+  const wx = PLANETARY_WIND_OBJECT[0];
+  const wy = PLANETARY_WIND_OBJECT[1];
+  const wz = PLANETARY_WIND_OBJECT[2];
+  const proj = wx * ux + wy * uy + wz * uz;
+  out.set(wx - ux * proj, wy - uy * proj, wz - uz * proj);
+  if (out.lengthSq() < 1e-8) {
+    // 共线兜底：取与法线非共线的确定性参考轴做叉积得到稳定切向量。
+    const rx = Math.abs(uy) < 0.9 ? 0 : 1;
+    const ry = Math.abs(uy) < 0.9 ? 1 : 0;
+    const rz = 0;
+    out.set(ry * uz - rz * uy, rz * ux - rx * uz, rx * uy - ry * ux);
+  }
+  return out.normalize();
+}
 
 export interface CloudOptions {
   /** 太阳方向（对象空间，场景每帧写入）：控制向阳面、自阴影、晚霞交界与夜面衰减。 */
@@ -103,8 +143,8 @@ const FRAGMENT = /* glsl */`
 
     float coverage = clamp(cumulus + cirrus * (1.0 - cumulus * 0.65), 0.0, 1.0);
 
-    // 相机高度淡入：贴地全透明，中空以上满显。
-    float altitude = smoothstep(30.0, 90.0, swCloudAltitude);
+    // 相机高度淡入：贴地与宽景全景（< 38）全透明不遮挡工厂，中空至轨道（95 以上）满显。
+    float altitude = smoothstep(38.0, 95.0, swCloudAltitude);
 
     // 物理日夜光照：向阳暖白、云底冷蓝、明暗交界暖橘晚霞、夜面深邃暗夜（不再泛灰）。
     float ndl = dot(nObj, sun);

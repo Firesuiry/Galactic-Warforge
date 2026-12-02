@@ -65,7 +65,7 @@ export const SKY_BIOME_PRESETS: Record<AtmosphereBiome, {
     horizon: SKY_HORIZON_LINEAR,
     horizonFog: FOG_HORIZON_LINEAR,
     ground: [0.082, 0.094, 0.106],
-    sun: '#ffe6c4',
+    sun: '#ffdcb0',
   },
   ice: {
     zenith: [0.032, 0.135, 0.385],
@@ -177,11 +177,12 @@ const SKY_FRAGMENT = /* glsl */ `
     vec3 midSky = mix(deepZenith, zenith * vec3(1.08, 1.24, 1.42), midScatter);
     vec3 sky = mix(midSky, horizon, horizonMist);
 
-    // 克制而清晰的光学 Mie 太阳光晕（聚焦太阳方向，不再把半片天空刷成米灰）。
+    // 克制而清晰的光学 Mie 太阳光晕 + 黄金时刻地平线暖金带（聚焦太阳方位，不把背光天空刷成米灰）。
     float mieTight = pow(max(sunDot, 0.0), 64.0) * 0.52;
-    float mieHalo = pow(max(sunDot, 0.0), 14.0) * 0.18 * (0.45 + 0.55 * horizonMist);
-    vec3 solarTint = sunColor * vec3(1.05, 0.96, 0.85);
-    sky += solarTint * (mieHalo + mieTight) * haze;
+    float mieHalo = pow(max(sunDot, 0.0), 14.0) * 0.19 * (0.45 + 0.55 * horizonMist);
+    float goldenBelt = pow(max(sunDot, 0.0), 4.0) * horizonMist * 0.16;
+    vec3 solarTint = sunColor * vec3(1.06, 0.94, 0.80);
+    sky += solarTint * (mieHalo + mieTight + goldenBelt) * haze;
 
     // 贴地高空薄云带（仅正常渲染，IBL 烘焙中用微弱天幕云纹丰富金属反射）。
     if (atmosphere > 0.01 && aboveHorizon > 0.004) {
@@ -356,11 +357,11 @@ export class SkyDome {
   }
 
   /**
-   * 按相机高度在天空与太空之间过渡：altitude ≤ 25 全天空，≥ 60 纯太空。
-   * 贴地机位（默认聚焦高度 7.7）总是 1；中空 60 的机位正好 0。
+   * 按相机高度在天空与太空之间过渡：altitude ≤ 40 全日光天空，60 为平流层大气弧过渡，≥ 75 纯太空。
+   * 宽景大规模工厂（altitude 32–48）保留丰沛日光天幕，不再过早发黑。
    */
   setAltitude(altitude: number) {
-    const t = 1 - THREE.MathUtils.smoothstep(altitude, 25, 60);
+    const t = 1 - THREE.MathUtils.smoothstep(altitude, 40, 75);
     this.uniforms.atmosphere.value = t;
     // 星点：天空里被大气洗淡，太空中恢复。
     this.uniforms.stars.value = THREE.MathUtils.lerp(0.24, 0.72, 1 - t);

@@ -13,7 +13,7 @@ describe('planet rendering budget', () => {
     expect(mobile).toEqual({
       pixelRatio: 1.25, samples: 0, shadowMapSize: 1024, bloom: true,
       ao: 'half', grade: true, flare: false, softShadows: true, envSize: 256,
-      cloudShadows: true, chromaticAberration: false, smaa: true,
+      cloudShadows: true, chromaticAberration: false, smaa: true, anisotropy: 8,
     });
     // 三档都走 SMAA：composer 目标不开 MSAA，抗锯齿由后处理链的 SMAA 负责。
     expect(renderQualitySettings('balanced', 1920, 3, 4).samples).toBe(0);
@@ -23,13 +23,13 @@ describe('planet rendering budget', () => {
     expect(renderQualitySettings('high', 390, 3, 2)).toEqual({
       pixelRatio: 2, samples: 0, shadowMapSize: 4096, bloom: true,
       ao: 'full', grade: true, flare: true, softShadows: true, envSize: 512,
-      cloudShadows: true, chromaticAberration: true, smaa: true,
+      cloudShadows: true, chromaticAberration: true, smaa: true, anisotropy: 16,
     });
     expect(renderQualitySettings('high', 1920, 1, 0).samples).toBe(0);
     expect(renderQualitySettings('low', 1920, 3, 4)).toEqual({
       pixelRatio: 1, samples: 0, shadowMapSize: 1024, bloom: false,
       ao: 'off', grade: true, flare: false, softShadows: false, envSize: 128,
-      cloudShadows: false, chromaticAberration: false, smaa: true,
+      cloudShadows: false, chromaticAberration: false, smaa: true, anisotropy: 2,
     });
   });
 
@@ -54,11 +54,12 @@ describe('planet rendering budget', () => {
     expect(swBalanced).toEqual({
       pixelRatio: 1, samples: 0, shadowMapSize: 1024, bloom: false,
       ao: 'off', grade: true, flare: false, softShadows: false, envSize: 128,
-      cloudShadows: false, chromaticAberration: false, smaa: false,
+      cloudShadows: false, chromaticAberration: false, smaa: false, anisotropy: 2,
     });
     const swHigh = renderQualitySettings('high', 1920, 2, 4, { software: true });
     expect(swHigh.ao).toBe('full');
     expect(swHigh.bloom).toBe(true);
+    expect(swHigh.anisotropy).toBe(16);
   });
 
   it('detects SwiftShader / llvmpipe via WebGL renderer info safely', () => {

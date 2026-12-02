@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 
-import { CameraMotion, cinematicTiltForAltitude, dampValue, EASING, MOTION, type MotionOutput } from './camera-motion';
+import {
+  CameraMotion,
+  cinematicFovForAltitude,
+  cinematicTiltForAltitude,
+  computeHorizonLookAhead,
+  dampValue,
+  EASING,
+  HORIZON_LOOKAHEAD_START_TILT,
+  MAX_CAMERA_TILT,
+  MOTION,
+  type MotionOutput,
+} from './camera-motion';
 
 /** 用固定步长把补间跑完，返回每帧的采样（3A §9：测试钩子立即生效，只有 UI 路径走这里）。 */
 function run(motion: CameraMotion, out: MotionOutput, from: number, to: number, stepMs: number) {
@@ -168,5 +179,35 @@ describe('镜头手感（3A §9）', () => {
     expect(low).toBeLessThanOrEqual(MOTION.pitchCurveMax);
     expect(dampValue(10, 20, 8, 0.016)).toBeGreaterThan(10);
     expect(dampValue(10, 20, 8, 0)).toBe(10);
+  });
+
+  it('地平线前视偏移：tilt ≤ 0.7 或全球视角恒为 0，高倾角（0.7..1.24）平滑单调展开', () => {
+    expect(MAX_CAMERA_TILT).toBeCloseTo(1.24, 6);
+    expect(computeHorizonLookAhead(0.65, 10, true)).toEqual({ forwardY: 0, liftZ: 0 });
+    expect(computeHorizonLookAhead(HORIZON_LOOKAHEAD_START_TILT, 10, true)).toEqual({ forwardY: 0, liftZ: 0 });
+    expect(computeHorizonLookAhead(1.24, 300, false)).toEqual({ forwardY: 0, liftZ: 0 });
+
+    const hero = computeHorizonLookAhead(0.90, 8, true);
+    const bus = computeHorizonLookAhead(1.04, 8, true);
+    const epic = computeHorizonLookAhead(1.10, 8, true);
+    const max = computeHorizonLookAhead(MAX_CAMERA_TILT, 8, true);
+    expect(hero.forwardY).toBeGreaterThan(0);
+    expect(bus.forwardY).toBeGreaterThan(hero.forwardY);
+    expect(epic.forwardY).toBeGreaterThan(bus.forwardY);
+    expect(max.forwardY).toBeGreaterThan(epic.forwardY);
+    expect(max.liftZ).toBeGreaterThan(0);
+  });
+
+  it('高度自适应 FOV：近景紧凑建筑感、远景宏大宽幅、全球视角平稳收敛回 43°', () => {
+    const closeFov = cinematicFovForAltitude(4, 1, true, 0.9);
+    const midFov = cinematicFovForAltitude(18, 1, true, 0.7);
+    const wideFov = cinematicFovForAltitude(70, 1, true, 0.6);
+    const epicFov = cinematicFovForAltitude(70, 1, true, 1.24);
+    const orbitFov = cinematicFovForAltitude(300, 1, false, 0);
+    expect(closeFov).toBeLessThan(midFov);
+    expect(wideFov).toBeGreaterThan(midFov);
+    expect(epicFov).toBeGreaterThanOrEqual(wideFov);
+    expect(epicFov).toBeLessThanOrEqual(48);
+    expect(orbitFov).toBeCloseTo(43, 6);
   });
 });

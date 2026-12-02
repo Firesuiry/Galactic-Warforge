@@ -91,3 +91,48 @@ describe('stopped buildings dim their glow per building (M5)', () => {
     batches.dispose(); runningOnly.dispose(); models.dispose();
   });
 });
+
+describe('co-material consolidation slashes megafactory static batches while preserving raycasting', () => {
+  it('consolidates 30+ diverse building types well below 120 static batches and resolves exact hit tiles', () => {
+    const models = new IndustrialModels();
+    const layer = new THREE.Group();
+    const diverseTypes = [
+      'mining_machine', 'advanced_mining_machine', 'oil_extractor', 'water_pump',
+      'arc_smelter', 'plane_smelter', 'negentropy_smelter',
+      'assembling_machine_mk1', 'assembling_machine_mk2', 'assembling_machine_mk3', 'recomposing_assembler',
+      'matrix_lab', 'self_evolution_lab',
+      'wind_turbine', 'thermal_power_plant', 'solar_panel', 'mini_fusion_power_plant', 'artificial_star', 'geothermal_power_station',
+      'tesla_tower', 'wireless_power_tower', 'satellite_substation', 'accumulator', 'accumulator_full', 'energy_exchanger',
+      'planetary_logistics_station', 'interstellar_logistics_station', 'depot_mk1', 'depot_mk2', 'storage_tank', 'supply_station',
+      'oil_refinery', 'chemical_plant', 'quantum_chemical_plant', 'fractionator', 'miniature_particle_collider',
+      'battlefield_analysis_base', 'barracks', 'spray_coater', 'traffic_monitor', 'splitter',
+    ];
+    const entries: StaticBatchEntry[] = [];
+    // 模拟巨型工厂：每种建筑 2–40 栋不等（共 ~240 栋建筑）
+    diverseTypes.forEach((type, idx) => {
+      const copies = type === 'wind_turbine' ? 40 : type === 'tesla_tower' ? 28 : type === 'arc_smelter' ? 20 : 3;
+      for (let c = 0; c < copies; c++) {
+        const root = models.building(type, 2.58, 2.58, true);
+        root.position.set(idx * 5, 0, c * 5);
+        layer.add(root);
+        entries.push({ root, layer, tile: { x: idx + 100, y: c + 200 } });
+      }
+    });
+    const batches = new StaticBatches();
+    batches.refresh(entries);
+    expect(batches.stats.batches).toBeLessThan(80);
+
+    // 验证合并批上的射线拾取仍精确命中对应的权威地块
+    layer.updateMatrixWorld(true);
+    const meshes = layer.children.filter(child => child instanceof THREE.InstancedMesh) as THREE.InstancedMesh[];
+    const sampleEntry = entries[0];
+    const target = sampleEntry.root.position.clone().add(new THREE.Vector3(0, 0.25, 0));
+    const ray = new THREE.Raycaster(target.clone().add(new THREE.Vector3(0, 10, 0)), new THREE.Vector3(0, -1, 0));
+    const hits = ray.intersectObjects(meshes, false);
+    expect(hits.length).toBeGreaterThan(0);
+    expect(batches.resolveHit(hits[0])).toEqual(sampleEntry.tile);
+
+    batches.dispose();
+    models.dispose();
+  });
+});

@@ -4,17 +4,28 @@
  * - `buildSelectionItems`：选中建筑 → **一个**以占地中心为圆心的四角括号 + 地面光晕，
  *   选中单位 → 细环 + 方向三角，悬停 → 同款更淡；
  * - `buildHoloTasks`：施工任务 → 全息模型输入（建筑类型、占地、进度）；
- * - `buildSupplyAuras`：补给站/补给车 → 补给光环条目（判定口径与旧 `updateStaticMarks` 一致）。
+ * - `buildSupplyAuras`：补给站/补给车 → 补给光环条目（判定口径与旧 `updateStaticMarks` 一致）；
+ * - `buildPowerGridLinks`：权威 `networks.power_links` → 垂链高压缆线输入（附带建筑类型、占地与通电状态）；
+ * - `buildLogisticsHubs`：可见物流枢纽 → 巡航无人机航廊节点。
  */
 
 import type { PlanetThreeData } from '../../planet-three-scene';
-import { getBuildingFootprint, toTilePoint, type SelectedEntity, type TilePoint } from '../../model';
-import type { Building, CatalogView, ConstructionTaskView } from '@shared/types';
+import { getBuildingFootprint, getItemCatalogEntry, toTilePoint, type SelectedEntity, type TilePoint } from '../../model';
+import { getItemColorValue } from '../../item-colors';
+import type { Building, CatalogView, ConstructionTaskView, ItemInventory } from '@shared/types';
 import { constructionBarProgress, footprintCenterTile } from '../../three/tactical-overlays';
+import { logisticsFlightNormal } from '../logistics-flight';
+import { tileNormal } from '../projection';
 import { surfaceOffset } from '@shared/surface';
 import { SELECTION_COLORS, type SelectionItem } from './selection';
 import type { HoloTask } from './construction-holo';
 import { supplyAurasFrom, type SupplyAuraItem } from './supply-aura';
+import {
+  isLogisticsHubType,
+  type AuthoritativeLogisticsUnitInput,
+  type LogisticsHubNode,
+  type PowerGridLinkInput,
+} from './factory-vfx';
 
 interface SelectionInteraction {
   selected: SelectedEntity | null;
@@ -127,4 +138,140 @@ export function buildSupplyAuras(data: PlanetThreeData): SupplyAuraItem[] {
     data.playerId,
     (type, kind) => (kind === 'building' ? buildingRadius.get(type) ?? 0 : unitRadius.get(type) ?? 0),
   );
+}
+
+/** 权威电网连线 → 垂链高压缆线输入（按两端建筑类型/占地定位冠顶挂点，过滤未探索格）。 */
+export function buildPowerGridLinks(
+  data: PlanetThreeData,
+  known: (tile: TilePoint) => boolean,
+): PowerGridLinkInput[] {
+  const links = data.networks?.power_links ?? [];
+  if (links.length === 0) return [];
+  const buildings = data.planet.buildings ?? {};
+  const result: PowerGridLinkInput[] = [];
+  for (const link of links) {
+    if (!known(link.from_position) || !known(link.to_position)) continue;
+    const fromB = link.from_building_id ? buildings[link.from_building_id] : undefined;
+    const toB = link.to_building_id ? buildings[link.to_building_id] : undefined;
+    const powered = fromB?.runtime?.state !== 'no_power' && toB?.runtime?.state !== 'no_power';
+    result.push({
+      from: { x: link.from_position.x, y: link.from_position.y },
+      to: { x: link.to_position.x, y: link.to_position.y },
+      fromType: fromB?.type,
+      toType: toB?.type,
+      fromFootprint: fromB ? getBuildingFootprint(fromB) : undefined,
+      toFootprint: toB ? getBuildingFootprint(toB) : undefined,
+      powered,
+    });
+  }
+  return result;
+}
+
+/** 可见物流枢纽 → 巡航无人机航廊节点（PLS / ILS / 补给站 / 储物仓 Mk.II）。 */
+export function buildLogisticsHubs(
+  data: PlanetThreeData,
+  visible: (tile: TilePoint) => boolean,
+): LogisticsHubNode[] {
+  const buildings = data.planet.buildings ?? {};
+  const hubs: LogisticsHubNode[] = [];
+  for (const building of Object.values(buildings)) {
+    if (!isLogisticsHubType(building.type)) continue;
+    if (building.hp !== undefined && building.hp <= 0) continue;
+    if (building.owner_id !== data.playerId && !visible(building.position)) continue;
+    const state = building.runtime?.state;
+    const active = state !== 'no_power' && state !== 'paused';
+    hubs.push({
+      id: building.id,
+      type: building.type,
+      position: { x: building.position.x, y: building.position.y },
+      footprint: getBuildingFootprint(building),
+      active,
+    });
+  }
+  return hubs;
+}
+
+function primaryCargoColor(cargo: ItemInventory | undefined, catalog: CatalogView | undefined): string | undefined {
+  if (!cargo) return undefined;
+  for (const [itemId, quantity] of Object.entries(cargo)) {
+    if (quantity > 0) {
+      return getItemColorValue(itemId, getItemCatalogEntry(catalog, itemId)?.color);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 权威运行态物流载具（`logistics_drones` / `logistics_ships` / `logistics_bots`）→
+ * 批量实例化渲染输入（保留准确可见性、星际巡航过滤、抛物线飞行高度与底挂货物色）。
+ */
+export function buildLogisticsUnits(
+  data: PlanetThreeData,
+  visible: (tile: TilePoint) => boolean,
+): AuthoritativeLogisticsUnitInput[] {
+  const runtime = data.runtime;
+  if (!runtime) return [];
+  const { planet, playerId, catalog } = data;
+  const faceSize = planet.surface.face_size;
+  const result: AuthoritativeLogisticsUnitInput[] = [];
+
+  for (const drone of [...(runtime.logistics_drones ?? []), ...(runtime.logistics_ships ?? [])]) {
+    if (!visible(drone.position)) continue;
+    if ('current_planet_id' in drone && drone.current_planet_id && drone.current_planet_id !== planet.planet_id) continue;
+    const isShip = 'warp_speed' in drone || 'target_planet_id' in drone;
+    const interplanetary = 'target_planet_id' in drone && Boolean(drone.target_planet_id) && drone.target_planet_id !== planet.planet_id;
+    // 星际运输船进入跨星系巡航段后离开本行星地表。
+    if (interplanetary && drone.status === 'in_flight') continue;
+
+    const airborne = drone.status === 'takeoff' || drone.status === 'in_flight' || drone.status === 'landing';
+    const normal = interplanetary ? tileNormal(drone.position, faceSize) : logisticsFlightNormal(drone, faceSize);
+    const targetNormal = !interplanetary && drone.target_pos ? tileNormal(drone.target_pos, faceSize) : undefined;
+
+    let altitude = 0.55;
+    if (airborne) {
+      if (interplanetary) {
+        altitude = drone.status === 'takeoff' ? 2.4 : 1.65;
+      } else if (drone.status === 'in_flight' && drone.travel_ticks > 0 && targetNormal) {
+        const progress = Math.max(0, Math.min(1, 1 - drone.remaining_ticks / drone.travel_ticks));
+        const startNormal = tileNormal(drone.position, faceSize);
+        const spanTiles = (startNormal.angleTo(targetNormal) / (Math.PI * 0.5)) * faceSize;
+        const arcLift = Math.min(4.2, Math.max(1.2, spanTiles * 0.14));
+        altitude = 1.55 + Math.sin(progress * Math.PI) * arcLift;
+      } else {
+        altitude = 1.65;
+      }
+    }
+
+    result.push({
+      id: `logistics:${drone.id}`,
+      kind: isShip ? 'ship' : 'drone',
+      faction: drone.owner_id === playerId ? 'own' : 'enemy',
+      normal,
+      targetNormal,
+      altitude,
+      airborne,
+      verticalLaunch: interplanetary && airborne,
+      cargoColor: primaryCargoColor(drone.cargo, catalog),
+    });
+  }
+
+  for (const bot of runtime.logistics_bots ?? []) {
+    if (bot.status === 'idle' || !visible(bot.position)) continue;
+    const airborne = bot.status === 'takeoff' || bot.status === 'in_flight' || bot.status === 'landing';
+    const normal = tileNormal(bot.position, faceSize);
+    const targetNormal = bot.target_pos ? tileNormal(bot.target_pos, faceSize) : undefined;
+    const altitude = bot.status === 'stranded' ? 0.08 : bot.status === 'in_flight' ? 1.15 : 0.72;
+    result.push({
+      id: `logistics-bot:${bot.id}`,
+      kind: 'bot',
+      faction: bot.owner_id === playerId ? 'own' : 'enemy',
+      normal,
+      targetNormal,
+      altitude,
+      airborne,
+      cargoColor: primaryCargoColor(bot.cargo, catalog),
+    });
+  }
+
+  return result;
 }

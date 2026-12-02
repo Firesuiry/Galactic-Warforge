@@ -30,9 +30,23 @@ export type StatusLightState = 'running' | 'idle' | 'noPower';
  * `top` 覆盖包围盒顶（单位格），用于包围盒会被动画件撑大的类型。
  */
 const LIGHT_OFFSETS: Record<string, { x: number; z: number; top?: number }> = {
-  wind_turbine: { x: 0.55, z: -0.75, top: 1.52 },
-  solar_panel: { x: 0.7, z: 0.7 },
-  logistics_station: { x: 0.68, z: 0.68 },
+  // 旋转叶片/高耸尖塔类显式指定肩部/平台灯位，防止灯珠悬空飘在高塔尖端外侧。
+  wind_turbine: { x: 0.48, z: -0.70, top: 1.54 },
+  solar_panel: { x: 0.72, z: 0.68, top: 0.56 },
+  planetary_logistics_station: { x: 0.66, z: 0.66, top: 1.40 },
+  interstellar_logistics_station: { x: 0.62, z: 0.62, top: 1.98 },
+  logistics_station: { x: 0.66, z: 0.66, top: 1.40 },
+  matrix_lab: { x: 0.60, z: 0.60, top: 1.46 },
+  self_evolution_lab: { x: 0.60, z: 0.60, top: 1.74 },
+  tesla_tower: { x: 0.45, z: 0.45, top: 1.06 },
+  wireless_power_tower: { x: 0.45, z: 0.45, top: 1.38 },
+  satellite_substation: { x: 0.58, z: 0.58, top: 0.80 },
+  thermal_power_plant: { x: 0.56, z: 0.56, top: 0.62 },
+  oil_refinery: { x: 0.56, z: 0.56, top: 0.86 },
+  oil_extractor: { x: 0.58, z: -0.52, top: 0.62 },
+  artificial_star: { x: 0.62, z: 0.62, top: 0.90 },
+  negentropy_smelter: { x: 0.58, z: 0.58, top: 0.96 },
+  recomposing_assembler: { x: 0.58, z: 0.58, top: 0.88 },
   miniature_particle_collider: { x: 0.55, z: 0.55 },
   gun_turret: { x: 0.55, z: 0.55 },
 };

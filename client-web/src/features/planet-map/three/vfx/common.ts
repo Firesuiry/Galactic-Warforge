@@ -1,5 +1,5 @@
 /**
- * VFX 基础：确定性随机、平滑曲线、档位表与 HDR 辉光标定。
+ * VFX 基础：确定性随机、平滑曲线、档位表、行星风场与 HDR 辉光标定。
  *
  * 硬约束（docs/guide/3A画质.md §2）：所有新动画/噪声/粒子遵守 `?freeze=1` 与
  * reduced-motion；冻结后画面是时间的纯函数（固定相位、固定随机种子）。
@@ -9,18 +9,23 @@
 
 import type { PlanetRenderQuality } from '../render-quality';
 import { EMISSIVE_TIERS } from '../palette';
+export { PLANETARY_WIND, PLANETARY_WIND_OBJECT, planetaryWindTangent } from '../clouds';
 
 /**
- * 与全队 `EMISSIVE_TIERS`（ACESFilmic exposure=0.92, UnrealBloomPass threshold=1.18）对齐的 HDR 增益档位：
+ * 与全队 `EMISSIVE_TIERS`（ACESFilmic exposure=0.92, UnrealBloomPass threshold=1.20）对齐的 HDR 增益档位：
  * - subtle: 0.40（低于 bloom 阈值，无光晕）
- * - indicator: 1.65（紧致清晰的状态/指示辉光）
+ * - beacon: 1.45（紧致清晰的状态/信标/电塔绝缘子微辉光）
+ * - indicator: 1.65（清晰状态指示）
+ * - machinery: 2.35（工业熔炉余烬/焊花/高压脉冲，克制不糊屏）
  * - core: 3.40（能量核/护盾/施工光缝）
- * - weapon: 6.40 / weaponPeak: 8.00（武器弹道核心/枪口闪光/冲击波锋面）
+ * - weapon: 6.50 / weaponPeak: 8.50（武器弹道核心/枪口闪光/冲击波锋面）
  * - coolBoost: 1.25（Rec.709 亮度补偿：纯青/蓝/品红需要 ~1.25× 才能与暖橙达到同等 bloom 权重）
  */
 export const VFX_HDR = {
   subtle: EMISSIVE_TIERS.subtle,
+  beacon: EMISSIVE_TIERS.beacon,
   indicator: EMISSIVE_TIERS.indicator,
+  machinery: EMISSIVE_TIERS.machinery,
   core: EMISSIVE_TIERS.core,
   weapon: EMISSIVE_TIERS.weapon,
   weaponPeak: EMISSIVE_TIERS.weaponPeak,
@@ -52,7 +57,7 @@ export function smoothstep(edge0: number, edge1: number, x: number): number {
 }
 
 /**
- * 每档粒子上限与发射率系数。`low` 只砍开销大的项（数量、点光源、序列帧），
+ * 每档粒子上限、发射率系数与物流无人机上限。`low` 只砍开销大的项（数量、点光源、无人机），
  * 画面构成不变：每种特效至少保留 1 个发射器与最小粒子数。
  */
 export interface VfxQualitySettings {
@@ -66,10 +71,12 @@ export interface VfxQualitySettings {
   industry: boolean;
   /** 地面焦痕贴花上限（战斗焦痕池容量）。 */
   decals: number;
+  /** 实例化巡航物流无人机上限。 */
+  maxDrones: number;
 }
 
 export const VFX_QUALITY: Record<PlanetRenderQuality, VfxQualitySettings> = {
-  low: { particleLimit: 900, emissionScale: 0.45, dynamicLights: 0, industry: true, decals: 12 },
-  balanced: { particleLimit: 2600, emissionScale: 0.8, dynamicLights: 2, industry: true, decals: 24 },
-  high: { particleLimit: 5000, emissionScale: 1, dynamicLights: 4, industry: true, decals: 32 },
+  low: { particleLimit: 1400, emissionScale: 0.45, dynamicLights: 0, industry: true, decals: 12, maxDrones: 14 },
+  balanced: { particleLimit: 4000, emissionScale: 0.8, dynamicLights: 2, industry: true, decals: 24, maxDrones: 28 },
+  high: { particleLimit: 8000, emissionScale: 1, dynamicLights: 4, industry: true, decals: 32, maxDrones: 48 },
 };

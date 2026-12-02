@@ -106,4 +106,35 @@ describe('HDR 选择性泛光标定（与 lighting-post 共享阈值对齐）', 
     expect(PARTICLE_STYLES.steam.hdr ?? 1).toBeLessThanOrEqual(1);
     expect(PARTICLE_STYLES.dust.hdr ?? 1).toBeLessThanOrEqual(1);
   });
+
+  it('帧末合并 GPU 上传：单帧 50 次发射只在 flush() 时递增 1 次 attribute.version', () => {
+    const system = new ParticleSystem(new THREE.Group(), VFX_QUALITY.high);
+    const points = system.group.children[0] as THREE.Points;
+    const emitTime = points.geometry.getAttribute('emitTime') as THREE.BufferAttribute;
+    const versionBefore = emitTime.version;
+
+    for (let i = 0; i < 50; i++) system.emit(PARTICLE_STYLES.spark, burst(2, i + 1));
+    // 发射期间未逐批触发 GPU needsUpdate。
+    expect(emitTime.version).toBe(versionBefore);
+
+    expect(system.flush()).toBe(true);
+    expect(emitTime.version).toBe(versionBefore + 1);
+    // 无新写入时再次 flush 是空操作。
+    expect(system.flush()).toBe(false);
+    expect(emitTime.version).toBe(versionBefore + 1);
+    system.dispose();
+  });
+
+  it('碎屑重力方向修正为正值下坠，additive 材质关闭大气雾，容量随 high/balanced 扩展', () => {
+    expect(PARTICLE_STYLES.debris.gravity).toBeCloseTo(5.5, 6);
+    expect(VFX_QUALITY.high.particleLimit).toBe(8000);
+    expect(VFX_QUALITY.balanced.particleLimit).toBe(4000);
+
+    const system = new ParticleSystem(new THREE.Group(), VFX_QUALITY.high);
+    const additiveMat = (system.group.children[0] as THREE.Points).material as THREE.ShaderMaterial;
+    expect(additiveMat.fog).toBe(false);
+    system.setWind([-0.83205, 0, -0.5547], 0.75);
+    expect((additiveMat.uniforms.uWindObject.value as THREE.Vector3).length()).toBeCloseTo(1, 5);
+    system.dispose();
+  });
 });

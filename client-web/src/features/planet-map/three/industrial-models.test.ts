@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import * as THREE from 'three';
-import { IndustrialModels } from './industrial-models';
+import { BUILDING_ANCHORS, IndustrialModels, buildingVerticalScale, getBuildingAnchors } from './industrial-models';
 
 it('stops mechanical production animation when authoritative runtime is not running and resumes without replacing the model', () => {
   const assets = new IndustrialModels();
@@ -89,12 +89,23 @@ it('breathes running glow pieces and freezes at a fixed phase', () => {
   assets.dispose();
 });
 
-it('keeps every procedural building inside the 6k triangle budget', () => {
+it('keeps every procedural building inside the lean triangle budget and distinguishes tier silhouettes', () => {
   const assets = new IndustrialModels();
-  const types = ['headquarters', 'battlefield_analysis_base', 'mining_machine', 'arc_smelter', 'matrix_laboratory',
-    'wind_turbine', 'tesla_tower', 'solar_panel', 'accumulator', 'logistics_station', 'storage', 'liquid_storage_tank',
-    'gun_turret', 'oil_refinery', 'assembling_machine_mk1', 'spray_coater', 'fractionator', 'miniature_particle_collider',
-    'traffic_monitor', 'splitter', 'conveyor_belt_mk1', 'logistics_distributor'];
+  const types = [
+    'headquarters', 'battlefield_analysis_base', 'barracks',
+    'mining_machine', 'advanced_mining_machine', 'oil_extractor', 'water_pump',
+    'arc_smelter', 'plane_smelter', 'negentropy_smelter',
+    'assembling_machine_mk1', 'assembling_machine_mk2', 'assembling_machine_mk3', 'recomposing_assembler',
+    'matrix_lab', 'self_evolution_lab',
+    'wind_turbine', 'thermal_power_plant', 'solar_panel', 'mini_fusion_power_plant', 'artificial_star', 'geothermal_power_station',
+    'tesla_tower', 'wireless_power_tower', 'satellite_substation', 'accumulator', 'accumulator_full', 'energy_exchanger',
+    'planetary_logistics_station', 'interstellar_logistics_station', 'depot_mk1', 'depot_mk2', 'storage_tank', 'supply_station',
+    'oil_refinery', 'chemical_plant', 'quantum_chemical_plant', 'fractionator', 'miniature_particle_collider',
+    'ray_receiver', 'airfield', 'vehicle_factory', 'vertical_launching_silo',
+    'em_rail_ejector', 'planetary_shield_generator', 'signal_tower', 'jammer_tower', 'automatic_piler', 'orbital_collector',
+    'gauss_turret', 'laser_turret', 'missile_turret', 'plasma_turret', 'sr_plasma_turret', 'anti_air_turret', 'implosion_cannon',
+    'gun_turret', 'spray_coater', 'traffic_monitor', 'splitter', 'conveyor_belt_mk1', 'logistics_distributor',
+  ];
   const triangles = (group: THREE.Group) => {
     let total = 0;
     group.traverse((object) => {
@@ -104,9 +115,98 @@ it('keeps every procedural building inside the 6k triangle budget', () => {
     });
     return total;
   };
+  const heightOf = (type: string, fp = 3) => {
+    const group = assets.building(type, fp * 0.86, fp * 0.86, true);
+    return new THREE.Box3().setFromObject(group).getSize(new THREE.Vector3()).y;
+  };
   for (const type of types) {
     const group = assets.building(type, 3, 3, true);
-    expect(triangles(group), type).toBeLessThanOrEqual(6000);
+    expect(triangles(group), type).toBeLessThanOrEqual(2500);
+    expect(triangles(group), type).toBeGreaterThan(20);
   }
+  // 阶梯轮廓高度差：ILS 明显高于 PLS，自演化研究站高于矩阵研究站，无线输电塔高于感应塔，磁化等离子炮高于普通等离子塔。
+  expect(heightOf('interstellar_logistics_station', 5)).toBeGreaterThan(heightOf('planetary_logistics_station', 5) * 1.3);
+  expect(heightOf('self_evolution_lab', 3)).toBeGreaterThan(heightOf('matrix_lab', 3) * 1.12);
+  expect(heightOf('wireless_power_tower', 1)).toBeGreaterThan(heightOf('tesla_tower', 1) * 1.18);
+  expect(heightOf('sr_plasma_turret', 2)).toBeGreaterThan(heightOf('plasma_turret', 2) * 1.12);
+  // 锚点助手覆盖核心建筑与毕业地标，且竖向缩放口径一致。
+  expect(getBuildingAnchors('interstellar_logistics_station').landingDeck).toBeDefined();
+  expect(getBuildingAnchors('airfield').landingDeck).toBeDefined();
+  expect(getBuildingAnchors('ray_receiver').vfxAnchor).toBeDefined();
+  expect(getBuildingAnchors('tesla_tower').powerCrown).toBeDefined();
+  expect(BUILDING_ANCHORS.arc_smelter.vfxAnchor).toBeDefined();
+  expect(buildingVerticalScale(0.86, 0.86)).toBeCloseTo(0.8, 6);
+  assets.dispose();
+});
+
+it('gives every procedural turret a centered aimable turret-barrel node and disables shadow casting on emissive/glass parts', () => {
+  const assets = new IndustrialModels();
+  for (const type of [
+    'gauss_turret', 'laser_turret', 'missile_turret', 'plasma_turret',
+    'sr_plasma_turret', 'anti_air_turret', 'implosion_cannon',
+  ]) {
+    const turret = assets.building(type, 2 * 0.86, 2 * 0.86, true);
+    const base = turret.getObjectByName('turret-base');
+    const barrel = turret.getObjectByName('turret-barrel');
+    expect(base, `${type} 缺 turret-base`).toBeDefined();
+    expect(barrel, `${type} 缺 turret-barrel`).toBeDefined();
+    // 旋转轴严格位于中心 XZ = (0, 0)，由 DynamicBatches 接管且不受自动自旋影响（speed === 0）。
+    expect(barrel!.position.x, type).toBe(0);
+    expect(barrel!.position.z, type).toBe(0);
+    expect(barrel!.userData.industrialRotation).toEqual({ kind: 'spin', axis: 'y', speed: 0 });
+    let hasSolidCaster = false;
+    turret.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return;
+      const mat = object.material as THREE.MeshStandardMaterial;
+      if (mat.userData.glowFinish || mat.transparent) {
+        expect(object.castShadow, `${type} 发光/玻璃件不应投射阴影`).toBe(false);
+      } else if (object.castShadow) {
+        hasSolidCaster = true;
+      }
+    });
+    expect(hasSolidCaster, `${type} 主体装甲应投射建筑阴影`).toBe(true);
+  }
+  assets.dispose();
+});
+
+it('animates spin, reciprocating gantry, and nodding pumpjack assemblies and pauses cleanly when inactive', () => {
+  const assets = new IndustrialModels();
+  const assembler1 = assets.building('assembling_machine_mk1', 2.58, 2.58, true);
+  const assembler2 = assets.building('assembling_machine_mk2', 2.58, 2.58, true);
+  const pumpjack = assets.building('oil_extractor', 2.58, 2.58, true);
+
+  const findMotion = (root: THREE.Group, kind: string) => {
+    let found: THREE.Object3D | undefined;
+    root.traverse((obj) => { if (obj.userData.industrialRotation?.kind === kind) found = obj; });
+    return found;
+  };
+  const press = findMotion(assembler1, 'reciprocate');
+  const carriage = findMotion(assembler2, 'reciprocate');
+  const beam = findMotion(pumpjack, 'nod');
+  expect(press).toBeDefined();
+  expect(carriage).toBeDefined();
+  expect(beam).toBeDefined();
+
+  const pressY0 = press!.position.y;
+  const carriageX0 = carriage!.position.x;
+  const beamRot0 = beam!.rotation.x;
+
+  // 停机时冻结不动
+  assembler1.userData.industryActive = false;
+  assembler2.userData.industryActive = false;
+  pumpjack.userData.industryActive = false;
+  assets.animate(1, 0.05);
+  expect(press!.position.y).toBe(pressY0);
+  expect(carriage!.position.x).toBe(carriageX0);
+  expect(beam!.rotation.x).toBe(beamRot0);
+
+  // 启动后平滑往复/点头运动
+  assembler1.userData.industryActive = true;
+  assembler2.userData.industryActive = true;
+  pumpjack.userData.industryActive = true;
+  assets.animate(2, 0.05);
+  expect(press!.position.y).not.toBe(pressY0);
+  expect(carriage!.position.x).not.toBe(carriageX0);
+  expect(beam!.rotation.x).not.toBe(beamRot0);
   assets.dispose();
 });

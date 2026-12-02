@@ -69,7 +69,10 @@ export class DynamicBatches {
         // StaticBatches may already hide rigid meshes. Animated groups are retained
         // even when initially hidden so showing one later requires no structural rebuild.
         object.updateMatrix();
-        const nextReach = reach + object.position.length() * parentScale;
+        const motionAmp = typeof object.userData.industrialRotation?.amplitude === 'number'
+          ? Math.abs(object.userData.industrialRotation.amplitude)
+          : 0;
+        const nextReach = reach + (object.position.length() + motionAmp) * parentScale;
         const nextScale = parentScale * object.matrix.getMaxScaleOnAxis();
         let anchor = parentAnchor;
         let transform = new THREE.Matrix4().multiplyMatrices(relative, object.matrix);

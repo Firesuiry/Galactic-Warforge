@@ -76,6 +76,7 @@ describe('调色 pass 颗粒相位（冻结确定性）', () => {
     expect(uniforms.chromaticAberration.value).toBe(0);
     const frag = (pass as unknown as { material: { fragmentShader: string } }).material.fragmentShader;
     expect(frag).toContain('toeProtect');
+    expect(frag).toContain('isnan(color.r) || isinf(color.r)');
     pass.dispose();
   });
 });

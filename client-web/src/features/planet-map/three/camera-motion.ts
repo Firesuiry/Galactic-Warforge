@@ -22,6 +22,12 @@ export const EASING = {
   inOutCubic: (t: number) => (t < .5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2),
 };
 
+/** 低倾角最大俯仰角（rad）：从 1.1 扩展到 1.24，支持史诗地平线掠地天际线构图。 */
+export const MAX_CAMERA_TILT = 1.24;
+
+/** 触发前向地平线凝视偏移的起始俯仰角（rad）：≤0.7 保持垂直/战术居中，>0.7 平滑抬望天际线。 */
+export const HORIZON_LOOKAHEAD_START_TILT = 0.7;
+
 export const MOTION = {
   dragInertia: 300,
   wheel: 180,
@@ -31,14 +37,70 @@ export const MOTION = {
   /** 近地俯仰曲线参数（格高阈值与最大俯仰增量，保证电影感近景同时不遮挡地面操作）。 */
   pitchCurveStartTiles: 22,
   pitchCurveEndTiles: 3.5,
-  pitchCurveBoost: 0.24,
-  pitchCurveMax: 1.02,
+  pitchCurveBoost: 0.28,
+  pitchCurveMax: 1.12,
 };
 
 /** 帧率无关指数阻尼插值（dt 秒，lambda 为响应速率 1/s）。 */
 export function dampValue(current: number, target: number, lambda: number, dt: number): number {
   if (!(dt > 0) || !(lambda > 0)) return current;
   return current + (target - current) * (1 - Math.exp(-lambda * dt));
+}
+
+/**
+ * 低倾角渐进地平线前视偏移（纯函数、确定性）：
+ * - `tilt <= 0.7` 或全球视角：偏移恒为 0，战术/俯视画面严格居中；
+ * - `tilt > 0.7`：随俯仰平滑向前推进视点目标并轻微抬升天际线视高，让主总线/物流天际线/
+ *   史诗地平线机位自然望向弯曲行星地平线与高塔剪影，同时保留聚焦点在画面下三分之一黄金线内。
+ */
+export function computeHorizonLookAhead(
+  tilt: number,
+  altitude: number,
+  groundView: boolean,
+  radius = 100,
+): { forwardY: number; liftZ: number } {
+  if (!groundView || !Number.isFinite(tilt) || !Number.isFinite(altitude) || !(altitude > 0)) {
+    return { forwardY: 0, liftZ: 0 };
+  }
+  if (tilt <= HORIZON_LOOKAHEAD_START_TILT) return { forwardY: 0, liftZ: 0 };
+  const raw = THREE.MathUtils.clamp(
+    (tilt - HORIZON_LOOKAHEAD_START_TILT) / (MAX_CAMERA_TILT - HORIZON_LOOKAHEAD_START_TILT),
+    0,
+    1,
+  );
+  const smooth = raw * raw * (3 - 2 * raw);
+  // 幂次缓起：0.88–0.92 单体英雄特写仅轻微前移保持居中，1.04–1.24 史诗低倾角充分展开地平线。
+  const shaped = Math.pow(smooth, 1.55);
+  return {
+    forwardY: Math.min(radius * 0.42, altitude * 0.92 * shaped),
+    liftZ: Math.min(radius * 0.08, altitude * 0.08 * shaped),
+  };
+}
+
+/**
+ * 高度自适应电影感视野角 FOV（度，纯函数、确定性）：
+ * - 近景建筑特写（≤8 格）：紧凑建筑长焦感 `39.5°`，减少边角畸变、凸显单体气势；
+ * - 中景生产区（~18 格）：标准 `43°`；
+ * - 宏大全景与低倾角地平线：平滑拓宽至 `46.5°–48°`，强化巨型工厂的宏大纵深；
+ * - 全球轨道视角：平滑收敛回 `43°`，星球球体比例端正无鱼眼。
+ */
+export function cinematicFovForAltitude(
+  altitude: number,
+  tileScale: number,
+  groundView: boolean,
+  tilt = 0,
+): number {
+  const baseOrbitFov = 43;
+  if (!groundView || !Number.isFinite(altitude) || !(altitude > 0) || !(tileScale > 0)) {
+    return baseOrbitFov;
+  }
+  const altTiles = altitude / tileScale;
+  const closeToWide = THREE.MathUtils.smoothstep(altTiles, 8, 64);
+  const groundFov = THREE.MathUtils.lerp(39.5, 46.5, closeToWide);
+  const tiltBonus = THREE.MathUtils.smoothstep(tilt, 0.85, MAX_CAMERA_TILT) * 1.8;
+  // 逼近轨道视角高度（120..190）时平滑收回标准 43°，消除地面↔全球跳变。
+  const orbitBlend = THREE.MathUtils.smoothstep(altitude, 120, 190);
+  return THREE.MathUtils.lerp(Math.min(48, groundFov + tiltBonus), baseOrbitFov, orbitBlend);
 }
 
 /**

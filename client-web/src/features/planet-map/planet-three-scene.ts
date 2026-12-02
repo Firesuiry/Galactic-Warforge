@@ -6,25 +6,27 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
-import { createPlanetSurface, updatePlanetSurface, updatePlanetSurfaceTime, updatePlanetSurfaceView, disposePlanetSurface, setPlanetSurfaceFog } from './three/terrain';
+import { createPlanetSurface, updatePlanetSurface, updatePlanetSurfaceTime, updatePlanetSurfaceView, disposePlanetSurface, setPlanetSurfaceFog, setPlanetSurfaceAnisotropy } from './three/terrain';
 import { IndustrialModels } from './three/industrial-models';
 import { CombatEffects, specsFromCombatEvent, type CombatPoint } from './three/combat-effects';
 import { createSpace } from './three/space';
-import { createClouds, disposeClouds, updateClouds } from './three/clouds';
+import { createClouds, disposeClouds, PLANETARY_WIND, updateClouds } from './three/clouds';
 import { createSkyEnvironment, skyIblObserver, type AtmosphereBiome } from './three/atmosphere';
-import { AtmosphericFog } from './three/atmospheric-fog';
-import { CameraMotion, cinematicTiltForAltitude, type MotionOutput } from './three/camera-motion';
-import { LIGHTING_CALIBRATION } from './three/palette';
+import { AtmosphericFog, canReceiveFog } from './three/atmospheric-fog';
+import { CameraMotion, cinematicFovForAltitude, cinematicTiltForAltitude, computeHorizonLookAhead, MAX_CAMERA_TILT, type MotionOutput } from './three/camera-motion';
+import { ENVIRONMENT, LIGHTING_CALIBRATION, SUN_RIG } from './three/palette';
+import { hardenBloomHighPass, hardenOutputPass } from './three/post/bloom-guard';
 import { GradePass } from './three/post/grade-pass';
 import { SunFlare } from './three/post/sun-flare';
 import { aoDepthBoundToReadBuffer, bindAoDepth } from './three/post/ao-depth';
 import { useDeterministicAoNoise } from './three/post/ao-noise';
 import { AoProbe, type AoStats } from './three/post/ao-probe';
+import { computeObliqueShadowFrustum } from './three/post/shadow-frustum';
 import { isSoftwareWebGLRenderer, parseRenderQuality, renderQualitySettings, type PlanetRenderQuality, type PlanetRenderSettings } from './three/render-quality';
 import { tileNormal, tileQuad, normalTile, tileFrame, surfaceTileSize } from './three/projection';
 import { groundViewAtAltitude } from './planet-three-status';
 import { ghostArrowGeometry, ghostArrowTransform, sorterGhostArrowGeometry } from './three/ghost-arrow';
-import { SORTER_GHOST_COLOR, SorterRigs, groundBuildingMap } from './three/sorter-rig';
+import { SORTER_GHOST_COLOR, SorterRigs, groundBuildingMap, type SorterTransferFlash } from './three/sorter-rig';
 import { createOreDeposit, disposeOreDeposits, preloadOreRocks, setOreDepositTime } from './three/ore-deposits';
 import { createSurfaceDressing, disposeSurfaceDressing, dressingVisibleAt, preloadDressingRocks } from './three/surface-dressing';
 import type { RockMeshAsset } from './three/terrain/rock-meshes';
@@ -33,14 +35,14 @@ import { IndustrialActivity, type ActivitySource } from './three/industrial-acti
 import { StaticBatches } from './three/static-batches';
 import { DynamicBatches } from './three/dynamic-batches';
 import { StatusLights } from './three/status-lights';
-import { setIndustrialTileScale } from './three/industrial-materials';
-import { ConveyorGeometry } from './three/conveyor-geometry';
+import { onIndustrialMaterialsReady, setIndustrialTileScale } from './three/industrial-materials';
+import { setIndustrialAnisotropy } from './three/industrial-surfaces';
+import { ConveyorGeometry, setConveyorAnisotropy, updateConveyorShaderTime } from './three/conveyor-geometry';
 import { BELT_LEVEL_HEIGHT, MAX_BELT_ELEVATION, beltElevation } from './logistics-tier';
 import { LogisticsDirectionMarks, disposeLogisticsTextures } from './three/logistics-marks';
 import { beltDeadEnds } from './sorter-filter';
 import { blockedBeltMarks } from './belt-blocked-marks';
 import { logisticsArrows, stepTile, buildGhostDirection, directionVector, isCardinalDirection, sorterGhostDirections, type CardinalDirection } from './logistics-direction';
-import { logisticsFlightNormal } from './three/logistics-flight';
 import { assessBuildTiles } from './build-workflow';
 import { PointerPress } from './pointer-press';
 import type { AlertEntry, Building, CatalogView, FogMapView, ItemInventory, PlanetNetworksView, PlanetOverviewView, PlanetRuntimeView, PlanetSceneView, Position, Unit } from '@shared/types';
@@ -53,7 +55,7 @@ import { subscribeCommandMarkers } from './command-markers';
 import { CommandMarkerMeshes } from './three/command-marker-meshes';
 import { VfxLayer } from './three/vfx';
 import { hashUnitId, squadLayouts, unitHeading, unitSways } from './three/unit-formation';
-import { buildSelectionItems, buildHoloTasks, buildSupplyAuras } from './three/vfx/scene-bridge';
+import { buildSelectionItems, buildHoloTasks, buildSupplyAuras, buildPowerGridLinks, buildLogisticsHubs, buildLogisticsUnits } from './three/vfx/scene-bridge';
 import { ribbonGeometry } from './three/surface-ribbon';
 import { ConstructionProgressOverlay, DetectionOverlay, RangeCircleOverlay, constructionBarProgress, footprintCenterTile, type RangeCircleItem } from './three/tactical-overlays';
 import { buildingCoveringTile } from './three/pick-targets';
@@ -191,10 +193,14 @@ export class PlanetThreeScene {
   private readonly softwareRenderer: boolean;
   /** 当前行星的大气群落（换星球时同步天空/雾/IBL/太阳色）。 */
   private atmosphereBiome: AtmosphereBiome = 'temperate';
-  /** 贴地半球光（方向严格对齐局部地表天顶 +Z，避免 90° 错位；适度抬升地表反弹让暗色装甲侧翼显露面板层次）。 */
-  private readonly hemisphere = new THREE.HemisphereLight(0x9ec0eb, 0x2a3444, 0.36);
-  /** 掠射冷钢蓝轮廓光（位于地表切平面上方、背对太阳一侧，强化机甲与建筑剪影）。 */
-  private readonly rimLight = new THREE.DirectionalLight(0x90c0ff, 0.72);
+  /** 当前实际生效的硬件各向异性上限（按画质档位与 GPU `getMaxAnisotropy()` 夹紧）。 */
+  private effectiveAnisotropy = 8;
+  /** 最近一次阴影视锥标定参数（供 `lightingDebug()` 遥测输出）。 */
+  private shadowDebug = { range: 20, texelWorld: 0.01, normalBias: 0.015, mapSize: 2048, forwardBias: 0, radius: 2.0 };
+  /** 贴地半球光（方向严格对齐局部地表天顶 +Z，冷天光补阴影 + 沉稳矿岩地表反弹）。 */
+  private readonly hemisphere = new THREE.HemisphereLight(0x8fbef0, 0x333840, SUN_RIG.hemiIntensity);
+  /** 掠射冷钢蓝轮廓光（位于地表切平面上方 ~15°、背对主光一侧，为建筑/机甲暗面勾出冷钢轮廓）。 */
+  private readonly rimLight = new THREE.DirectionalLight(ENVIRONMENT.rim, SUN_RIG.rimIntensity);
   /** 空气透视雾（自定义 fog chunk）：颜色取视线方向的地平线色 + 朝向太阳的内散射。 */
   private readonly fog: AtmosphericFog;
   /** 贴地天空穹顶（物理天空 / 太空背景，按相机高度过渡）。 */
@@ -215,8 +221,8 @@ export class PlanetThreeScene {
   /** 分拣器/分流器顶面方向箭头（全网络合并 1 draw）+ 过滤物品标签。 */
   private readonly logisticsMarks = new LogisticsDirectionMarks();
   private readonly activity = new IndustrialActivity(this.world, RADIUS);
-  // 太阳：清澈暖白 #ffe6c4，搭配接地 IBL 与深沉阴影拉出硬科幻明暗对比（非自发光受光面仍 ≤ 1.05 线性上限）。
-  private readonly sunlight = new THREE.DirectionalLight(0xffe6c4, 4.3);
+  // 太阳：黄金时刻暖琥珀主光（~29° 仰角，1.8× 建筑长阴影），搭配冷钢蓝轮廓光与接地 IBL 雕塑工厂群宏伟体量。
+  private readonly sunlight = new THREE.DirectionalLight(ENVIRONMENT.sun, SUN_RIG.sunIntensity);
   private clouds!: ReturnType<typeof createClouds>;
   private dressing?: THREE.Group;
   private dressingSignature = '';
@@ -309,6 +315,9 @@ export class PlanetThreeScene {
   private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   private readonly motionScratch = { from: new THREE.Vector3(), to: new THREE.Vector3(), up: new THREE.Vector3(), rotation: new THREE.Quaternion(), identity: new THREE.Quaternion(), yaw: new THREE.Quaternion(), pitch: new THREE.Quaternion() };
   private readonly surfaceViewScratch = { sun: new THREE.Vector3(), camera: new THREE.Vector3(), inverse: new THREE.Quaternion() };
+  /** 分拣器电磁夹抓放脉冲零分配消费队列与当前镜头聚焦法线（world 局部空间）。 */
+  private readonly sorterFlashScratch: SorterTransferFlash[] = [];
+  private readonly vfxFocusScratch = new THREE.Vector3(0, 0, 1);
 
 
   constructor(
@@ -363,7 +372,7 @@ export class PlanetThreeScene {
       blendIntensity: number;
       output: number;
     };
-    gtao.updateGtaoMaterial({ radius: .55, distanceExponent: 1.2, thickness: 1.0, distanceFallOff: 1.0, scale: 1.0 });
+    gtao.updateGtaoMaterial({ radius: .55, distanceExponent: 1.35, thickness: 1.25, distanceFallOff: 0.95, scale: 1.05 });
     gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
     // 降噪噪声换成固定种子（`fix/3a-freeze-determinism`）：GTAOPass 构造时用 Math.random()
     // 填 SimplexNoise 的置乱表，同一场景跨两次运行截图会差 2–18% 像素。冻结下画面必须是
@@ -389,21 +398,31 @@ export class PlanetThreeScene {
     gtao.blendIntensity = .85;
     this.gtao.enabled = quality.ao !== 'off';
     this.composer.addPass(this.gtao);
-    // 选择性软拐点 HDR Bloom（threshold=1.2，smoothWidth=0.24）：消除水面/金属微高光闪烁，
-    // 让 EMISSIVE_TIERS.indicator / core / weapon 与太阳日冕拥有紧致科幻辉光。
+    // 选择性软拐点 HDR Bloom（threshold=1.2，smoothWidth=0.24 + 压低粗级 Mip 权重 + 随高度收敛）：
+    // 只让真实 HDR 自发光（EMISSIVE_TIERS）产生丝滑电影光晕，400+ 大规模工厂远景保持宝石般锐利。
     this.bloom = new UnrealBloomPass(
       new THREE.Vector2(1, 1),
       LIGHTING_CALIBRATION.bloomStrength,
       LIGHTING_CALIBRATION.bloomRadius,
       LIGHTING_CALIBRATION.bloomThreshold,
     );
-    const bloomInternals = this.bloom as unknown as { highPassUniforms?: { smoothWidth?: { value: number } } };
+    const bloomInternals = this.bloom as unknown as {
+      highPassUniforms?: { smoothWidth?: { value: number } };
+      compositeMaterial?: { uniforms?: { bloomFactors?: { value: number[] } } };
+    };
     if (bloomInternals.highPassUniforms?.smoothWidth) {
       bloomInternals.highPassUniforms.smoothWidth.value = LIGHTING_CALIBRATION.bloomSmoothWidth;
     }
+    if (bloomInternals.compositeMaterial?.uniforms?.bloomFactors) {
+      bloomInternals.compositeMaterial.uniforms.bloomFactors.value = [...LIGHTING_CALIBRATION.bloomMipFactors];
+    }
+    // 零额外 Pass 加固 Bloom 高通与 OutputPass：拦截 NaN/Inf 及 >16 极端 HDR 尖峰，防止单像素污染 5 级模糊金字塔。
+    hardenBloomHighPass(this.bloom);
     this.bloom.enabled = quality.bloom;
     this.composer.addPass(this.bloom);
-    this.composer.addPass(new OutputPass());
+    const outputPass = new OutputPass();
+    hardenOutputPass(outputPass);
+    this.composer.addPass(outputPass);
     // 顺序修复：SMAA 必须在 GradePass 之前执行，避免胶片颗粒干扰边缘检测或被抗锯齿抹糊。
     this.smaa = new SMAAPass();
     this.smaa.enabled = quality.smaa;
@@ -423,11 +442,15 @@ export class PlanetThreeScene {
     this.world.add(this.rangeCircles.group, this.detectionMarks.group, this.constructionBars.group);
     this.surface = createPlanetSurface(RADIUS);
     this.surface.receiveShadow = true;
+    this.effectiveAnisotropy = Math.min(quality.anisotropy, Math.max(1, this.renderer.capabilities.getMaxAnisotropy()));
+    setPlanetSurfaceAnisotropy(this.surface, this.effectiveAnisotropy);
+    setIndustrialAnisotropy(this.effectiveAnisotropy);
+    setConveyorAnisotropy(this.effectiveAnisotropy);
     this.world.add(this.surface);
     // 半球光方向严格对齐当前视区星球法线 +Z（修复旧版默认 +Y 导致南北墙明暗错位）。
     this.hemisphere.position.set(0, 0, 1);
     this.scene.add(this.hemisphere);
-    this.sunlight.position.set(-100, 140, 230);
+    this.sunlight.position.set(SUN_RIG.offset[0], SUN_RIG.offset[1], RADIUS + SUN_RIG.offset[2]);
     this.sunlight.target.position.set(0, 0, RADIUS);
     this.sunlight.castShadow = true;
     this.sunlight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize);
@@ -437,8 +460,8 @@ export class PlanetThreeScene {
     this.sunlight.shadow.camera.near = 80;
     this.sunlight.shadow.camera.far = 360;
     this.scene.add(this.sunlight, this.sunlight.target);
-    // 掠射冷钢蓝轮廓光：位于地表切平面上方 ~18°、背对主光一侧，为暗面装甲/机甲/炮塔勾出硬朗轮廓。
-    this.rimLight.position.set(135, -105, 155);
+    // 掠射冷钢蓝轮廓光：位于地表切平面上方 ~15°、背对主光一侧，为暗面装甲/机甲/炮塔勾出硬朗轮廓。
+    this.rimLight.position.set(SUN_RIG.rimOffset[0], SUN_RIG.rimOffset[1], RADIUS + SUN_RIG.rimOffset[2]);
     this.rimLight.target.position.set(0, 0, RADIUS);
     this.scene.add(this.rimLight, this.rimLight.target);
     const sunDirection = this.sunlight.position.clone().sub(this.sunlight.target.position).normalize();
@@ -506,6 +529,18 @@ export class PlanetThreeScene {
       this.rebuildDressing();
       return true;
     }).catch(() => false);
+    // 传送带与分拣器在工业 PBR 贴图异步就绪后原地换材质：立刻补挂空气透视、Specular AA 与云影。
+    this.conveyors.setOnMaterialsUpgraded((materials) => {
+      if (this.destroyed) return;
+      this.fog.apply(materials);
+      this.fog.applyTo(this.conveyors.group);
+    });
+    onIndustrialMaterialsReady(() => {
+      if (this.destroyed) return;
+      this.fog.apply(this.conveyors.allMaterials());
+      this.fog.applyTo(this.sorterRigs.group);
+      this.fog.applyTo(this.world);
+    });
     // 矿点也用同一批扫描岩石：就绪后清掉矿点模型缓存重建（否则 retain 认为外观没变）。
     void preloadOreRocks(() => {
       if (this.destroyed) return;
@@ -517,6 +552,7 @@ export class PlanetThreeScene {
       // 几何/材质缓存也是按扫描岩石之前的版本建的：一并丢掉再重建。
       disposeOreDeposits();
       this.buildEntities();
+      this.fog.applyTo(this.world);
     });
     // 测试钩子：夹具截图脚本等「装饰素材已就绪」再判定画面稳定，否则会拍到程序化碎石那一帧。
     (window as unknown as { __dressingAssetsReady?: Promise<boolean> }).__dressingAssetsReady = dressingAssets;
@@ -534,6 +570,7 @@ export class PlanetThreeScene {
     this.dressing = createSurfaceDressing(this.data, RADIUS, { quality: this.quality, time: this.dressingTime, rocks: this.dressingRocks });
     this.dressing.visible = this.groundView && dressingVisibleAt(this.altitude);
     this.world.add(this.dressing);
+    this.fog.applyTo(this.dressing);
   }
 
   getQuality() { return this.quality; }
@@ -617,26 +654,33 @@ export class PlanetThreeScene {
         sunDirection: this.sky.uniforms.sunDirection.toArray().map(v => Number(v.toFixed(3))),
       },
       fog: {
-
         materialAudit: (() => {
-          let meshes = 0; let fogged = 0; const missing: string[] = [];
+          const isVisible = (node: THREE.Object3D): boolean => {
+            for (let cur: THREE.Object3D | null = node; cur && cur !== this.world; cur = cur.parent) {
+              if (!cur.visible) return false;
+            }
+            return true;
+          };
+          let meshes = 0; let fogged = 0; let skippedHidden = 0; let skippedNonFog = 0; const missing: string[] = [];
           this.world.traverse((o) => {
             if (!(o instanceof THREE.Mesh)) return;
-            meshes += 1;
+            if (!isVisible(o)) { skippedHidden += 1; return; }
             const list = Array.isArray(o.material) ? o.material : [o.material];
             for (const m of list) {
+              if (!canReceiveFog(m)) { skippedNonFog += 1; continue; }
+              meshes += 1;
               if ((m.userData as Record<string, unknown>).swFog) fogged += 1;
-              else if (missing.length < 12) missing.push(`${o.name || o.type}:${m.type}:${(m as THREE.Material & { fog?: boolean }).fog}`);
+              else if (missing.length < 12) missing.push(`${o.name || o.type}:${m.name || m.type}:${(m as THREE.Material & { fog?: boolean }).fog}`);
             }
           });
-          return { meshes, fogged, missing };
+          return { meshes, fogged, missing, skippedHidden, skippedNonFog };
         })(),
         strength: this.fog.uniforms.strength.value,
         density: this.fog.uniforms.density.value,
         color: `#${this.fog.uniforms.color.getHexString()}`,
-        // 编译审计：材质是否真的拿到了注入后的雾（onBeforeCompile 跑到了、uniform 也被 three 收下）。
+        // 编译审计：所有可见且支持雾的材质是否真的拿到了注入后的雾（onBeforeCompile 跑到了、uniform 也被 three 收下）。
         compiled: (() => {
-          let withFog = 0; let total = 0;
+          let withFog = 0; let total = 0; let nonFogCompiled = 0;
           const materials = new Set<THREE.Material>();
           this.world.traverse((o) => {
             if (!(o instanceof THREE.Mesh)) return;
@@ -645,13 +689,21 @@ export class PlanetThreeScene {
           for (const m of materials) {
             const uniforms = (this.renderer.properties.get(m) as { uniforms?: Record<string, unknown> | null }).uniforms;
             if (!uniforms) continue;
+            if (!canReceiveFog(m)) { nonFogCompiled += 1; continue; }
             total += 1;
             if ('swFogDensity' in uniforms) withFog += 1;
           }
-          return { total, withFog };
+          return { total, withFog, nonFogCompiled };
         })(),
       },
       sun: { color: `#${this.sunlight.color.getHexString()}`, intensity: this.sunlight.intensity },
+      shadow: { ...this.shadowDebug },
+      bloom: {
+        strength: Number(this.bloom.strength.toFixed(3)),
+        radius: Number(this.bloom.radius.toFixed(3)),
+        threshold: Number(this.bloom.threshold.toFixed(3)),
+      },
+      anisotropy: this.effectiveAnisotropy,
       exposure: this.renderer.toneMappingExposure,
       environmentIntensity: this.scene.environmentIntensity,
       passes: {
@@ -696,7 +748,7 @@ export class PlanetThreeScene {
   }
 
   private createVfxLayer(quality: PlanetRenderQuality): VfxLayer {
-    return new VfxLayer(this.world, {
+    const layer = new VfxLayer(this.world, {
       radius: RADIUS,
       scale: () => this.tileScale(),
       models: this.industrial,
@@ -710,17 +762,28 @@ export class PlanetThreeScene {
       reducedMotion: this.reducedMotion.matches,
       shakeEnabled: () => !this.frozen && !this.reducedMotion.matches,
     });
+    layer.setWind(PLANETARY_WIND.objectDirection, PLANETARY_WIND.plumeSpeedTilesPerSec);
+    return layer;
   }
 
-  /** 切档：销毁旧层、按新档位重建，并恢复活动源与（下一帧 updateMarks 会重算的）选中/光环。 */
+  /** 切档：销毁旧层、按新档位重建，并恢复活动源、垂链电网、巡航无人机与选中/光环。 */
   private rebuildVfxLayer(): void {
     if (this.destroyed) return;
     this.vfx.dispose();
     this.vfx = this.createVfxLayer(this.quality);
     this.vfx.setCamera(this.camera);
     this.vfx.setSources(this.lastVfxActivity);
+    if (this.data) {
+      const faceSize = this.data.planet.surface.face_size;
+      this.vfx.syncPowerGrid(buildPowerGridLinks(this.data, pos => this.known(pos)), faceSize);
+      this.vfx.setPowerGridVisible(this.interaction?.layers.power ?? true);
+      this.vfx.syncLogisticsHubs(buildLogisticsHubs(this.data, pos => this.visible(pos)), faceSize);
+      this.vfx.syncLogisticsUnits(buildLogisticsUnits(this.data, pos => this.visible(pos)));
+      this.vfx.setLogisticsDronesVisible(this.interaction?.layers.logistics ?? true);
+    }
     this.syncVfxSelection();
     this.syncTacticalOverlays();
+    this.fog.applyTo(this.world);
   }
 
   private updateQuality() {
@@ -749,8 +812,13 @@ export class PlanetThreeScene {
       this.sunlight.shadow.mapSize.set(settings.shadowMapSize, settings.shadowMapSize);
       this.sunlight.shadow.needsUpdate = true;
     }
+    this.effectiveAnisotropy = Math.min(settings.anisotropy, Math.max(1, this.renderer.capabilities.getMaxAnisotropy()));
+    setPlanetSurfaceAnisotropy(this.surface, this.effectiveAnisotropy);
+    setIndustrialAnisotropy(this.effectiveAnisotropy);
+    setConveyorAnisotropy(this.effectiveAnisotropy);
     this.bloom.enabled = settings.bloom;
-    this.sunlight.shadow.radius = settings.softShadows ? 2.4 : 1;
+    this.syncAltitudeBloom();
+    this.syncShadowFrustum();
     this.renderer.shadowMap.needsUpdate = true;
     this.syncAltitudeAo();
     this.grade.enabled = settings.grade;
@@ -762,22 +830,75 @@ export class PlanetThreeScene {
     if (!previous || previous.envSize !== settings.envSize) this.rebuildEnvironment();
   }
 
-  /** 按相机高度自适应缩放 GTAO 半径与权重，高空轨道视角（> 75）直接跳过 GTAO 省去全屏开销。 */
+  /** 按相机高度自适应缩放 GTAO 半径（近景精细接触遮蔽 → 宽景宏观工厂街区接地），高空轨道（> 82）关闭。 */
   private syncAltitudeAo() {
     if (this.settings.ao === 'off') {
       this.gtao.enabled = false;
       return;
     }
-    const fade = 1 - THREE.MathUtils.smoothstep(this.altitude, 45, 75);
+    const fade = 1 - THREE.MathUtils.smoothstep(this.altitude, 52, 82);
     this.gtao.enabled = fade > 0.01;
     if (!this.gtao.enabled) return;
     const gtao = this.gtao as unknown as {
       updateGtaoMaterial(parameters: Record<string, number>): void;
       blendIntensity: number;
     };
-    gtao.blendIntensity = 0.85 * fade;
-    const radius = THREE.MathUtils.clamp(this.tileScale() * 0.58, 0.35, 0.85);
+    const macroT = THREE.MathUtils.smoothstep(this.altitude, 8, 44);
+    const radiusMul = THREE.MathUtils.lerp(0.68, 1.65, macroT);
+    const radius = THREE.MathUtils.clamp(this.tileScale() * radiusMul, 0.38, 1.45);
+    gtao.blendIntensity = THREE.MathUtils.lerp(0.92, 0.82, macroT) * fade;
     gtao.updateGtaoMaterial({ radius });
+  }
+
+  /** 按相机高度自适应收敛 Bloom 强度与扩散半径：近景柔润光晕，宽景大规模工厂锐利不发糊。 */
+  private syncAltitudeBloom() {
+    const wide = THREE.MathUtils.smoothstep(this.altitude, 10, 48);
+    this.bloom.strength = THREE.MathUtils.lerp(
+      LIGHTING_CALIBRATION.bloomStrength,
+      LIGHTING_CALIBRATION.bloomStrengthWide,
+      wide,
+    );
+    this.bloom.radius = THREE.MathUtils.lerp(
+      LIGHTING_CALIBRATION.bloomRadius,
+      LIGHTING_CALIBRATION.bloomRadiusWide,
+      wide,
+    );
+    this.bloom.threshold = LIGHTING_CALIBRATION.bloomThreshold;
+  }
+
+  /** 按当前高度/俯仰/阴影分辨率更新光源投影空间纹素对齐的斜视阴影视锥。 */
+  private syncShadowFrustum() {
+    const tilt = this.groundView ? this.tilt : 0;
+    const frustum = computeObliqueShadowFrustum({
+      altitude: this.altitude,
+      tilt,
+      groundView: this.groundView,
+      shadowMapSize: this.settings.shadowMapSize,
+      softShadows: this.settings.softShadows,
+      planetRadius: RADIUS,
+      sunOffset: SUN_RIG.offset,
+    });
+    this.sunlight.target.position.set(...frustum.target);
+    this.sunlight.position.set(...frustum.position);
+    this.sunlight.shadow.normalBias = frustum.normalBias;
+    this.sunlight.shadow.bias = frustum.bias;
+    this.sunlight.shadow.radius = frustum.radius;
+    const shadowCamera = this.sunlight.shadow.camera;
+    shadowCamera.left = -frustum.range;
+    shadowCamera.right = frustum.range;
+    shadowCamera.top = frustum.range;
+    shadowCamera.bottom = -frustum.range;
+    shadowCamera.near = frustum.near;
+    shadowCamera.far = frustum.far;
+    shadowCamera.updateProjectionMatrix();
+    this.shadowDebug = {
+      range: Number(frustum.range.toFixed(3)),
+      texelWorld: Number(frustum.texelWorld.toFixed(5)),
+      normalBias: Number(frustum.normalBias.toFixed(5)),
+      mapSize: frustum.mapSize,
+      forwardBias: Number(frustum.forwardBias.toFixed(3)),
+      radius: Number(frustum.radius.toFixed(3)),
+    };
   }
 
   /** 换星球时按 planet.kind 同步天空/大气壳/雾/光照与 IBL。 */
@@ -788,18 +909,20 @@ export class PlanetThreeScene {
     this.sky.setBiome(next);
     this.atmosphereShell.setBiome(next);
     this.fog.setHorizon(this.sky.uniforms.horizonColor);
-    this.sunlight.color.set(next === 'ice' ? '#eef6ff' : '#ffe6c4');
-    this.hemisphere.color.set(next === 'ice' ? 0xb8dcff : 0x9ec0eb);
-    this.hemisphere.groundColor.set(next === 'ice' ? 0x324256 : 0x2a3444);
-    this.rimLight.color.set(next === 'ice' ? 0xa6d4ff : 0x90c0ff);
+    this.sunlight.color.set(next === 'ice' ? ENVIRONMENT.sunIce : ENVIRONMENT.sun);
+    this.hemisphere.color.set(next === 'ice' ? 0xb8dcff : 0x8fbef0);
+    this.hemisphere.groundColor.set(next === 'ice' ? 0x324256 : 0x333840);
+    this.rimLight.color.set(next === 'ice' ? ENVIRONMENT.rimIce : ENVIRONMENT.rim);
     this.rebuildEnvironment();
   }
 
   setData(data: PlanetThreeData) {
     this.data = data;
     this.syncAtmosphereBiome(data.planet.kind);
-    // 三平面纹素密度按格（M1）：换 face_size 的地图就更新 uniform。
-    setIndustrialTileScale(this.tileScale());
+    // 三平面纹素密度与高度分层谷雾按格同步（M1）：换 face_size 的地图就更新 uniform。
+    const tileScale = this.tileScale();
+    setIndustrialTileScale(tileScale);
+    this.fog.setTileScale(tileScale);
     this.syncAltitudeAo();
     // 大行星的局部曲面与全球球面共用 surface.material（同一个 swFog uniform），
     // 这里把图层开关一起喂进去，重建局部曲面后迷雾开关同样生效。
@@ -819,11 +942,11 @@ export class PlanetThreeScene {
       this.dressingSignature = dressingSignature;
     }
     this.buildEntities();
-    // 新建筑/单位/地表装饰的材质接入空气透视（已接入的材质走 WeakSet 跳过）。
-    this.fog.apply(this.surface.material);
-    this.fog.applyTo(this.world);
     this.activity.update(data);
     this.updateMarks();
+    // 新建筑/单位/传送带货物/地表装饰/标记的材质统一接入空气透视（已接入的材质走 WeakSet 跳过）。
+    this.fog.apply(this.surface.material);
+    this.fog.applyTo(this.world);
   }
 
   setInteraction(interaction: PlanetThreeInteraction) {
@@ -832,6 +955,8 @@ export class PlanetThreeScene {
     // 局部曲面与全球球面共用同一份材质/uniform，这一处同时覆盖两者。
     setPlanetSurfaceFog(this.surface, interaction.layers.fog);
     for (const [layer, group] of this.groupByLayer) group.visible = interaction.layers[layer as keyof PlanetLayerVisibility] ?? true;
+    this.vfx.setPowerGridVisible(interaction.layers.power);
+    this.vfx.setLogisticsDronesVisible(interaction.layers.logistics);
     this.updateMarks();
     this.renderer.domElement.style.cursor = interaction.interactionMode.kind === 'inspect' ? 'grab' : 'crosshair';
   }
@@ -1056,7 +1181,6 @@ export class PlanetThreeScene {
       this.trackMotion(id, type, faction, position, layer, scale, airborne, normal, altitude, motion);
     };
     const fogHostile = this.data.darkFogHostile ?? false;
-    const ownership = (ownerId: string): UnitFaction => ownerId === playerId ? 'own' : 'enemy';
     // 部队观感：行军军团（attack/retreat 有目标）按成员名单排出楔形槽位；
     // 交火中的单位（attack_target / combat_anchor）不吃槽位，保持真实站位。
     const layouts = squadLayouts(planet.units ?? {}, runtime?.combat_squads);
@@ -1094,43 +1218,41 @@ export class PlanetThreeScene {
         }
       }
     }
-    const logisticsLinks: { from: Position; to: Position }[] = [];
-    for (const drone of [...(runtime?.logistics_drones ?? []), ...(runtime?.logistics_ships ?? [])]) {
-      if (!this.visible(drone.position)) continue;
-      if ('current_planet_id' in drone && drone.current_planet_id && drone.current_planet_id !== planet.planet_id) continue;
-      const interplanetary = 'target_planet_id' in drone && drone.target_planet_id && drone.target_planet_id !== planet.planet_id;
-      // An interplanetary vessel has left this surface during its cruise phase.
-      if (interplanetary && drone.status === 'in_flight') continue;
-      const airborne = ['takeoff', 'in_flight', 'landing'].includes(drone.status);
-      move(`logistics:${drone.id}`, 'ship', ownership(drone.owner_id), drone.position, 'logistics', .45, airborne,
-        interplanetary ? undefined : logisticsFlightNormal(drone, planet.surface.face_size));
-      if (!interplanetary && ['takeoff', 'in_flight', 'landing'].includes(drone.status) && drone.target_pos) logisticsLinks.push({ from: drone.position, to: drone.target_pos });
-    }
-    for (const bot of runtime?.logistics_bots ?? []) {
-      // Idle robots are stored inside their dock. Positions already advance on the server.
-      if (bot.status === 'idle' || !this.visible(bot.position)) continue;
-      const airborne = ['takeoff', 'in_flight', 'landing'].includes(bot.status);
-      const id = `logistics-bot:${bot.id}`;
-      move(id, 'logistics_bot', ownership(bot.owner_id), bot.position, 'logistics', .6, airborne, undefined,
-        bot.status === 'stranded' ? .035 : bot.status === 'in_flight' ? 1.05 : .66);
-      const model = this.moving.get(id)!.group;
-      model.userData.industryActive = airborne;
-      const cargo = model.getObjectByName('logistics-bot-cargo');
-      if (cargo) {
-        cargo.visible = Object.values(bot.cargo ?? {}).some(quantity => quantity > 0);
-        cargo.userData.inventory = { ...bot.cargo };
-      }
-      if (airborne && bot.target_pos) logisticsLinks.push({ from: bot.position, to: bot.target_pos });
-    }
     for (const enemy of runtime?.enemy_forces ?? []) {
       if (this.visible(enemy.position)) move(`enemy:${enemy.id}`, enemy.type, fogHostile ? 'fog_hostile' : 'fog_neutral', enemy.position, 'threat', 1);
     }
     for (const [id, entry] of this.moving) {
       if (!movingKeys.has(id)) { this.removeModel(entry.group); this.moving.delete(id); }
     }
-    this.syncLinks('logistics', '#7dc5d2', logisticsLinks);
-    this.syncLinks('power', '#ffd37c', (networks?.power_links ?? []).map(link => ({ from: link.from_position, to: link.to_position })));
+    // 高压电网由 VFX 层批量垂链电缆 + 塔冠绝缘子渲染（2 次 draw call 替代旧 150–300+ 条 THREE.Line）。
+    this.vfx.syncPowerGrid(buildPowerGridLinks(this.data, pos => this.known(pos)), planet.surface.face_size);
+    this.vfx.setPowerGridVisible(this.interaction?.layers.power ?? true);
+    // 巡航物流无人机群 + 权威物流载具（logistics_drones / ships / bots）全部合并实例化（总计 ≤7 次 draw call，消除 ~600 零散绘制调用）。
+    this.vfx.syncLogisticsHubs(buildLogisticsHubs(this.data, pos => this.visible(pos)), planet.surface.face_size);
+    this.vfx.syncLogisticsUnits(buildLogisticsUnits(this.data, pos => this.visible(pos)));
+    this.vfx.setLogisticsDronesVisible(this.interaction?.layers.logistics ?? true);
+    // 当 `LogisticsDroneSwarm` 已渲染高空抛物线航廊时隐藏旧直线 1px 青丝（清除 07/15 画面杂线）；
+    // 仅在 <2 座枢纽的早期小据点保留单次合并 `LineSegments` 航迹。
+    const legacyLogisticsLinks: { from: Position; to: Position }[] = [];
+    if (!this.vfx.hasActiveLogisticsSwarm()) {
+      for (const drone of [...(runtime?.logistics_drones ?? []), ...(runtime?.logistics_ships ?? [])]) {
+        if (!this.visible(drone.position)) continue;
+        if ('current_planet_id' in drone && drone.current_planet_id && drone.current_planet_id !== planet.planet_id) continue;
+        const interplanetary = 'target_planet_id' in drone && drone.target_planet_id && drone.target_planet_id !== planet.planet_id;
+        if (!interplanetary && ['takeoff', 'in_flight', 'landing'].includes(drone.status) && drone.target_pos) {
+          legacyLogisticsLinks.push({ from: drone.position, to: drone.target_pos });
+        }
+      }
+      for (const bot of runtime?.logistics_bots ?? []) {
+        if (bot.status !== 'idle' && this.visible(bot.position) && ['takeoff', 'in_flight', 'landing'].includes(bot.status) && bot.target_pos) {
+          legacyLogisticsLinks.push({ from: bot.position, to: bot.target_pos });
+        }
+      }
+    }
+    this.syncLinks('logistics', '#7dc5d2', legacyLogisticsLinks);
     this.syncLinks('pipelines', '#76baef', (networks?.pipeline_segments ?? []).map(link => ({ from: link.from_position, to: link.to_position })));
+    // 确保每次实体构建/异步换模/矿点重建后，所有新网格与合批材质都挂上空气透视 + Specular AA + 云影。
+    this.fog.applyTo(this.world);
   }
 
   /** 现成 GLB 就绪后重建实体：模型签名不变，所以必须显式丢掉程序化模板与已建实例，
@@ -1144,6 +1266,7 @@ export class PlanetThreeScene {
     for (const entry of this.moving.values()) this.removeModel(entry.group);
     this.moving.clear();
     this.buildEntities();
+    this.fog.applyTo(this.world);
   }
 
   private removeModel(group: THREE.Group) {
@@ -1492,15 +1615,39 @@ export class PlanetThreeScene {
       (Array.isArray(child.material) ? child.material : [child.material]).forEach(material => material.dispose());
       child.removeFromParent();
     }
-    for (const link of visible) this.link(link.from, link.to, color, layer);
-  }
-
-  private link(from: Position, to: Position, color: string, layer: string) {
-    if (!this.known(from) || !this.known(to)) return;
-    const a = this.normal(from.x, from.y), b = this.normal(to.x, to.y);
-    const points = Array.from({ length: 17 }, (_, i) => a.clone().lerp(b, i / 16).normalize().multiplyScalar(RADIUS + this.tileScale() * 0.18));
-    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.8 }));
-    this.layer(layer).add(line);
+    if (visible.length === 0) return;
+    // 将整层全部连线合并为单个 THREE.LineSegments（固定 1 次 draw call 替代 N 条 THREE.Line）。
+    const segsPerLink = 16;
+    const positions = new Float32Array(visible.length * segsPerLink * 2 * 3);
+    const liftRadius = RADIUS + this.tileScale() * 0.18;
+    const pPrev = new THREE.Vector3();
+    const pCurr = new THREE.Vector3();
+    let cursor = 0;
+    for (const link of visible) {
+      const a = this.normal(link.from.x, link.from.y);
+      const b = this.normal(link.to.x, link.to.y);
+      pPrev.copy(a).normalize().multiplyScalar(liftRadius);
+      for (let i = 1; i <= segsPerLink; i++) {
+        pCurr.copy(a).lerp(b, i / segsPerLink).normalize().multiplyScalar(liftRadius);
+        positions[cursor++] = pPrev.x;
+        positions[cursor++] = pPrev.y;
+        positions[cursor++] = pPrev.z;
+        positions[cursor++] = pCurr.x;
+        positions[cursor++] = pCurr.y;
+        positions[cursor++] = pCurr.z;
+        pPrev.copy(pCurr);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.computeBoundingSphere();
+    const segments = new THREE.LineSegments(
+      geometry,
+      new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.8 }),
+    );
+    segments.name = `links-${layer}`;
+    segments.raycast = () => {};
+    group.add(segments);
   }
 
   /** 地表标记共享材质（userData.shared：清理标记时只释放几何）。 */
@@ -1510,6 +1657,7 @@ export class PlanetThreeScene {
     if (!material) {
       material = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
       material.userData.shared = true;
+      this.fog.apply(material);
       this.markMaterials.set(key, material);
     }
     return material;
@@ -1640,6 +1788,11 @@ export class PlanetThreeScene {
     }
     this.updateBuildGhost();
     this.syncTacticalOverlays();
+    this.fog.applyTo(this.ghostMarks);
+    this.fog.applyTo(this.sorterGhost.group);
+    this.fog.applyTo(this.conveyorGhost.group);
+    this.fog.applyTo(this.rangeCircles.group);
+    this.fog.applyTo(this.detectionMarks.group);
   }
 
   /**
@@ -1969,8 +2122,8 @@ export class PlanetThreeScene {
   }
   /** 是否处于地面视角（全球视角下不需要「未探索区域」这类贴地提示）。 */
   isGroundView() { return this.groundView; }
-  setTilt(value: number) { this.tilt = THREE.MathUtils.clamp(value, 0, 1.1); this.baseTilt = this.tilt; this.groundView = true; this.updateCamera(); }
-  /** 当前俯仰角（0–1.1，与 `setTilt` 入参同口径；全球视角下仍返回设置值）。 */
+  setTilt(value: number) { this.tilt = THREE.MathUtils.clamp(value, 0, MAX_CAMERA_TILT); this.baseTilt = this.tilt; this.groundView = true; this.updateCamera(); }
+  /** 当前俯仰角（0–1.24，与 `setTilt` 入参同口径；全球视角下仍返回设置值）。 */
   getTilt() { return this.tilt; }
   project(tile: TilePoint) {
     if (!this.data) return null;
@@ -2068,34 +2221,25 @@ export class PlanetThreeScene {
     this.updateCamera();
   }
   private updateCamera() {
+    const tilt = this.groundView ? this.tilt : 0;
+    this.camera.fov = cinematicFovForAltitude(this.altitude, this.tileScale(), this.groundView, tilt);
     this.camera.near = Math.max(0.0001, this.altitude * 0.05);
     this.camera.updateProjectionMatrix();
     if (this.dressing) this.dressing.visible = this.groundView && dressingVisibleAt(this.altitude);
-    const tilt = this.groundView ? this.tilt : 0;
     this.camera.position.set(0, -Math.sin(tilt) * this.altitude, RADIUS + Math.cos(tilt) * this.altitude);
-    this.camera.lookAt(0, 0, this.groundView ? RADIUS : 0);
-    // 阴影视锥：按高度与俯仰紧密收敛（轨道上限 115 已完整覆盖 R=100 半球，远景纹素密度提升 7×），
-    // 并沿俯仰前向偏移焦点 + 纹素对齐消除缩放/平推时的阴影边缘抖动，动态收紧 near/far 提升接触精度。
-    const tiltBoost = 1 + tilt * 1.05;
-    const rawRange = Math.min(115, Math.max(2, this.altitude * .70 * tiltBoost));
-    const texelWorld = (rawRange * 2) / Math.max(1, this.settings.shadowMapSize);
-    const range = Math.max(2, Math.ceil(rawRange / Math.max(texelWorld * 4, 1e-4)) * Math.max(texelWorld * 4, 1e-4));
-    const forwardBias = this.groundView ? Math.min(range * 0.32, tilt * this.altitude * 0.28) : 0;
-    const snappedY = Math.round(forwardBias / Math.max(texelWorld, 1e-4)) * Math.max(texelWorld, 1e-4);
-    this.sunlight.target.position.set(0, snappedY, RADIUS);
-    this.sunlight.position.set(-100, 140 + snappedY, RADIUS + 130);
-    this.sunlight.shadow.normalBias = Math.min(.022, this.tileScale() * .011);
-    const shadowCamera = this.sunlight.shadow.camera;
-    const sunDist = 215.64; // length(-100, 140, 130)
-    shadowCamera.left = -range; shadowCamera.right = range;
-    shadowCamera.top = range; shadowCamera.bottom = -range;
-    shadowCamera.near = Math.max(10, sunDist - range * 1.45 - 24);
-    shadowCamera.far = sunDist + range * 1.45 + 32;
-    shadowCamera.updateProjectionMatrix();
-    // 天空 / 雾 / GTAO / 电影暗角按相机高度自适应联动。
+    if (this.groundView) {
+      const { forwardY, liftZ } = computeHorizonLookAhead(tilt, this.altitude, true, RADIUS);
+      this.camera.lookAt(0, forwardY, RADIUS + liftZ);
+    } else {
+      this.camera.lookAt(0, 0, 0);
+    }
+    // 光源投影空间 (u, v) 纹素对齐 + 低仰角前推斜视阴影视锥 + 自适应偏置与柔和半径。
+    this.syncShadowFrustum();
+    // 天空 / 雾 / GTAO / Bloom / 电影暗角按相机高度自适应联动。
     this.sky.setAltitude(this.altitude);
     this.fog.setAltitude(this.altitude);
     this.syncAltitudeAo();
+    this.syncAltitudeBloom();
     this.grade.setVignette(THREE.MathUtils.lerp(0.16, 0.25, THREE.MathUtils.smoothstep(this.altitude, 40, 140)));
     // 散射壳：全球视角与中空视角都可见（贴地时相机在壳内，壳会盖住地表）。
     // 中空（altitude ≥ 60）时相机已在壳外（壳半径 102.5、高度 60 → 距球心 160），
@@ -2321,7 +2465,8 @@ export class PlanetThreeScene {
         sun: this.surfaceViewScratch.sun,
       });
       this.activity.animate(dt, time / 1000, { paused: this.frozen, reducedMotion, buildings: this.interaction?.layers.buildings, logistics: this.interaction?.layers.logistics, power: this.interaction?.layers.power });
-      // 带面箭头按档位滚动（1 : 2 : 5，与带上物品同速）；DSP 的带子不耗电，只有冻结/减弱动效时静止。
+      // 带面防滑板条与流向箭头按档位平滑滚动（冻结/减弱动效时时钟恒为 0）。
+      updateConveyorShaderTime(cloudSeconds);
       this.conveyors.update(this.frozen || reducedMotion ? 0 : dt);
       this.sorterRigs.animate(dt, !this.frozen && !reducedMotion);
       this.sorterGhost.animate(dt, !this.frozen && !reducedMotion);
@@ -2330,9 +2475,14 @@ export class PlanetThreeScene {
         this.commandMarkers.update(dt * 1000);
         this.updateTurretAims(dt, time);
       }
-      // 3A 画质 VFX：粒子/工业氛围/施工全息/选中/补给光环（冻结时内部固定相位）。
+      // 3A 画质 VFX：粒子/距离 LOD 工业氛围/分拣器电磁夹微闪/垂链电网脉冲/巡航物流无人机/全息/选中/光环。
+      this.vfxFocusScratch.copy(FRONT).applyQuaternion(this.surfaceViewScratch.inverse);
+      const flashCount = this.sorterRigs.consumeTransferFlashes(this.sorterFlashScratch);
+      if (flashCount > 0) {
+        this.vfx.emitSorterFlashes(this.sorterFlashScratch, flashCount, this.vfxFocusScratch, this.altitude);
+      }
       this.vfx.setWorldScale(this.particlePixelScale(), this.tileScale());
-      this.vfx.update(dt, this.altitude, this.data?.planet.surface.face_size ?? 16);
+      this.vfx.update(dt, this.altitude, this.data?.planet.surface.face_size ?? 16, this.vfxFocusScratch);
       this.rangeCircles.animate(time / 1000, this.frozen || reducedMotion);
       this.detectionMarks.animate(time / 1000, this.frozen || reducedMotion);
       // 单位沿球面平滑趋近目标位置（复用临时向量，交战时几百个单位每帧不产生垃圾对象）。
