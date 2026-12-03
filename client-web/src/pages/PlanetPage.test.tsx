@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { vi } from "vitest";
+import { beforeAll, vi } from "vitest";
 
 import { renderApp, jsonResponse, sseResponse } from "@/test/utils";
 import { useSessionStore } from "@/stores/session";
@@ -542,6 +542,11 @@ function createCatalogPayloadWithLogistics() {
 }
 
 describe("PlanetPage", () => {
+  // 预热 React.lazy 的 PlanetMapThree 模块，避免冷启动 transform 超过 findByRole 默认 1000ms 超时。
+  beforeAll(async () => {
+    await import("@/features/planet-map/PlanetMapThree");
+  });
+
   beforeEach(() => {
     useSessionStore.getState().setSession({
       serverUrl: "http://localhost:5173",

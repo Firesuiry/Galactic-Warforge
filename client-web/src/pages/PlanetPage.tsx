@@ -30,6 +30,11 @@ import type { PlanetMapCapture } from "@/features/planet-map/planet-map-capture"
 import { PlanetBuildBar } from "@/features/planet-map/PlanetBuildBar";
 import { initialBuildDirection } from "@/features/planet-map/build-workflow";
 import { BuildPlacementHint } from "@/features/planet-map/BuildPlacementHint";
+import { FloatingBuildFeedback, useFloatingFeedbackStore } from "@/features/planet-map/FloatingBuildFeedback";
+import { HOTKEY_LEGEND_GROUPS } from "@/features/planet-map/hotkey-map";
+import { HotkeyCheatsheetModal } from "@/features/planet-map/HotkeyCheatsheetModal";
+import { useOptimisticActionsStore } from "@/features/planet-map/optimistic-actions";
+import type { BuildDragHudHint, PlanetThreeSceneHandle } from "@/features/planet-map/PlanetMapThree";
 import { notifyApproachingThreats } from "@/features/planet-map/attack-alerts";
 import { PlanetLayerPanel } from "@/features/planet-map/PlanetPanels";
 import { parseTiltParam } from "@/features/planet-map/planet-three-status";
@@ -138,6 +143,13 @@ export function PlanetPage() {
   );
   const { planetId = "" } = useParams();
   const captureRef = useRef<PlanetMapCapture | null>(null);
+  const sceneHandleRef = useRef<PlanetThreeSceneHandle | null>(null);
+  const [cameraView, setCameraView] = useState<{ lookAt: { x: number; y: number } | null; fovRadius: number; altitude: number }>({
+    lookAt: null,
+    fovRadius: 16,
+    altitude: 300,
+  });
+  const [dragHint, setDragHint] = useState<BuildDragHudHint | null>(null);
   /** 在途的战区刷新订阅：卸载/换行星时统一取消。 */
   const pendingTheaterRefetches = useRef(new Set<() => void>());
   // capture 句柄稳定（getViewport 按需现读相机），调试面板直接读 ref，不需要版本号重渲染。
@@ -528,6 +540,8 @@ export function PlanetPage() {
     restoredViewRef.current = "";
     resetForPlanet(planetId);
     resetCommandStore(planetId);
+    useOptimisticActionsStore.getState().clear();
+    useFloatingFeedbackStore.getState().clear();
     setActiveDetailPanel("workbench");
     toggleDrawer(false);
     // 配乐「紧张」窗口按 tick 记，上一局的 until_tick 会一直压着新局，换局必须清。
@@ -554,6 +568,9 @@ export function PlanetPage() {
     () => foreignOperatedMechaIds(summaryQuery.data, session.playerId),
     [summaryQuery.data, session.playerId],
   );
+  const projectTileToScreen = useCallback((tile: { x: number; y: number }) => {
+    return sceneHandleRef.current?.projectTileToScreen(tile) ?? captureRef.current?.projectTile?.(tile) ?? null;
+  }, []);
   const interactions = usePlanetInteractions({
     catalog: catalogQuery.data,
     foreignMechaIds,
@@ -564,6 +581,7 @@ export function PlanetPage() {
     knownOwnUnits,
     taskForces: taskForcesQuery.data?.task_forces,
     onTaskForceDeployed: () => { void taskForcesQuery.refetch(); },
+    projectTileToScreen,
   });
 
   // 敌袭预警：敌对单位逼近己方建筑（20 格）时告警 + 小地图闪点（中立黑雾不报）
@@ -574,13 +592,78 @@ export function PlanetPage() {
     }
   }, [sceneQuery.data, session.playerId, darkFogHostile]);
 
-  // RTS 快捷键体系（C1）：A/S/H/P/G + Ctrl/数字编队，2D/3D 共用（输入框聚焦自动忽略）
+  const handleFocusHome = useCallback(() => {
+    const store = usePlanetViewStore.getState();
+    const home = store.homeTile ?? (sceneQuery.data ? resolveHomeTile(sceneQuery.data, session.playerId) : null);
+    if (!home) return;
+    if (sceneHandleRef.current) sceneHandleRef.current.focusSmooth(home, true);
+    else store.requestFocus({ x: home.x, y: home.y });
+  }, [sceneQuery.data, session.playerId]);
+
+  const handleFocusSelected = useCallback(() => {
+    const store = usePlanetViewStore.getState();
+    let target: { x: number; y: number } | null = null;
+    if (store.selected?.position) {
+      target = { x: Math.round(store.selected.position.x), y: Math.round(store.selected.position.y) };
+    } else if (store.selectedUnits.length > 0) {
+      const unit = sceneQuery.data?.units?.[store.selectedUnits[0]] ?? knownOwnUnits.get(store.selectedUnits[0]);
+      if (unit) target = { x: Math.round(unit.position.x), y: Math.round(unit.position.y) };
+    }
+    if (!target) return;
+    if (sceneHandleRef.current) sceneHandleRef.current.focusSmooth(target, true);
+    else store.requestFocus({ x: target.x, y: target.y });
+  }, [knownOwnUnits, sceneQuery.data]);
+
+  const handleFocusTileSmooth = useCallback((tile: { x: number; y: number }) => {
+    if (sceneHandleRef.current) sceneHandleRef.current.focusSmooth(tile, true);
+    else usePlanetViewStore.getState().requestFocus({ x: tile.x, y: tile.y });
+  }, []);
+
+  const handleMinimapScrub = useCallback((tile: { x: number; y: number }) => {
+    if (sceneHandleRef.current) sceneHandleRef.current.focusSmooth(tile, true, { preserveAltitude: true });
+    else usePlanetViewStore.getState().requestFocus({ x: tile.x, y: tile.y });
+  }, []);
+
+  const handlePipetteTrigger = useCallback(() => {
+    const store = usePlanetViewStore.getState();
+    if (store.hoveredTile && interactions.pipetteAtTile?.(store.hoveredTile)) return;
+    if (store.selected?.kind === 'building') {
+      interactions.pipetteAtTile?.(
+        { x: Math.round(store.selected.position.x), y: Math.round(store.selected.position.y) },
+        store.selected.id,
+      );
+    }
+  }, [interactions]);
+
+  const handleToggleOrbitGround = useCallback(() => {
+    sceneHandleRef.current?.toggleOrbitGroundSmooth();
+  }, []);
+
+  const handleToggleSystemView = useCallback(() => {
+    if (systemId && planetId) {
+      navigate(`/system/${systemId}?planet=${planetId}`);
+    }
+  }, [navigate, planetId, systemId]);
+
+  const handleRotateSound = useCallback(() => {
+    sfx.buildRotate();
+  }, []);
+
+  // 统一 DSP + RTS 快捷键体系（A/S/H/P/G + Ctrl/1..9 + 双击编队 + Space/F/M/V/?/Q/X/Tab/PageUp-Down/Esc）
   usePlanetRtsHotkeys({
     planet: sceneQuery.data,
     runtime: runtimeQuery.data,
     knownOwnUnits,
     foreignMechaIds,
     interactions,
+    onFocusHome: handleFocusHome,
+    onFocusSelected: handleFocusSelected,
+    onFocusTile: handleFocusTileSmooth,
+    onToggleOrbitGround: handleToggleOrbitGround,
+    onToggleSystemView: handleToggleSystemView,
+    onPipette: handlePipetteTrigger,
+    drawerOpen,
+    onCloseDrawer: () => toggleDrawer(false),
   });
 
   // 3D 概览请求固定 1px/12cell 起，大图按单轴上限抬高步长。
@@ -654,6 +737,8 @@ export function PlanetPage() {
     restoredViewRef.current = "";
     resetForPlanet(planetId);
     resetCommandStore(planetId);
+    useOptimisticActionsStore.getState().clear();
+    useFloatingFeedbackStore.getState().clear();
     setActiveDetailPanel("workbench");
     toggleDrawer(false);
   }, [planetId, resetCommandStore, resetForPlanet]);
@@ -1000,10 +1085,15 @@ export function PlanetPage() {
           darkFogHostile={darkFogHostile}
           fog={planet}
           networks={networks}
+          onBuildBatch={interactions.buildBatch}
+          onCameraChange={setCameraView}
           onCanvasReady={handleCanvasReady}
           onContextTile={interactions.contextTile}
           onDefineZone={handleDefineZone}
+          onDemolishBatch={interactions.demolishBatch}
+          onDragHintChange={setDragHint}
           onInteractTile={interactions.interactTile}
+          onPipette={interactions.pipetteAtTile}
           onSelectEntity={() => {
             setActiveDetailPanel("selection");
             toggleDrawer(true);
@@ -1011,6 +1101,7 @@ export function PlanetPage() {
           overview={overviewQuery.data}
           planet={planet}
           runtime={runtime}
+          sceneHandleRef={sceneHandleRef}
           initialTilt={threeInitialTilt}
           initialZoom={threeInitialZoom}
           theaters={theatersQuery.data?.theaters}
@@ -1025,7 +1116,17 @@ export function PlanetPage() {
           )}
         />
         </Suspense>
-        <BuildPlacementHint catalog={catalog} inventory={myMechaInventory} mechaUnbound={!myMecha} planet={planet} playerId={session.playerId} runtime={runtime} />
+        <BuildPlacementHint
+          catalog={catalog}
+          inventory={myMechaInventory}
+          mechaUnbound={!myMecha}
+          planet={planet}
+          playerId={session.playerId}
+          runtime={runtime}
+          {...(dragHint ?? {})}
+        />
+        <FloatingBuildFeedback />
+        <HotkeyCheatsheetModal groups={HOTKEY_LEGEND_GROUPS} />
         {/* 视图切换按钮组已随 2D「平面战术」视图删除（只剩 3D）；恒星系入口保留。 */}
         {systemId ? (
           <div className="planet-view-switch" aria-label="地图视图">
@@ -1149,6 +1250,7 @@ export function PlanetPage() {
           />
           <PlanetBuildBar
             catalog={catalog}
+            compactWhenUnitSelected
             onExpand={() => {
               // 窄屏：抽屉是覆盖式的，展开建造栏会与抽屉抢同一块底部空间（必然重叠），
               // 让抽屉让位；宽屏选择条/建造栏本就右移让出抽屉宽度，保持抽屉不动。
@@ -1156,18 +1258,22 @@ export function PlanetPage() {
                 setDrawerOpen(false);
               }
             }}
+            onPipetteTrigger={handlePipetteTrigger}
+            onRotateSound={handleRotateSound}
             planet={planet}
             summary={summary}
             dimensional
           />
         </div>
-        {/* 小地图（C3）：无视口框，敌我标记层照常。
-            左键=移镜头（requestFocus），右键=RTS 标准「给选中单位下移动/攻击命令到该格」。 */}
+        {/* 小地图（C3 + AAA 实时相机准星与左键拖拽漫游） */}
         <PlanetMinimap
+          cameraFovRadius={cameraView.fovRadius}
+          cameraLookAt={cameraView.lookAt}
           fog={planet}
           onAttackMove={interactions.attackMove}
           onContextTile={interactions.contextTile}
           onOrderBlocked={reportMinimapBlock}
+          onScrubTile={handleMinimapScrub}
           overview={overviewQuery.data}
           planet={planet}
           runtime={runtime}

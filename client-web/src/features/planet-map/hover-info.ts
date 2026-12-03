@@ -37,7 +37,7 @@ export interface HoverInfo {
   /** 采集建筑锁定的开采矿种中文名（如「铁矿」）。 */
   miningOre?: string;
   /** 上下文操作微提示（己方建筑提供 `['Q 吸取', 'X 拆除']`）。 */
-  actionHints?: string[];
+  actionHints?: readonly string[];
 }
 
 export interface HoverContext {

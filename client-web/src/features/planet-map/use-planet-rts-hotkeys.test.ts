@@ -230,3 +230,90 @@ describe('usePlanetRtsHotkeys 传送带高度（§3.5 PageUp/PageDown）', () =>
     input.remove();
   });
 });
+
+describe('usePlanetRtsHotkeys DSP + AAA 统一快捷键集成', () => {
+  it('Tab 翻转传送带拐角、X 切换拆除模式、? 切换快捷键速查表、Space/F/M/V 触发相机与视图回调', () => {
+    resetPlanetViewStore();
+    useSessionStore.getState().setSession({
+      serverUrl: 'http://localhost:5173',
+      playerId: 'p1',
+      playerKey: 'key_player_1',
+    });
+    const planet = makePlanet();
+    const onFocusHome = vi.fn();
+    const onFocusSelected = vi.fn();
+    const onToggleOrbitGround = vi.fn();
+    const onToggleSystemView = vi.fn();
+    const onPipette = vi.fn();
+    const interactions: PlanetInteractions = {
+      interactTile: vi.fn(),
+      contextTile: vi.fn(() => false),
+      attackMove: vi.fn(() => false),
+      orderNow: vi.fn(),
+    };
+    renderHook(() => usePlanetRtsHotkeys({
+      planet,
+      interactions,
+      onFocusHome,
+      onFocusSelected,
+      onToggleOrbitGround,
+      onToggleSystemView,
+      onPipette,
+    }));
+
+    // 传送带模式下 Tab 翻转 L 拐角
+    usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'conveyor_belt_mk1', direction: 'east' });
+    expect(usePlanetViewStore.getState().beltCornerFlip).toBe(false);
+    keydown('Tab');
+    expect(usePlanetViewStore.getState().beltCornerFlip).toBe(true);
+
+    // X 切换拆除模式
+    keydown('x');
+    expect(usePlanetViewStore.getState().interactionMode.kind).toBe('demolish');
+    keydown('x');
+    expect(usePlanetViewStore.getState().interactionMode.kind).toBe('inspect');
+
+    // ? 切换速查弹窗
+    keydown('?');
+    expect(usePlanetViewStore.getState().hotkeyHelpOpen).toBe(true);
+
+    // Space / F / M / V
+    keydown(' ');
+    keydown('f');
+    keydown('m');
+    keydown('v');
+    expect(onFocusHome).toHaveBeenCalledTimes(1);
+    expect(onFocusSelected).toHaveBeenCalledTimes(1);
+    expect(onToggleOrbitGround).toHaveBeenCalledTimes(1);
+    expect(onToggleSystemView).toHaveBeenCalledTimes(1);
+
+    // 选中建筑时 Q 触发吸管
+    usePlanetViewStore.getState().setSelected({ kind: 'building', id: 'b-1', position: { x: 2, y: 2, z: 0 } });
+    keydown('q');
+    expect(onPipette).toHaveBeenCalledTimes(1);
+  });
+
+  it('双击已绑编队 1..9 平滑飞向编队位置', () => {
+    resetPlanetViewStore();
+    useSessionStore.getState().setSession({
+      serverUrl: 'http://localhost:5173',
+      playerId: 'p1',
+      playerKey: 'key_player_1',
+    });
+    const planet = makePlanet();
+    const onFocusTile = vi.fn();
+    const interactions: PlanetInteractions = {
+      interactTile: vi.fn(),
+      contextTile: vi.fn(() => false),
+      attackMove: vi.fn(() => false),
+      orderNow: vi.fn(),
+    };
+    renderHook(() => usePlanetRtsHotkeys({ planet, interactions, onFocusTile }));
+
+    usePlanetViewStore.getState().setControlGroup(1, ['u-2']);
+    keydown('1');
+    expect(onFocusTile).not.toHaveBeenCalled();
+    keydown('1');
+    expect(onFocusTile).toHaveBeenCalledWith({ x: 2, y: 2 });
+  });
+});

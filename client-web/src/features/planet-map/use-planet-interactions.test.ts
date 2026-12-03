@@ -644,3 +644,122 @@ describe('usePlanetInteractions 多层传送带（第 19 轮 §3.5）', () => {
     expect(usePlanetCommandStore.getState().journal[0]?.authoritativeMessage).toContain('上方有高架传送带');
   });
 });
+
+describe('usePlanetInteractions AAA/DSP 触感、乐观层与批量命令', () => {
+  it('buildBatch 单次 sendCommands 批量下发并立即写入乐观建造队列与浮字反馈', async () => {
+    const { useOptimisticActionsStore } = await import('@/features/planet-map/optimistic-actions');
+    const { useFloatingFeedbackStore } = await import('@/features/planet-map/FloatingBuildFeedback');
+    useOptimisticActionsStore.getState().clear();
+    useFloatingFeedbackStore.getState().clear();
+
+    const sendCommands = vi.fn().mockResolvedValue({
+      accepted: true,
+      request_id: 'batch-1',
+      results: [
+        { command_index: 0, status: 'accepted', code: 'OK', message: '' },
+        { command_index: 1, status: 'accepted', code: 'OK', message: '' },
+      ],
+    });
+    (mockClient as Record<string, unknown>).sendCommands = sendCommands;
+
+    resetPlanetViewStore();
+    useSessionStore.getState().setSession({ serverUrl: 'http://localhost:5173', playerId: 'p1', playerKey: 'key_player_1' });
+    usePlanetCommandStore.getState().resetForPlanet('planet-1-1');
+    const planet = makePlanet();
+    const { result } = renderHook(() => usePlanetInteractions({
+      catalog,
+      planet,
+      runtime: { planet_id: 'planet-1-1', enemy_forces: [] } as never,
+      projectTileToScreen: () => ({ x: 120, y: 180, visible: true }),
+    }));
+
+    result.current.buildBatch?.([
+      { tile: { x: 2, y: 2 }, buildingType: 'wind_turbine', rotation: 90 },
+      { tile: { x: 3, y: 2 }, buildingType: 'wind_turbine', rotation: 90 },
+    ]);
+
+    expect(sendCommands).toHaveBeenCalledTimes(1);
+    expect(sendCommands.mock.calls[0][0]).toHaveLength(2);
+    expect(useOptimisticActionsStore.getState().optimisticBuilds).toHaveLength(2);
+    expect(useFloatingFeedbackStore.getState().items.at(-1)?.text).toContain('+2');
+    delete (mockClient as Record<string, unknown>).sendCommands;
+  });
+
+  it('demolishBatch 立即乐观隐藏己方建筑并单次批量下发 demolish', async () => {
+    const { isOptimisticallyDemolished, useOptimisticActionsStore } = await import('@/features/planet-map/optimistic-actions');
+    useOptimisticActionsStore.getState().clear();
+    const sendCommands = vi.fn().mockResolvedValue({
+      accepted: true,
+      request_id: 'dem-1',
+      results: [
+        { command_index: 0, status: 'accepted', code: 'OK', message: '' },
+        { command_index: 1, status: 'accepted', code: 'OK', message: '' },
+      ],
+    });
+    (mockClient as Record<string, unknown>).sendCommands = sendCommands;
+
+    const { planet } = setup();
+    planet.buildings = {
+      'b-1': { id: 'b-1', type: 'wind_turbine', owner_id: 'p1', position: { x: 2, y: 2, z: 0 }, hp: 100, max_hp: 100, level: 1, vision_range: 3, runtime: {} } as never,
+      'b-2': { id: 'b-2', type: 'wind_turbine', owner_id: 'p1', position: { x: 3, y: 2, z: 0 }, hp: 100, max_hp: 100, level: 1, vision_range: 3, runtime: {} } as never,
+      'b-enemy': { id: 'b-enemy', type: 'wind_turbine', owner_id: 'p2', position: { x: 4, y: 2, z: 0 }, hp: 100, max_hp: 100, level: 1, vision_range: 3, runtime: {} } as never,
+    };
+    const { result } = renderHook(() => usePlanetInteractions({ catalog, planet, runtime: { planet_id: 'planet-1-1', enemy_forces: [] } as never }));
+
+    const count = result.current.demolishBatch?.(['b-1', 'b-2', 'b-enemy']);
+    expect(count).toBe(2);
+    expect(sendCommands).toHaveBeenCalledTimes(1);
+    expect(isOptimisticallyDemolished('b-1', useOptimisticActionsStore.getState().optimisticDemolishes)).toBe(true);
+    expect(isOptimisticallyDemolished('b-enemy', useOptimisticActionsStore.getState().optimisticDemolishes)).toBe(false);
+    delete (mockClient as Record<string, unknown>).sendCommands;
+  });
+
+  it('pipetteAtTile 吸取建筑类型、旋转角度与配方并切入建造模式', async () => {
+    const { sfx } = await import('@/engine/audio');
+    const spy = vi.spyOn(sfx, 'pipette');
+    const { planet } = setup();
+    planet.buildings = {
+      'b-1': {
+        id: 'b-1',
+        type: 'wind_turbine',
+        owner_id: 'p1',
+        position: { x: 4, y: 4, z: 0 },
+        rotation: 180,
+        hp: 100,
+        max_hp: 100,
+        level: 1,
+        vision_range: 3,
+        runtime: {},
+        production: { recipe_id: 'iron_ingot' },
+      } as never,
+    };
+    const { result } = renderHook(() => usePlanetInteractions({ catalog, planet, runtime: { planet_id: 'planet-1-1', enemy_forces: [] } as never }));
+
+    expect(result.current.pipetteAtTile?.({ x: 4, y: 4 })).toBe(true);
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({
+      kind: 'build',
+      buildingType: 'wind_turbine',
+      rotation: 180,
+      recipeId: 'iron_ingot',
+    });
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('右键移动/攻击触发 RTS 指令音效并开启 silentOk 防止双响', async () => {
+    const { sfx } = await import('@/engine/audio');
+    const moveSpy = vi.spyOn(sfx, 'orderMove');
+    const attackSpy = vi.spyOn(sfx, 'orderAttack');
+    const { interactions } = setup();
+    usePlanetViewStore.getState().setSelectedUnits(['u-2']);
+
+    interactions.contextTile({ x: 5, y: 5 });
+    expect(moveSpy).toHaveBeenCalledTimes(1);
+    expect(submitMock).toHaveBeenLastCalledWith(expect.objectContaining({ silentOk: true }));
+
+    interactions.contextTile({ x: 3, y: 3 });
+    expect(attackSpy).toHaveBeenCalledTimes(1);
+    moveSpy.mockRestore();
+    attackSpy.mockRestore();
+  });
+});

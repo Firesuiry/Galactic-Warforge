@@ -39,6 +39,8 @@ export function interactionModeStatusText(mode: PlanetInteractionMode): { text: 
   switch (mode.kind) {
     case 'build':
       return { text: '建造模式：点击放置 · 右键/Esc 取消' };
+    case 'demolish':
+      return { text: '拆除模式：点击或框选己方建筑批量拆除 · 右键/Esc 取消', tone: 'attack' };
     case 'move':
       return { text: '移动模式：点击目标点 · 右键/Esc 取消' };
     case 'attack':

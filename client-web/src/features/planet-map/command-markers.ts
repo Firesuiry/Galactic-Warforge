@@ -7,10 +7,15 @@
  */
 
 export type CommandMarkerKind = 'move' | 'attack';
+export type ExtendedOrderKind = CommandMarkerKind | 'attack_move' | 'patrol';
 
 export interface CommandMarkerSpec {
   kind: CommandMarkerKind;
   position: { x: number; y: number };
+  /** 扩展命令类型（用于测地线路径与视觉差异化，缺省回退 kind）。 */
+  orderKind?: ExtendedOrderKind;
+  /** 发出命令的己方单位起点坐标（供 3D 测地线确认光束连接）。 */
+  origins?: readonly { x: number; y: number }[];
 }
 
 export interface CommandMarker extends CommandMarkerSpec {

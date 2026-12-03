@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { getFixtureScenario } from '@/fixtures';
-import { PlanetMapThree } from './PlanetMapThree';
+import { PlanetMapThree, type PlanetThreeSceneHandle } from './PlanetMapThree';
 import { bindSceneMethods } from './planet-three-status';
+import { useOptimisticActionsStore } from './optimistic-actions';
 import { resetPlanetViewStore, usePlanetViewStore } from './store';
 
 // 捕获场景构造时注册的点击回调，让测试能直接喂 tile（jsdom 里没有 WebGL 拾取）。
@@ -23,6 +24,12 @@ let projectedTiles: { x: number; y: number }[] = [];
 let clickTileCalls: ({ tile: { x: number; y: number }; options?: { button?: 0 | 2 } })[] = [];
 /** scene.setAltitude 收到的绝对高度（深链 ?zoom= 恢复）。 */
 let altitudeCalls: number[] = [];
+let pathPreviewCalls: unknown[][] = [];
+let optimisticSyncCalls: Array<{ builds: number; demolishes: number }> = [];
+let focusSmoothCalls: Array<{ tile: { x: number; y: number }; close?: boolean }> = [];
+let toggleOrbitCalls = 0;
+let onMiddleClick: ((tile: { x: number; y: number }, buildingId?: string) => void) | undefined;
+let onDragStateChange: ((dragging: boolean) => void) | undefined;
 
 vi.mock('./planet-three-scene', () => ({
   PlanetThreeScene: class {
@@ -41,8 +48,9 @@ vi.mock('./planet-three-scene', () => ({
     setInteraction() {}
     focus() {}
     orbit() {}
-    focusSmooth() {}
+    focusSmooth(tile: { x: number; y: number }, close?: boolean) { focusSmoothCalls.push({ tile, close }); }
     orbitSmooth() {}
+    toggleOrbitGroundSmooth() { toggleOrbitCalls += 1; }
     zoom(factor: number) { zoomCalls.push(factor); }
     zoomSmooth(factor: number) { zoomCalls.push(factor); }
     setAltitude(altitude: number) { altitudeCalls.push(altitude); }
@@ -50,6 +58,19 @@ vi.mock('./planet-three-scene', () => ({
     setTilt() {}
     pickAt() { return pickResult; }
     setBeltDragPath(path: ({ tile: { x: number; y: number }; direction: string; elevation: number }[] | null)) { dragPaths.push(path); }
+    setPathPreview(items: unknown[] | null) { if (items) pathPreviewCalls.push(items); }
+    setSorterDragArc() {}
+    setDemolishHighlights() {}
+    setMarqueeUnitIds() {}
+    setCameraKeyInput() {}
+    clearCameraKeyInputs() {}
+    setOnCameraChange() {}
+    setOnTiltChange() {}
+    setOnDragStateChange(cb: ((dragging: boolean) => void) | null) { onDragStateChange = cb ?? undefined; }
+    setOnMiddleClick(cb: ((tile: { x: number; y: number }, buildingId?: string) => void) | null) { onMiddleClick = cb ?? undefined; }
+    syncOptimisticActions(builds: readonly unknown[], demolishes: readonly unknown[]) {
+      optimisticSyncCalls.push({ builds: builds.length, demolishes: demolishes.length });
+    }
     project(tile: { x: number; y: number }) {
       projectedTiles.push({ ...tile });
       return projectResult ? projectResult(tile) : null;
@@ -67,13 +88,20 @@ vi.mock('./planet-three-scene', () => ({
 afterEach(() => {
   cleanup();
   resetPlanetViewStore();
+  useOptimisticActionsStore.getState().clear();
   onClick = undefined;
   onHover = undefined;
   onMiss = undefined;
+  onMiddleClick = undefined;
+  onDragStateChange = undefined;
   pickResult = null;
   dragPaths = [];
   zoomCalls = [];
   altitudeCalls = [];
+  pathPreviewCalls = [];
+  optimisticSyncCalls = [];
+  focusSmoothCalls = [];
+  toggleOrbitCalls = 0;
   projectResult = null;
   clickTileCalls = [];
   projectedTiles = [];
@@ -1022,5 +1050,84 @@ describe('__planetThree 测试接口（R20-A ⑤）', () => {
       x: (multi!.position.x + (footprint.width - 1) / 2) * 10,
       y: (multi!.position.y + (footprint.height - 1) / 2) * 10,
     });
+  });
+});
+
+describe('AAA/DSP 场景接线（批量建造、吸管、光标准星与乐观同步）', () => {
+  it('data-cursor-mode 随交互模式与镜头拖拽切换，sceneHandleRef 暴露平滑相机句柄', () => {
+    const scenario = getFixtureScenario('baseline');
+    const handleRef: { current: PlanetThreeSceneHandle | null } = { current: null };
+    render(<PlanetMapThree planet={scenario.planets['planet-1-1']} sceneHandleRef={handleRef} />);
+    const surface = screen.getByRole('application', { name: '3D 行星地图' });
+    expect(surface).toHaveAttribute('data-cursor-mode', 'grab');
+
+    act(() => onDragStateChange?.(true));
+    expect(surface).toHaveAttribute('data-cursor-mode', 'grabbing');
+    act(() => onDragStateChange?.(false));
+
+    act(() => usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'wind_turbine', direction: 'auto' }));
+    expect(surface).toHaveAttribute('data-cursor-mode', 'build');
+
+    act(() => usePlanetViewStore.getState().setInteractionMode({ kind: 'demolish' }));
+    expect(surface).toHaveAttribute('data-cursor-mode', 'dismantle');
+
+    act(() => usePlanetViewStore.getState().setInteractionMode({ kind: 'attack' }));
+    expect(surface).toHaveAttribute('data-cursor-mode', 'attack');
+
+    expect(handleRef.current).toBeTruthy();
+    handleRef.current?.focusSmooth({ x: 9, y: 8 }, true);
+    handleRef.current?.toggleOrbitGroundSmooth();
+    expect(focusSmoothCalls).toContainEqual({ tile: { x: 9, y: 8 }, close: true });
+    expect(toggleOrbitCalls).toBe(1);
+  });
+
+  it('中键单击回调触发吸管（onPipette），L 传送带拖拽走 onBuildBatch 批量提交与 setPathPreview', () => {
+    vi.stubGlobal('PointerEvent', class extends MouseEvent {
+      pointerId: number;
+      constructor(type: string, init: PointerEventInit = {}) { super(type, init); this.pointerId = init.pointerId ?? 0; }
+    });
+    const scenario = getFixtureScenario('baseline');
+    const planet = scenario.planets['planet-1-1'];
+    const onPipette = vi.fn(() => true);
+    const onBuildBatch = vi.fn();
+    render(
+      <PlanetMapThree
+        catalog={scenario.catalog}
+        onBuildBatch={onBuildBatch}
+        onPipette={onPipette}
+        planet={planet}
+      />,
+    );
+    const surface = screen.getByRole('application', { name: '3D 行星地图' });
+    act(() => onMiddleClick?.({ x: 4, y: 4 }, 'b-1'));
+    expect(onPipette).toHaveBeenCalledWith({ x: 4, y: 4 }, 'b-1');
+
+    // 传送带 L 路径拖拽 → 单次 onBuildBatch
+    act(() => usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'conveyor_belt_mk1', direction: 'east' }));
+    pickResult = { x: 10, y: 10 };
+    fireEvent.pointerDown(surface, { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    pickResult = { x: 12, y: 11 };
+    fireEvent.pointerMove(surface, { buttons: 1, pointerId: 1, clientX: 140, clientY: 120 });
+    fireEvent.pointerUp(surface, { button: 0, pointerId: 1, clientX: 140, clientY: 120 });
+
+    expect(pathPreviewCalls.length).toBeGreaterThan(0);
+    expect(onBuildBatch).toHaveBeenCalledTimes(1);
+    expect(onBuildBatch.mock.calls[0][0].length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('乐观建造/拆除队列变化时立即同步到 3D 场景 syncOptimisticActions', () => {
+    const scenario = getFixtureScenario('baseline');
+    render(<PlanetMapThree planet={scenario.planets['planet-1-1']} />);
+    const before = optimisticSyncCalls.length;
+    act(() => {
+      useOptimisticActionsStore.getState().addOptimisticBuild({
+        buildingType: 'wind_turbine',
+        tile: { x: 6, y: 6 },
+        rotation: 0,
+        elevation: 0,
+      });
+    });
+    expect(optimisticSyncCalls.length).toBeGreaterThan(before);
+    expect(optimisticSyncCalls[optimisticSyncCalls.length - 1]).toEqual({ builds: 1, demolishes: 0 });
   });
 });

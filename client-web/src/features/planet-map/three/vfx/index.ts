@@ -26,7 +26,7 @@ import { CombatVfx } from './combat-vfx';
 import { combatVfxFromEvent, type CombatPointLike } from './combat-vfx-specs';
 import { IndustryEmitters, registerBuildingType } from './emitters';
 import { ConstructionFlash, ConstructionHolo, HoloMaterials, type HoloTask } from './construction-holo';
-import { SelectionOverlay, type SelectionItem } from './selection';
+import { SelectionOverlay, type MarqueeCandidate, type SelectionItem } from './selection';
 import { SupplyAuraLayer, type SupplyAuraItem } from './supply-aura';
 import {
   InstancedLogisticsUnits,
@@ -117,6 +117,7 @@ export class VfxLayer {
     this.auras = new SupplyAuraLayer(options.radius);
     parent.add(this.auras.group);
     this.powerGrid = new PowerGridCatenary(parent, options.radius, options.scale, options.normalOf);
+    this.powerGrid.setFrozen(this.frozen || this.reducedMotion);
     this.drones = new LogisticsDroneSwarm(parent, options.radius, options.scale, this.settings.maxDrones, options.normalOf);
     this.logisticsUnits = new InstancedLogisticsUnits(parent, options.radius, options.scale);
   }
@@ -131,6 +132,15 @@ export class VfxLayer {
     this.selection.sync(items, faceSize, now);
   }
 
+  /** 实时框选候选高亮（Shift+拖拽框选期间实时标记待选单位/建筑）。 */
+  syncMarqueeHighlights(candidates: readonly MarqueeCandidate[], faceSize: number): void {
+    this.selection.setMarqueeHighlights(candidates, faceSize);
+  }
+
+  clearMarqueeHighlights(): void {
+    this.selection.clearMarqueeHighlights();
+  }
+
   /** 施工全息（目标模型 + 按进度溶解）。 */
   syncConstruction(tasks: readonly HoloTask[], faceSize: number): void {
     this.construction.sync(tasks, faceSize);
@@ -138,7 +148,7 @@ export class VfxLayer {
 
   /** 批量高压垂链电网（替代旧 150–300+ 条 `THREE.Line`）。 */
   syncPowerGrid(links: readonly PowerGridLinkInput[], faceSize: number): void {
-    this.powerGrid.sync(links, faceSize);
+    this.powerGrid.sync(links, faceSize, { frozen: this.frozen || this.reducedMotion });
   }
 
   /** 电力图层可见性联动。 */
@@ -287,7 +297,7 @@ export class VfxLayer {
     this.constructionFlash.update(this.frozen ? 0 : dt);
     this.selection.animate(this.time, this.frozen);
     this.auras.animate(this.time, this.frozen);
-    this.powerGrid.update(this.time);
+    this.powerGrid.update(this.time, this.frozen || this.reducedMotion);
     this.drones.update(this.time);
     this.logisticsUnits.update(this.frozen ? 0 : dt, this.time, this.frozen || this.reducedMotion);
     const lod = focusNormal ? { focusNormal, altitude: cameraHeight } : undefined;
@@ -316,7 +326,7 @@ export class VfxLayer {
     this.particles.setTime(seconds);
     this.combat.setTime(seconds);
     this.holo.setTime(seconds);
-    this.powerGrid.update(seconds);
+    this.powerGrid.update(seconds, true);
     this.drones.update(seconds);
     this.logisticsUnits.update(0, seconds, true);
   }

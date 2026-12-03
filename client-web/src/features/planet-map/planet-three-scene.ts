@@ -13,7 +13,24 @@ import { createSpace } from './three/space';
 import { createClouds, disposeClouds, PLANETARY_WIND, updateClouds } from './three/clouds';
 import { createSkyEnvironment, skyIblObserver, type AtmosphereBiome } from './three/atmosphere';
 import { AtmosphericFog, canReceiveFog } from './three/atmospheric-fog';
-import { CameraMotion, cinematicFovForAltitude, cinematicTiltForAltitude, computeHorizonLookAhead, MAX_CAMERA_TILT, type MotionOutput } from './three/camera-motion';
+import {
+  CameraMotion,
+  cinematicFovForAltitude,
+  cinematicTiltForAltitude,
+  computeBlendedLookTarget,
+  computeOrbitBlend,
+  computeWheelZoomFactor,
+  MAX_CAMERA_TILT,
+  type MotionOutput,
+} from './three/camera-motion';
+import {
+  computeCursorAnchoredZoomDelta,
+  computeSurfaceArcballDragDelta,
+  SphereCameraController,
+  type CameraControllerInput,
+  type CameraControllerStepOutput,
+  type PlanetCameraPoseInput,
+} from './three/camera-controller';
 import { ENVIRONMENT, LIGHTING_CALIBRATION, SUN_RIG } from './three/palette';
 import { hardenBloomHighPass, hardenOutputPass } from './three/post/bloom-guard';
 import { GradePass } from './three/post/grade-pass';
@@ -43,7 +60,10 @@ import { LogisticsDirectionMarks, disposeLogisticsTextures } from './three/logis
 import { beltDeadEnds } from './sorter-filter';
 import { blockedBeltMarks } from './belt-blocked-marks';
 import { logisticsArrows, stepTile, buildGhostDirection, directionVector, isCardinalDirection, sorterGhostDirections, type CardinalDirection } from './logistics-direction';
-import { assessBuildTiles } from './build-workflow';
+import { assessBuildTiles, shouldBlockBuildLocally } from './build-workflow';
+import { isPowerPoleBuilding, POWER_POLE_DEFAULT_SPACING } from './chain-build';
+import { describeMiningCoverage } from './mining-coverage';
+import type { OptimisticBuild, OptimisticDemolish } from './optimistic-actions';
 import { PointerPress } from './pointer-press';
 import type { AlertEntry, Building, CatalogView, FogMapView, ItemInventory, PlanetNetworksView, PlanetOverviewView, PlanetRuntimeView, PlanetSceneView, Position, Unit } from '@shared/types';
 import { getBuildingCatalogEntry, getBuildingFootprint, getFogState, getItemCatalogEntry, getItemDisplayName, getTerrainTile, type PlanetLayerVisibility, type PlanetRenderView, type SelectedEntity, type TilePoint } from './model';
@@ -52,10 +72,13 @@ import { isOwnStalledBuilding } from './power-status';
 import { FACTION_COLOR, unitFaction, type UnitFaction } from './rts-commands';
 import { describeAutoHaul, haulPhaseLabel, transportCargo, transportHaulMode, transportHaulTask } from './transport-haul';
 import { subscribeCommandMarkers } from './command-markers';
-import { CommandMarkerMeshes } from './three/command-marker-meshes';
+import { CommandMarkerMeshes, type OrderPathKind, type OrderPathPreview } from './three/command-marker-meshes';
 import { VfxLayer } from './three/vfx';
+import { BuildGhostHolo, type DemolishTarget, type PathGhostItem, type PowerLinkEndpoint, type SorterDragArcSpec } from './three/vfx/build-ghost-holo';
+import { OptimisticVfx } from './three/vfx/optimistic-vfx';
+import type { ParticleSystem } from './three/vfx/particles';
 import { hashUnitId, squadLayouts, unitHeading, unitSways } from './three/unit-formation';
-import { buildSelectionItems, buildHoloTasks, buildSupplyAuras, buildPowerGridLinks, buildLogisticsHubs, buildLogisticsUnits } from './three/vfx/scene-bridge';
+import { buildSelectionItems, buildMarqueeCandidates, buildHoloTasks, buildSupplyAuras, buildPowerGridLinks, buildLogisticsHubs, buildLogisticsUnits } from './three/vfx/scene-bridge';
 import { ribbonGeometry } from './three/surface-ribbon';
 import { ConstructionProgressOverlay, DetectionOverlay, RangeCircleOverlay, constructionBarProgress, footprintCenterTile, type RangeCircleItem } from './three/tactical-overlays';
 import { buildingCoveringTile } from './three/pick-targets';
@@ -103,7 +126,7 @@ export interface PlanetThreeInteraction {
   layers: PlanetLayerVisibility;
 }
 const RADIUS = 100;
-const HOVER_PICK_MS = 70;
+const CAMERA_CHANGE_THROTTLE_MS = 50;
 const refIds = new WeakMap<object, number>();
 let nextRefId = 1;
 /** 对象引用 → 稳定编号（签名里代替大数组内容）。 */
@@ -237,11 +260,24 @@ export class PlanetThreeScene {
   /** 用户主动设定的基准俯仰角（近地自动俯仰曲线以此为基准，拉远后平滑复原）。 */
   private baseTilt = .65;
   /**
-   * 镜头手感（3A §9）：只服务 UI 输入路径（拖拽惯性 / 滚轮 / 缩放、回家、全球按钮）。
+   * 镜头手感（3A §9 + AAA 球面阻尼）：只服务 UI 输入路径（拖拽惯性 / 滚轮 / 缩放、回家、全球按钮）。
    * 测试钩子与夹具仍走立即生效的 focus/zoom/setAltitude/orbit，不经过这里。
    */
   private readonly motion = new CameraMotion();
   private readonly motionOut: MotionOutput = {};
+  /** AAA 球面相机连续控制器：WASD/方向键大圆平移、Q/E/Z/C 偏航、RMB/MMB 俯仰与环视。 */
+  private readonly cameraController: SphereCameraController;
+  private readonly controllerOut: CameraControllerStepOutput = {};
+  /** 滚轮缩放光标 NDC 锚点：在平滑缩放补间期间保持光标下地形点零漂移。 */
+  private wheelAnchorNdc: { x: number; y: number } | null = null;
+  /** 相机状态变更回调（驱动小地图实时准星与视野椭圆）。 */
+  private onCameraChangeCb: ((state: { lookAt: TilePoint | null; fovRadius: number; altitude: number }) => void) | null = null;
+  private onTiltChangeCb: ((baseTilt: number) => void) | null = null;
+  private onDragStateChangeCb: ((dragging: boolean) => void) | null = null;
+  private onMiddleClickCb: ((tile: TilePoint, buildingId?: string) => void) | null = null;
+  private pointerDragging = false;
+  private lastCameraEmitAt = 0;
+  private lastCameraEmitSig = '';
   /** 大气壳太阳方向换算用的临时向量（每帧复用）。 */
   private readonly sunDirectionScratch = new THREE.Vector3();
   /** 拖拽角速度（rad/s），松手时交给惯性。 */
@@ -284,10 +320,32 @@ export class PlanetThreeScene {
   private haulRouteSignature = '';
   /** 阶段胶囊标签：随机器人移动每帧重贴位置（只重建于路线签名变化时）。 */
   private haulLabels: { sprite: THREE.Sprite; unitId: string }[] = [];
-  /** 右键/军团命令落点反馈（涟漪/准星）。 */
+  /** 右键/军团命令落点反馈（涟漪/准星 + 测地线路径光束）。 */
   private readonly commandMarkers = new CommandMarkerMeshes(this.world, tile => this.data ? this.normal(tile.x, tile.y) : null, RADIUS, () => this.tileScale());
-  private readonly unsubscribeCommandMarkers = subscribeCommandMarkers(spec => { if (!this.destroyed) this.commandMarkers.spawn(spec); });
-  /** 建造 ghost 朝向箭头（传送带/分拣器/带旋转的建筑）：跟随悬停格，2D/3D 同一套方向推导。 */
+  private readonly unsubscribeCommandMarkers = subscribeCommandMarkers(spec => {
+    if (this.destroyed) return;
+    this.commandMarkers.spawnOrderFeedback({
+      kind: spec.orderKind ?? spec.kind,
+      target: spec.position,
+      origins: spec.origins,
+      frozen: this.frozen || this.reducedMotion.matches,
+    });
+  });
+  /** 3D 建筑全息建造预览（单建筑剪影、端口箭头、矿脉高亮、候选电网弧、多格路径、分拣器弧、拆除线框）。 */
+  private readonly buildGhostHolo: BuildGhostHolo;
+  /** 毫秒 0 乐观放置与拆除反馈层（弹性挤压落位、HDR 冲击波、焊接火花、故障消散）。 */
+  private readonly optimisticVfx: OptimisticVfx;
+  /** 多格路径 3D 全息预览（传送带 L 拐角拖拽 / Shift+拖拽链式建造）。 */
+  private pathPreviewItems: PathGhostItem[] | null = null;
+  /** 1-Gesture 分拣器拖拽连接弧预览。 */
+  private sorterDragArcSpec: SorterDragArcSpec | null = null;
+  /** 拆除模式框选批量高亮目标（空时自动高亮悬停己方建筑）。 */
+  private demolishOverrideTargets: DemolishTarget[] | null = null;
+  /** 乐观动作对账状态缓存（驱动 0ms 落位、拒单故障消散与拆除即时消隐）。 */
+  private knownOptBuildStatus = new Map<string, 'pending' | 'rejected'>();
+  private knownOptDemolishIds = new Set<string>();
+  private hiddenDemolishIds = new Set<string>();
+  /** 建造 ghost 朝向箭头（保留空组兼容销毁路径，实际预览全面交由 BuildGhostHolo 渲染）。 */
   private readonly ghostMarks = new THREE.Group();
   /**
    * 战术叠加（第 20 轮 R20-B，契约 D4）：建造 ghost 射程圈 / 选中防御建筑射程圈、
@@ -306,11 +364,130 @@ export class PlanetThreeScene {
     this.beltDragPath = path ? path.map(cell => 'tile' in cell
       ? { tile: { x: cell.tile.x, y: cell.tile.y }, direction: cell.direction, elevation: cell.elevation }
       : { tile: { x: cell.x, y: cell.y } }) : [];
+    if (!path) this.pathPreviewItems = null;
     this.updateBuildGhost();
   }
-  /** 悬停拾取节流：射线检测较重，指针移动只记录坐标，最多每 HOVER_PICK_MS 拾取一次。 */
+  /** 设置多格 3D 全息路径预览（带逐格合法/非法着色，供 L 传送带拖拽与 Shift+拖拽链建使用）。 */
+  setPathPreview(items: readonly PathGhostItem[] | null) {
+    this.pathPreviewItems = items && items.length > 0 ? [...items] : null;
+    this.updateBuildGhost();
+  }
+  /** 设置 1-Gesture 分拣器拖拽能量弧预览（非空时自动压制单建筑幽灵）。 */
+  setSorterDragArc(arc: SorterDragArcSpec | null) {
+    this.sorterDragArcSpec = arc;
+    this.updateBuildGhost();
+  }
+  /** 设置拆除模式批量高亮目标（框选拖拽时传入，松手传 null 恢复悬停单选高亮）。 */
+  setDemolishHighlights(targets: readonly DemolishTarget[] | null) {
+    this.demolishOverrideTargets = targets && targets.length > 0 ? [...targets] : null;
+    this.updateBuildGhost();
+  }
+  /** 实时框选候选单位 3D 高亮（Shift+拖拽框选期间每帧/指针移动刷新）。 */
+  setMarqueeUnitIds(unitIds: readonly string[]) {
+    if (!this.data) return;
+    if (unitIds.length === 0) {
+      this.vfx.clearMarqueeHighlights();
+      return;
+    }
+    this.vfx.syncMarqueeHighlights(buildMarqueeCandidates(this.data, unitIds), this.data.planet.surface.face_size);
+  }
+  /** 同步 0ms 乐观建造/拆除状态到 3D 乐观特效层与实体显隐。 */
+  syncOptimisticActions(
+    builds: readonly OptimisticBuild[],
+    demolishes: readonly OptimisticDemolish[],
+  ) {
+    if (!this.data) return;
+    const faceSize = this.data.planet.surface.face_size;
+    const activeBuildIds = new Set<string>();
+    const newSpecs: {
+      id: string;
+      buildingType: string;
+      tile: TilePoint;
+      footprint: { width: number; height: number };
+      rotation: number;
+      elevation: number;
+      faceSize: number;
+    }[] = [];
+
+    for (const entry of builds) {
+      activeBuildIds.add(entry.id);
+      const prevStatus = this.knownOptBuildStatus.get(entry.id);
+      if (!prevStatus) {
+        this.knownOptBuildStatus.set(entry.id, entry.status);
+        if (entry.status === 'pending') {
+          const catalogEntry = getBuildingCatalogEntry(this.data.catalog, entry.buildingType);
+          const footprint = catalogEntry?.footprint ?? { width: 1, height: 1 };
+          newSpecs.push({
+            id: entry.id,
+            buildingType: entry.buildingType,
+            tile: entry.tile,
+            footprint,
+            rotation: entry.rotation,
+            elevation: entry.elevation,
+            faceSize,
+          });
+        }
+      } else if (prevStatus === 'pending' && entry.status === 'rejected') {
+        this.knownOptBuildStatus.set(entry.id, 'rejected');
+        this.optimisticVfx.rejectPlacement(entry.id);
+      }
+    }
+
+    if (newSpecs.length === 1) {
+      this.optimisticVfx.spawnPlacement(newSpecs[0]);
+    } else if (newSpecs.length > 1) {
+      this.optimisticVfx.spawnBatchPlacement(newSpecs);
+    }
+
+    for (const [id] of [...this.knownOptBuildStatus.entries()]) {
+      if (!activeBuildIds.has(id)) {
+        this.knownOptBuildStatus.delete(id);
+        this.optimisticVfx.confirmPlacement(id);
+      }
+    }
+
+    const nextHidden = new Set<string>();
+    const activeDemolishIds = new Set<string>();
+    for (const entry of demolishes) {
+      activeDemolishIds.add(entry.id);
+      if (entry.status === 'pending') {
+        nextHidden.add(entry.buildingId);
+        if (!this.knownOptDemolishIds.has(entry.id)) {
+          this.knownOptDemolishIds.add(entry.id);
+          const existing = this.data.planet.buildings?.[entry.buildingId];
+          const footprint = existing
+            ? getBuildingFootprint(existing)
+            : (getBuildingCatalogEntry(this.data.catalog, entry.buildingType ?? '')?.footprint ?? { width: 1, height: 1 });
+          this.optimisticVfx.spawnDemolish({
+            id: entry.id,
+            buildingType: entry.buildingType ?? existing?.type ?? 'wind_turbine',
+            tile: existing ? { x: Math.round(existing.position.x), y: Math.round(existing.position.y) } : entry.tile,
+            footprint,
+            rotation: existing ? Number(existing.rotation ?? 0) : 0,
+            faceSize,
+          });
+        }
+      }
+    }
+    for (const id of [...this.knownOptDemolishIds]) {
+      if (!activeDemolishIds.has(id)) this.knownOptDemolishIds.delete(id);
+    }
+
+    let hiddenChanged = nextHidden.size !== this.hiddenDemolishIds.size;
+    if (!hiddenChanged) {
+      for (const id of nextHidden) {
+        if (!this.hiddenDemolishIds.has(id)) { hiddenChanged = true; break; }
+      }
+    }
+    if (hiddenChanged) {
+      this.hiddenDemolishIds = nextHidden;
+      this.buildEntities();
+      this.fog.applyTo(this.world);
+    }
+  }
+  /** 悬停拾取：建造/指令模式解析球面 0 节流 60fps 实时追踪，勘查模式走 rAF 合并。 */
   private hoverPoint: { x: number; y: number } | null = null;
-  private hoverTimer = 0;
+  private hoverRaf = 0;
   private lastHover: TilePoint | null = null;
   private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   private readonly motionScratch = { from: new THREE.Vector3(), to: new THREE.Vector3(), up: new THREE.Vector3(), rotation: new THREE.Quaternion(), identity: new THREE.Quaternion(), yaw: new THREE.Quaternion(), pitch: new THREE.Quaternion() };
@@ -486,11 +663,46 @@ export class PlanetThreeScene {
     // 3A 画质 VFX 层（vfx 分支）：粒子/战斗/工业/全息/选中/光环/震动。
     this.vfx = this.createVfxLayer(this.quality);
     this.vfx.setCamera(this.camera);
+    this.cameraController = new SphereCameraController({
+      radius: RADIUS,
+      frozen: this.frozen,
+      reducedMotion: this.reducedMotion.matches,
+    });
+    this.buildGhostHolo = new BuildGhostHolo(this.world, {
+      radius: RADIUS,
+      scale: () => this.tileScale(),
+      models: this.industrial,
+      normalOf: tile => this.data ? this.normal(tile.x, tile.y) : new THREE.Vector3(0, 0, 1),
+      frozen: this.frozen || this.reducedMotion.matches,
+    });
+    this.optimisticVfx = new OptimisticVfx(this.world, {
+      radius: RADIUS,
+      scale: () => this.tileScale(),
+      models: this.industrial,
+      normalOf: tile => this.data ? this.normal(tile.x, tile.y) : new THREE.Vector3(0, 0, 1),
+      particles: {
+        emit: (...args: Parameters<ParticleSystem['emit']>) => this.vfx.particles.emit(...args),
+      } as unknown as ParticleSystem,
+      frozen: this.frozen,
+      reducedMotion: this.reducedMotion.matches,
+      onTrauma: (amount, durationMs) => this.vfx.shake.add(amount, durationMs),
+    });
     this.updateCamera();
-    this.press = new PointerPress(this.renderer.domElement, (event, tap) => {
-      // 松手惯性（3A §9）：拖动结束后按最后一段的角速度继续转 ~300ms。
-      // 刚松手时先清空角速度记录：下一次按下后到第一次 pointermove 之间的间隔可能很长
-      // （用户停顿），拿它当时间差会把惯性放得很大。
+    this.press = new PointerPress(this.renderer.domElement, (event, tap, button) => {
+      if (this.pointerDragging) {
+        this.pointerDragging = false;
+        this.onDragStateChangeCb?.(false);
+      }
+      // RMB / MMB 轨道拖拽结束；中键干净单击走吸管回调；右键干净单击交给原生 contextmenu。
+      if (button === 1 || button === 2) {
+        this.cameraController.endOrbitDrag(this.frozen || this.reducedMotion.matches);
+        if (button === 1 && tap) {
+          const target = this.pickTargetAtCoords(event.clientX, event.clientY);
+          if (target) this.onMiddleClickCb?.(target.tile, target.buildingId);
+        }
+        return;
+      }
+      // LMB 松手惯性（3A §9）：拖动结束后按最后一段的角速度继续转 ~300ms。
       if (!tap) {
         if (!this.frozen && !this.reducedMotion.matches) this.motion.startInertia(this.dragVelocity.x, this.dragVelocity.y, performance.now());
         this.dragVelocity = { x: 0, y: 0, at: 0 };
@@ -501,7 +713,7 @@ export class PlanetThreeScene {
       // 微移时，旧 hover 可能是相邻格/上一帧的格，多格建筑会因此「点两次才选中」（试玩 1019 C）。
       const target = this.pickTargetAtCoords(event.clientX, event.clientY);
       if (target) {
-        const meta: PickMeta = { offscreen: false, button: event.button === 2 ? 2 : 0 };
+        const meta: PickMeta = { offscreen: false, button: 0 };
         if (target.buildingId) meta.buildingId = target.buildingId;
         this.onPick(target.tile, meta);
       } else this.onMiss?.();
@@ -1073,7 +1285,9 @@ export class PlanetThreeScene {
     const { planet, playerId, runtime, networks } = this.data;
     // 细分网格：模型局部单位 = 1 cell（`building(w, d)` 的 .86 就是格内留缝），
     // 场景侧只按 tileScale 统一缩放，不乘 footprint——否则 5×5 的 HQ 会被放大成 25 格。
-    const visibleBuildings = Object.values(planet.buildings ?? {}).filter(building => building.owner_id === playerId || this.visible(building.position));
+    const visibleBuildings = Object.values(planet.buildings ?? {}).filter(building =>
+      !this.hiddenDemolishIds.has(building.id) && (building.owner_id === playerId || this.visible(building.position)),
+    );
     this.conveyors.refresh(visibleBuildings, planet.surface.face_size, RADIUS);
     this.layer('buildings').add(this.conveyors.group);
     // 分拣器/分流器顶面箭头：方向取自服务端 sorter/splitter 配置，合并成 1 个 draw。
@@ -1775,17 +1989,9 @@ export class PlanetThreeScene {
     this.updateHaulRoutes();
     if (this.interaction.hoveredTile) {
       const tile = this.interaction.hoveredTile;
-      if (this.interaction.interactionMode.kind === 'build') {
-        const mode = this.interaction.interactionMode;
-        // 高架带按目标高度预检（压低矮物流可放、压机器不可放），描边与服务端同口径（契约 §3.2）。
-        const assessment = assessBuildTiles(this.data.catalog, mode.buildingType, this.data.planet, { ...tile, z: 0 }, this.data.playerId, mode.rotation, this.data.inventory, undefined, mode.elevation ?? 0, this.data.mechaUnbound);
-        const footprint = assessment?.footprint ?? { width: 1, height: 1 };
-        for (let dy = 0; dy < footprint.height; dy++) for (let dx = 0; dx < footprint.width; dx++) {
-          const p = surfaceOffset(tile, dx, dy, this.data.planet.surface.face_size);
-          add(p, assessment?.buildable && this.visible(p) ? '#5ef7a1' : '#ff6666');
-        }
-      } else if (this.interaction.interactionMode.kind === 'attack') add(tile, '#ff6666');
+      if (this.interaction.interactionMode.kind === 'attack') add(tile, '#ff6666');
     }
+    this.syncOrderPreviewPath();
     this.updateBuildGhost();
     this.syncTacticalOverlays();
     this.fog.applyTo(this.ghostMarks);
@@ -1793,6 +1999,40 @@ export class PlanetThreeScene {
     this.fog.applyTo(this.conveyorGhost.group);
     this.fog.applyTo(this.rangeCircles.group);
     this.fog.applyTo(this.detectionMarks.group);
+  }
+
+  /** 指令模式悬停测地线预览（move / attack / attack_move / patrol）：从已选己方单位连向悬停格。 */
+  private syncOrderPreviewPath() {
+    const data = this.data, interaction = this.interaction;
+    if (!data || !interaction || !interaction.hoveredTile) {
+      this.commandMarkers.setPreviewPath(null);
+      return;
+    }
+    const mode = interaction.interactionMode;
+    let kind: OrderPathKind | null = null;
+    if (mode.kind === 'move') kind = 'move';
+    else if (mode.kind === 'attack') kind = 'attack';
+    else if (mode.kind === 'unit_order' && (mode.order === 'attack_move' || mode.order === 'patrol')) {
+      kind = mode.order;
+    }
+    if (!kind) {
+      this.commandMarkers.setPreviewPath(null);
+      return;
+    }
+    const ids = new Set<string>(interaction.selectedUnits ?? []);
+    if (interaction.selected?.kind === 'unit') ids.add(interaction.selected.id);
+    const origins: TilePoint[] = [];
+    for (const id of ids) {
+      const unit = data.planet.units?.[id];
+      if (!unit || unit.hp <= 0 || unit.owner_id !== data.playerId) continue;
+      origins.push({ x: Math.round(unit.position.x), y: Math.round(unit.position.y) });
+    }
+    if (origins.length === 0) {
+      this.commandMarkers.setPreviewPath(null);
+      return;
+    }
+    const preview: OrderPathPreview = { origins, target: interaction.hoveredTile, kind };
+    this.commandMarkers.setPreviewPath(preview);
   }
 
   /**
@@ -1883,60 +2123,204 @@ export class PlanetThreeScene {
   }
 
   /**
-   * 建造预览（DSP 口径）：**按将要建成的样子画半透明本体**。
-   *
-   * - 分拣器：半透明门控 rig（`SorterRigs` ghost 模式，与实物同一套几何），按当前布局找取/放端点、
-   *   臂长伸到真实端点、循环演示一次搬运；端点小座绿 = 接上、红 = 没接上。
-   *   一条从取货端贯穿到放货端的绿色细箭头（看板提示「绿色箭头 = 取货端 → 放货端」）。
-   * - 传送带：半透明带体（`ConveyorGeometry` ghost 模式），拖拽时整条路径按每格方向/高度画，
-   *   坡道、桥墩与实物一致；带面上再压一支细箭头（高架格抬到对应高度）。
-   * - 其它有朝向的建筑：贴地细箭头。
+   * 3D 全息建造与拆除预览（DSP 标杆 · `BuildGhostHolo`）：
+   * 全面替代旧平面色带 / 2D 箭头 / 重复 ghost 网格，零重影叠画：
+   * - 拆除模式：悬停或框选己方建筑渲染脉冲绯红 3D 线框笼；
+   * - 分拣器 1-Gesture 拖拽：发光 3D 能量连接弧；
+   * - 传送带 L 路径拖拽 / Shift+拖拽链建：逐格合法（翠青）/ 非法（绯红）3D 全息剪影；
+   * - 单建筑悬停：3D 菲涅尔全息剪影 + 弹簧 90° 旋转 + 方向建筑青/琥珀端口箭头 + 矿脉高亮 + 候选电网预连线弧。
    */
   private updateBuildGhost() {
     this.clearMarks(this.ghostMarks);
-    const mode = this.interaction?.interactionMode;
-    // 拖拽铺带时叠加层捕获了指针，画布会收到 pointerleave、悬停格被清空；
-    // 有拖拽路径就以路径末格为准，ghost 不能依赖悬停格（1019 操作测试 A/B）。
-    const hovered = this.beltDragPath.at(-1)?.tile ?? this.interaction?.hoveredTile;
     const data = this.data;
-    let sorterGhost = false, beltGhost = false;
-    try {
-      if (!data || !this.interaction || !mode || mode.kind !== 'build' || !hovered) return;
-      const faceSize = data.planet.surface.face_size;
-      // 分拣器：取（背面）→ 放（正面）方向由 rotation 决定（第 16 轮契约）。
-      const sorterRoutes = sorterGhostDirections(mode.buildingType, mode.rotation);
-      const direction = buildGhostDirection(mode.buildingType, mode.direction, mode.rotation);
-      if (!direction && !sorterRoutes) return;
-      if (sorterRoutes) {
-        const ghost = { id: '__ghost-sorter', type: mode.buildingType, position: { x: hovered.x, y: hovered.y, z: 0 },
-          rotation: mode.rotation, owner_id: data.playerId ?? '', hp: 1, sorter: { range: SORTER_GHOST_RANGE } } as unknown as Building;
-        // 契约 §1：所有档位分拣器跨度 1–3 格。
-        this.sorterGhost.refresh([ghost], this.groundMap ?? Object.values(data.planet.buildings ?? {})
-          .filter(building => building.owner_id === data.playerId || this.visible(building.position)), faceSize, RADIUS, 0, () => SORTER_GHOST_RANGE);
-        sorterGhost = true;
-        const span = this.sorterGhost.inspect(ghost.id)?.span;
-        const size = this.tileScale();
-        const tail = span ? -(span.pickup.steps - .5) : -.5, tip = span ? span.drop.steps - .5 : .5;
-        this.ghostMarks.add(this.ghostArrowMesh(hovered, sorterRoutes.to, sorterGhostArrowGeometry(size, tail, tip), SORTER_GHOST_COLOR, .09, true));
+    const faceSize = data?.planet.surface.face_size ?? 1;
+    // 清理旧版 2D/独立 ghost 通道，避免与 BuildGhostHolo 产生双重重叠渲染。
+    this.sorterGhost.refresh([], [], faceSize, RADIUS);
+    this.conveyorGhost.refresh([], faceSize, RADIUS);
+
+    const interaction = this.interaction;
+    const mode = interaction?.interactionMode;
+    if (!data || !interaction || !mode) {
+      this.buildGhostHolo.clear();
+      return;
+    }
+
+    if (mode.kind === 'demolish') {
+      this.buildGhostHolo.setSingleGhost(null);
+      this.buildGhostHolo.setMiningVeins([], faceSize);
+      this.buildGhostHolo.setPowerLinkCandidates(null, [], faceSize);
+      this.buildGhostHolo.setPathPreview([], faceSize);
+      this.buildGhostHolo.setSorterDragArc(null, faceSize);
+      if (this.demolishOverrideTargets && this.demolishOverrideTargets.length > 0) {
+        this.buildGhostHolo.setDemolishHighlights(this.demolishOverrideTargets, faceSize);
         return;
       }
-      if (!mode.buildingType.startsWith('conveyor_belt')) { this.ghostArrow(hovered, direction!); return; }
-      const target = mode.elevation ?? 0;
-      const cells = this.beltDragPath.length > 0 ? this.beltDragPath : [{ tile: hovered, direction: direction!, elevation: target }];
-      const belts = cells.map((cell, index) => {
-        const next = cells[index + 1]?.tile, previous = cells[index - 1]?.tile;
-        const facing = cell.direction ?? (next ? stepDirection(cell.tile, next) : previous ? stepDirection(previous, cell.tile) : null) ?? direction!;
-        const elevation = THREE.MathUtils.clamp(Math.round(cell.elevation ?? 0), 0, MAX_BELT_ELEVATION);
-        return { id: `__ghost-belt-${index}`, type: mode.buildingType, owner_id: data.playerId ?? '', hp: 1, rotation: 0,
-          position: { x: cell.tile.x, y: cell.tile.y, z: 0 }, conveyor: { output: facing, elevation, buffer: [] } } as unknown as Building;
-      });
-      this.conveyorGhost.refresh(belts, faceSize, RADIUS);
-      // 方向只靠 ghost 带面自带的滚动 chevron 表达；不再逐格叠细箭头（双重箭头显乱）。
-      beltGhost = true;
-    } finally {
-      if (!sorterGhost) this.sorterGhost.refresh([], [], data?.planet.surface.face_size ?? 1, RADIUS);
-      if (!beltGhost) this.conveyorGhost.refresh([], data?.planet.surface.face_size ?? 1, RADIUS);
+      const hovered = interaction.hoveredTile;
+      if (!hovered) {
+        this.buildGhostHolo.setDemolishHighlights([], faceSize);
+        return;
+      }
+      const buildingId = this.buildingCoveringTile(hovered);
+      const building = buildingId ? data.planet.buildings?.[buildingId] : undefined;
+      if (building && building.owner_id === data.playerId && !this.hiddenDemolishIds.has(building.id)) {
+        this.buildGhostHolo.setDemolishHighlights([{
+          id: building.id,
+          tile: { x: Math.round(building.position.x), y: Math.round(building.position.y) },
+          footprint: getBuildingFootprint(building),
+          buildingType: building.type,
+        }], faceSize);
+      } else {
+        this.buildGhostHolo.setDemolishHighlights([], faceSize);
+      }
+      return;
     }
+
+    this.buildGhostHolo.setDemolishHighlights([], faceSize);
+
+    if (mode.kind !== 'build') {
+      this.buildGhostHolo.clear();
+      return;
+    }
+
+    if (this.sorterDragArcSpec) {
+      this.buildGhostHolo.setSingleGhost(null);
+      this.buildGhostHolo.setMiningVeins([], faceSize);
+      this.buildGhostHolo.setPowerLinkCandidates(null, [], faceSize);
+      this.buildGhostHolo.setPathPreview([], faceSize);
+      this.buildGhostHolo.setSorterDragArc(this.sorterDragArcSpec, faceSize);
+      return;
+    }
+
+    this.buildGhostHolo.setSorterDragArc(null, faceSize);
+
+    if (this.pathPreviewItems && this.pathPreviewItems.length > 0) {
+      this.buildGhostHolo.setSingleGhost(null);
+      this.buildGhostHolo.setMiningVeins([], faceSize);
+      this.buildGhostHolo.setPowerLinkCandidates(null, [], faceSize);
+      this.buildGhostHolo.setPathPreview(this.pathPreviewItems, faceSize);
+      return;
+    }
+
+    if (this.beltDragPath.length > 0) {
+      this.buildGhostHolo.setSingleGhost(null);
+      this.buildGhostHolo.setMiningVeins([], faceSize);
+      this.buildGhostHolo.setPowerLinkCandidates(null, [], faceSize);
+      const fallbackDir = buildGhostDirection(mode.buildingType, mode.direction, mode.rotation) ?? 'east';
+      const items: PathGhostItem[] = this.beltDragPath.map((cell, index) => {
+        const next = this.beltDragPath[index + 1]?.tile;
+        const prev = this.beltDragPath[index - 1]?.tile;
+        const dir = cell.direction ?? (next ? stepDirection(cell.tile, next) : prev ? stepDirection(prev, cell.tile) : null) ?? fallbackDir;
+        const elevation = THREE.MathUtils.clamp(Math.round(cell.elevation ?? 0), 0, MAX_BELT_ELEVATION);
+        const assessment = assessBuildTiles(data.catalog, mode.buildingType, data.planet, { ...cell.tile, z: 0 }, data.playerId, mode.rotation, data.inventory, data.runtime, elevation, data.mechaUnbound);
+        return {
+          buildingType: mode.buildingType,
+          tile: cell.tile,
+          footprint: { width: 1, height: 1 },
+          direction: dir,
+          elevation,
+          valid: !shouldBlockBuildLocally(assessment),
+        };
+      });
+      this.buildGhostHolo.setPathPreview(items, faceSize);
+      return;
+    }
+
+    this.buildGhostHolo.setPathPreview([], faceSize);
+
+    const hovered = interaction.hoveredTile;
+    if (!hovered) {
+      this.buildGhostHolo.setSingleGhost(null);
+      this.buildGhostHolo.setMiningVeins([], faceSize);
+      this.buildGhostHolo.setPowerLinkCandidates(null, [], faceSize);
+      return;
+    }
+
+    // 修复 runtime 透传缺陷：施工预留任务（runtime.construction_tasks）同样把 3D 全息幽灵染红。
+    const elevation = mode.elevation ?? 0;
+    const assessment = assessBuildTiles(
+      data.catalog,
+      mode.buildingType,
+      data.planet,
+      { ...hovered, z: 0 },
+      data.playerId,
+      mode.rotation,
+      data.inventory,
+      data.runtime,
+      elevation,
+      data.mechaUnbound,
+    );
+    const catalogEntry = getBuildingCatalogEntry(data.catalog, mode.buildingType);
+    const footprint = assessment?.footprint ?? catalogEntry?.footprint ?? { width: 1, height: 1 };
+    const valid = !shouldBlockBuildLocally(assessment);
+    const ghostDirection = buildGhostDirection(mode.buildingType, mode.direction, mode.rotation);
+
+    this.buildGhostHolo.setSingleGhost({
+      buildingType: mode.buildingType,
+      tile: hovered,
+      footprint,
+      rotation: mode.rotation ?? 0,
+      direction: mode.buildingType.startsWith('conveyor_belt') ? ghostDirection : null,
+      elevation,
+      valid,
+      faceSize,
+    });
+
+    const mining = describeMiningCoverage(data.catalog, mode.buildingType, data.planet, { ...hovered, z: 0 });
+    this.buildGhostHolo.setMiningVeins(mining?.coveredTiles ?? [], faceSize, valid);
+
+    // 候选电网预连线弧：悬停电塔/配电站或非物流建筑时，向射程内邻近己方电塔拉出虚线全息弧。
+    const powerTargets = this.computePowerLinkCandidates(hovered, mode.buildingType, footprint, faceSize);
+    if (powerTargets.length > 0) {
+      this.buildGhostHolo.setPowerLinkCandidates(
+        { tile: hovered, buildingType: mode.buildingType, footprint, valid },
+        powerTargets,
+        faceSize,
+      );
+    } else {
+      this.buildGhostHolo.setPowerLinkCandidates(null, [], faceSize);
+    }
+  }
+
+  /** 计算悬停建造位射程内的候选电网对接电塔列表（按球面距离由近及远取前 6 个）。 */
+  private computePowerLinkCandidates(
+    tile: TilePoint,
+    buildingType: string,
+    footprint: { width: number; height: number },
+    faceSize: number,
+  ): PowerLinkEndpoint[] {
+    const data = this.data;
+    if (!data) return [];
+    // 传送带、分拣器与分流器不参与高压电网连线预览。
+    if (buildingType.startsWith('conveyor_belt') || buildingType.includes('sorter') || buildingType === 'splitter') {
+      return [];
+    }
+    const isPole = isPowerPoleBuilding(buildingType, data.catalog);
+    const hoveredEntry = getBuildingCatalogEntry(data.catalog, buildingType);
+    const hoveredRange = hoveredEntry?.power_range ?? POWER_POLE_DEFAULT_SPACING[buildingType] ?? 0;
+    const fromCenter = footprintCenterTile(tile, footprint, faceSize);
+    const fromNormal = this.normal(fromCenter.x, fromCenter.y);
+    const radToTiles = faceSize / (Math.PI * 0.5);
+
+    const candidates: { dist: number; endpoint: PowerLinkEndpoint }[] = [];
+    for (const building of Object.values(data.planet.buildings ?? {})) {
+      if (building.owner_id !== data.playerId || this.hiddenDemolishIds.has(building.id)) continue;
+      if (!isPowerPoleBuilding(building.type, data.catalog)) continue;
+      const otherEntry = getBuildingCatalogEntry(data.catalog, building.type);
+      const otherRange = otherEntry?.power_range ?? POWER_POLE_DEFAULT_SPACING[building.type] ?? 0;
+      const maxRange = isPole ? Math.max(hoveredRange, otherRange) : otherRange;
+      if (maxRange <= 0) continue;
+      const otherFootprint = getBuildingFootprint(building);
+      const otherTile = { x: Math.round(building.position.x), y: Math.round(building.position.y) };
+      const otherCenter = footprintCenterTile(otherTile, otherFootprint, faceSize);
+      const dist = fromNormal.angleTo(this.normal(otherCenter.x, otherCenter.y)) * radToTiles;
+      if (dist < 0.5 || dist > maxRange + 0.5) continue;
+      candidates.push({
+        dist,
+        endpoint: { tile: otherTile, buildingType: building.type, footprint: otherFootprint },
+      });
+    }
+    candidates.sort((a, b) => a.dist - b.dist);
+    return candidates.slice(0, isPole ? 6 : 3).map((item) => item.endpoint);
   }
 
   /**
@@ -2105,24 +2489,94 @@ export class PlanetThreeScene {
     return mesh;
   }
 
+  setCameraKeyInput(partial: Partial<CameraControllerInput>) {
+    this.cameraController.setKeyInput(partial);
+    if ((partial.panX ?? 0) !== 0 || (partial.panY ?? 0) !== 0 || (partial.yaw ?? 0) !== 0) {
+      this.motion.cancelMotionKeepingAltitude();
+    }
+  }
+  clearCameraKeyInputs() {
+    this.cameraController.clearInputs();
+  }
+  setOnCameraChange(cb: ((state: { lookAt: TilePoint | null; fovRadius: number; altitude: number }) => void) | null) {
+    this.onCameraChangeCb = cb;
+    if (cb) this.emitCameraChange(true);
+  }
+  setOnTiltChange(cb: ((baseTilt: number) => void) | null) {
+    this.onTiltChangeCb = cb;
+  }
+  setOnDragStateChange(cb: ((dragging: boolean) => void) | null) {
+    this.onDragStateChangeCb = cb;
+  }
+  setOnMiddleClick(cb: ((tile: TilePoint, buildingId?: string) => void) | null) {
+    this.onMiddleClickCb = cb;
+  }
+  projectTileToScreen(tile: TilePoint) {
+    return this.project(tile);
+  }
+  toggleOrbitGroundSmooth() {
+    if (this.groundView && computeOrbitBlend(this.altitude) < 0.5) {
+      this.orbitSmooth();
+      return;
+    }
+    const center = this.getCenterTile();
+    if (center) this.focusSmooth(center, true);
+    else this.zoomSmooth(4);
+  }
+
+  private currentCameraPose(altitude = this.altitude, tilt = this.tilt): PlanetCameraPoseInput {
+    const orbitBlend = computeOrbitBlend(altitude);
+    const effectiveTilt = THREE.MathUtils.clamp(tilt * (1 - orbitBlend), 0, MAX_CAMERA_TILT);
+    const fov = cinematicFovForAltitude(altitude, this.tileScale(), orbitBlend < 0.999, effectiveTilt);
+    const width = Math.max(this.host.clientWidth, 1);
+    const height = Math.max(this.host.clientHeight, 1);
+    return {
+      altitude,
+      tilt,
+      fov,
+      aspect: width / height,
+      radius: RADIUS,
+      orbitBlend,
+    };
+  }
+
   focus(tile: TilePoint, close = true) {
     if (!this.data) return;
+    this.motion.cancel();
+    this.cameraController.endOrbitDrag(true);
+    this.wheelAnchorNdc = null;
     this.world.quaternion.setFromUnitVectors(this.normal(tile.x, tile.y), FRONT);
     this.groundView = true;
     // 聚焦高度按格宽定：约 16 格高时地面视角能看清半径 ~15 格（建筑仍可辨），
     // 旧的 9 格只看得到 5 格内，远一点的格子都点不到（试玩 1011 D）。
     this.altitude = close ? Math.min(75, Math.max(this.tileScale() * 16, .08)) : Math.min(75, Math.max(this.tileScale() * 18, .1));
-    this.updateCamera();
+    this.tilt = this.baseTilt;
+    this.updateCamera(true);
   }
-  orbit() { this.groundView = false; this.altitude = 300; this.updateCamera(); }
+  orbit() {
+    this.motion.cancel();
+    this.cameraController.endOrbitDrag(true);
+    this.wheelAnchorNdc = null;
+    this.groundView = false;
+    this.altitude = 300;
+    this.updateCamera(true);
+  }
   /** 绕视线轴（屏幕中心法线）转画面：固定机位脚本的侧视/斜视用。 */
   rotateView(radians: number) {
+    this.motion.cancel();
     this.world.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(FRONT, radians));
-    this.updateCamera();
+    this.updateCamera(true);
   }
   /** 是否处于地面视角（全球视角下不需要「未探索区域」这类贴地提示）。 */
   isGroundView() { return this.groundView; }
-  setTilt(value: number) { this.tilt = THREE.MathUtils.clamp(value, 0, MAX_CAMERA_TILT); this.baseTilt = this.tilt; this.groundView = true; this.updateCamera(); }
+  setTilt(value: number) {
+    this.motion.cancel();
+    this.tilt = THREE.MathUtils.clamp(value, 0, MAX_CAMERA_TILT);
+    this.baseTilt = this.tilt;
+    this.cameraController.syncBaseTilt(this.baseTilt);
+    this.groundView = true;
+    this.updateCamera(true);
+  }
   /** 当前俯仰角（0–1.24，与 `setTilt` 入参同口径；全球视角下仍返回设置值）。 */
   getTilt() { return this.tilt; }
   project(tile: TilePoint) {
@@ -2136,78 +2590,119 @@ export class PlanetThreeScene {
   }
   zoom(factor: number) {
     if (!(factor > 0)) return;
+    this.motion.cancel();
+    this.wheelAnchorNdc = null;
     this.setAltitude(this.altitude / factor);
   }
   /**
-   * 用户路径的缩放（滚轮 / 缩放按钮 / +/- 快捷键）：与 `zoom()` 同口径，但走 180ms 缓动。
-   * 跨过地面/全球阈值时俯仰也一起补间（否则相机会在 130/190 处突然抬头/低头）。
+   * 用户路径的缩放（缩放按钮 / +/- 快捷键）：与 `zoom()` 同口径，但走 180ms 缓动，
+   * 连续使用 `cinematicTiltForAltitude` 与 `computeOrbitBlend` 杜绝轨道阈值卡死或跳变。
    * `?freeze=1` 与 reduced-motion 下直接落位。
    */
   zoomSmooth(factor: number) {
     if (!(factor > 0)) return;
     const minAltitude = Math.max(this.tileScale() * 2.5, 0.03);
+    this.wheelAnchorNdc = null;
     if (this.frozen || this.reducedMotion.matches) {
       this.motion.cancel();
-      this.setAltitude(THREE.MathUtils.clamp(this.altitude / factor, minAltitude, 430));
+      const target = THREE.MathUtils.clamp(this.altitude / factor, minAltitude, 430);
+      this.tilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
+      this.setAltitude(target);
       return;
     }
     const now = performance.now();
     const target = this.motion.retargetAltitude(this.altitude, factor, minAltitude, 430, now);
-    const nextGround = groundViewAtAltitude(target, this.groundView);
-    // 地面视角下启用近地俯仰曲线（拉近略微压低仰角增强电影感，拉远恢复 baseTilt）；全球视角恒为 0。
-    const fromTilt = this.groundView ? this.tilt : 0;
-    const toTilt = nextGround ? cinematicTiltForAltitude(target, this.baseTilt, this.tileScale()) : 0;
-    if (Math.abs(toTilt - fromTilt) > 1e-4) this.motion.tweenTilt(fromTilt, toTilt, now);
-    else this.groundView = nextGround;
+    const toTilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
+    if (Math.abs(toTilt - this.tilt) > 1e-4) this.motion.tweenTilt(this.tilt, toTilt, now);
   }
   /**
-   * 用户路径的聚焦（回家按钮 / 点选聚焦）：高度与朝向 600ms ease-in-out 补间。
-   * 与 `focus()` 同一目标值；`close` 语义一致。
+   * 用户路径的聚焦（回家按钮 / 小地图点击 / 编队双击）：高度与朝向 600ms ease-in-out 补间。
+   * 依托 `computeOrbitBlend` 连续过渡 `lookAt` 与 `effectiveTilt`，彻底消除第 1 帧跳变。
    */
-  focusSmooth(tile: TilePoint, close = true) {
+  focusSmooth(tile: TilePoint, close = true, options?: { preserveAltitude?: boolean }) {
     if (!this.data) return;
+    this.wheelAnchorNdc = null;
+    const minAltitude = Math.max(this.tileScale() * 2.5, 0.03);
+    const defaultAlt = close ? Math.min(75, Math.max(this.tileScale() * 16, .08)) : Math.min(75, Math.max(this.tileScale() * 18, .1));
+    const targetAlt = options?.preserveAltitude && this.groundView && this.altitude < 115
+      ? THREE.MathUtils.clamp(this.altitude, minAltitude, 95)
+      : defaultAlt;
     if (this.frozen || this.reducedMotion.matches) {
       this.motion.cancel();
-      this.focus(tile, close);
+      this.world.quaternion.setFromUnitVectors(this.normal(tile.x, tile.y), FRONT);
+      this.groundView = true;
+      this.altitude = targetAlt;
+      this.tilt = cinematicTiltForAltitude(targetAlt, this.baseTilt, this.tileScale());
+      this.updateCamera(true);
       return;
     }
     const target = this.normal(tile.x, tile.y);
     const targetQuaternion = new THREE.Quaternion().setFromUnitVectors(target, FRONT);
-    const altitude = close ? Math.min(75, Math.max(this.tileScale() * 16, .08)) : Math.min(75, Math.max(this.tileScale() * 18, .1));
+    const toTilt = cinematicTiltForAltitude(targetAlt, this.baseTilt, this.tileScale());
     this.motion.tweenView({
-      altitude: this.altitude, tilt: this.groundView ? this.tilt : 0, groundView: this.groundView,
+      altitude: this.altitude,
+      tilt: this.tilt,
+      groundView: this.groundView,
       quaternion: this.world.quaternion,
-    }, { altitude, tilt: this.tilt, groundView: true, quaternion: targetQuaternion }, performance.now());
+    }, {
+      altitude: targetAlt,
+      tilt: toTilt,
+      groundView: true,
+      quaternion: targetQuaternion,
+    }, performance.now());
   }
-  /** 用户路径的「全球视角」：高度 + 俯仰 + 朝向 600ms ease-in-out。 */
+  /** 用户路径的「全球视角」：高度 + 俯仰 + 朝向 600ms ease-in-out，零第 1 帧跳变。 */
   orbitSmooth() {
+    this.wheelAnchorNdc = null;
     if (this.frozen || this.reducedMotion.matches) {
       this.motion.cancel();
       this.orbit();
       return;
     }
-    // 全球视角的朝向：保持当前中心格，只把俯仰收回 0（与 orbit() 一致：不改 world 朝向）。
     this.motion.tweenView({
-      altitude: this.altitude, tilt: this.groundView ? this.tilt : 0, groundView: this.groundView,
+      altitude: this.altitude,
+      tilt: this.tilt,
+      groundView: this.groundView,
       quaternion: this.world.quaternion,
-    }, { altitude: 300, tilt: this.tilt, groundView: false, quaternion: this.world.quaternion.clone() }, performance.now());
+    }, {
+      altitude: 300,
+      tilt: 0,
+      groundView: false,
+      quaternion: this.world.quaternion.clone(),
+    }, performance.now());
   }
   /**
-   * 把 CameraMotion 的本帧结果写回镜头状态并更新相机。
-   * groundView 在补间期间固定为补间的目标值（不按高度阈值逐帧重算，避免中途跳变）。
+   * 把 CameraMotion 的本帧结果写回镜头状态并更新相机：
+   * - 支持滚轮光标锚定缩放（`wheelAnchorNdc`）同时不打断惯性；
+   * - 高度越过 130/190 阈值时自动同步 `groundView`，绝不卡死。
    */
   private applyMotion(now: number, dt: number) {
     const out = this.motionOut;
     out.altitude = undefined; out.tilt = undefined; out.groundView = undefined;
-    out.quaternion = undefined; out.quaternionDelta = undefined;
-    if (!this.motion.sample(now, dt, out)) return;
-    if (out.altitude !== undefined) this.altitude = out.altitude;
+    out.orbitBlend = undefined; out.quaternion = undefined; out.quaternionDelta = undefined;
+    const fromPose = this.wheelAnchorNdc && !this.motion.hasRotationTween
+      ? this.currentCameraPose(this.altitude, this.tilt)
+      : null;
+    if (!this.motion.sample(now, dt, out)) {
+      if (this.motion.pendingAltitudeTarget === null) this.wheelAnchorNdc = null;
+      return;
+    }
+    if (out.altitude !== undefined) {
+      this.altitude = out.altitude;
+      if (out.groundView === undefined) {
+        this.groundView = groundViewAtAltitude(this.altitude, this.groundView);
+      }
+    }
     if (out.tilt !== undefined) this.tilt = out.tilt;
     if (out.groundView !== undefined) this.groundView = out.groundView;
-    // 视角切换给的是绝对姿态；拖拽惯性给的是**增量**（审查 P0-1：以前两者都 copy，
-    // 松手后第一帧就把星球朝向重置成「上一帧的微小转角」）。
     if (out.quaternion !== undefined) this.world.quaternion.copy(out.quaternion);
     if (out.quaternionDelta !== undefined) this.world.quaternion.premultiply(out.quaternionDelta);
+    if (fromPose && this.wheelAnchorNdc && out.altitude !== undefined) {
+      const toPose = this.currentCameraPose(this.altitude, this.tilt);
+      const anchorDelta = computeCursorAnchoredZoomDelta(this.wheelAnchorNdc.x, this.wheelAnchorNdc.y, fromPose, toPose);
+      if (anchorDelta) this.world.quaternion.premultiply(anchorDelta);
+    }
+    if (this.motion.pendingAltitudeTarget === null) this.wheelAnchorNdc = null;
     this.updateCamera();
   }
   /**
@@ -2218,21 +2713,21 @@ export class PlanetThreeScene {
     if (!Number.isFinite(altitude)) return;
     this.altitude = THREE.MathUtils.clamp(altitude, Math.max(this.tileScale() * 2.5, 0.03), 430);
     this.groundView = groundViewAtAltitude(this.altitude, this.groundView);
-    this.updateCamera();
+    this.updateCamera(true);
   }
-  private updateCamera() {
-    const tilt = this.groundView ? this.tilt : 0;
-    this.camera.fov = cinematicFovForAltitude(this.altitude, this.tileScale(), this.groundView, tilt);
+  private updateCamera(forceEmit = false) {
+    const orbitBlend = computeOrbitBlend(this.altitude);
+    const effectiveTilt = THREE.MathUtils.clamp(this.tilt * (1 - orbitBlend), 0, MAX_CAMERA_TILT);
+    const inGround = orbitBlend < 0.999;
+    this.camera.fov = cinematicFovForAltitude(this.altitude, this.tileScale(), inGround, effectiveTilt);
     this.camera.near = Math.max(0.0001, this.altitude * 0.05);
     this.camera.updateProjectionMatrix();
-    if (this.dressing) this.dressing.visible = this.groundView && dressingVisibleAt(this.altitude);
-    this.camera.position.set(0, -Math.sin(tilt) * this.altitude, RADIUS + Math.cos(tilt) * this.altitude);
-    if (this.groundView) {
-      const { forwardY, liftZ } = computeHorizonLookAhead(tilt, this.altitude, true, RADIUS);
-      this.camera.lookAt(0, forwardY, RADIUS + liftZ);
-    } else {
-      this.camera.lookAt(0, 0, 0);
-    }
+    if (this.dressing) this.dressing.visible = orbitBlend < 0.85 && dressingVisibleAt(this.altitude);
+    this.camera.position.set(0, -Math.sin(effectiveTilt) * this.altitude, RADIUS + Math.cos(effectiveTilt) * this.altitude);
+    const lookTarget = computeBlendedLookTarget(this.tilt, this.altitude, RADIUS, orbitBlend);
+    this.camera.lookAt(0, lookTarget.y, lookTarget.z);
+    // 命令标记高度自适应缩放（地面 ~1.05x，轨道平滑增至 3.4x）。
+    this.commandMarkers.setCameraAltitude(this.altitude);
     // 光源投影空间 (u, v) 纹素对齐 + 低仰角前推斜视阴影视锥 + 自适应偏置与柔和半径。
     this.syncShadowFrustum();
     // 天空 / 雾 / GTAO / Bloom / 电影暗角按相机高度自适应联动。
@@ -2242,16 +2737,29 @@ export class PlanetThreeScene {
     this.syncAltitudeBloom();
     this.grade.setVignette(THREE.MathUtils.lerp(0.16, 0.25, THREE.MathUtils.smoothstep(this.altitude, 40, 140)));
     // 散射壳：全球视角与中空视角都可见（贴地时相机在壳内，壳会盖住地表）。
-    // 中空（altitude ≥ 60）时相机已在壳外（壳半径 102.5、高度 60 → 距球心 160），
-    // 壳的边缘正好落在地平线弧上（3A 第二轮 §15）：细而亮的蓝色大气光带；
-    // 此时圆盘上的薄大气按 `setVeilStrength` 减弱，免得把已探索地表刷成蓝色。
-    // 阈值用 `>=`：中空机位的高度正好是 60，以前写成 `> 60` 导致这一档壳完全不可见。
-    this.atmosphereShell.mesh.visible = !this.groundView || this.altitude >= 60;
-    // 中空（60–120）也要有薄大气：以前从 40 起才渐入，60 处只有 0.1，圆盘整片接太空；
-    // 现在 45 起渐入、100 到满，中空 60 约 0.28（远处地表有轻微空气透视、圆盘不发蓝）。
+    this.atmosphereShell.mesh.visible = orbitBlend > 0.01 || this.altitude >= 60;
     this.atmosphereShell.setVeilStrength(THREE.MathUtils.smoothstep(this.altitude, 45, 100));
     this.syncAtmosphereSun();
     this.camera.updateMatrixWorld();
+    this.emitCameraChange(forceEmit);
+  }
+  private emitCameraChange(force = false) {
+    if (!this.onCameraChangeCb || !this.data) return;
+    const now = performance.now();
+    if (!force && now - this.lastCameraEmitAt < CAMERA_CHANGE_THROTTLE_MS) return;
+    const lookAt = this.getCenterTile();
+    const ts = Math.max(this.tileScale(), 1e-4);
+    const halfFovRad = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
+    const fovRadius = THREE.MathUtils.clamp(
+      (Math.tan(halfFovRad) * this.altitude) / ts,
+      2,
+      Math.max(4, this.data.planet.map_width * 0.45),
+    );
+    const sig = `${lookAt?.x ?? -1},${lookAt?.y ?? -1},${Math.round(fovRadius)},${Math.round(this.altitude)}`;
+    if (!force && sig === this.lastCameraEmitSig) return;
+    this.lastCameraEmitSig = sig;
+    this.lastCameraEmitAt = now;
+    this.onCameraChangeCb({ lookAt, fovRadius, altitude: this.altitude });
   }
   getCenterTile() {
     return this.data ? this.tileFromNormal(FRONT.clone().applyQuaternion(this.world.quaternion.clone().invert())) : null;
@@ -2400,29 +2908,71 @@ export class PlanetThreeScene {
   private pick(event: { clientX: number; clientY: number }) {
     return this.pickAtCoords(event.clientX, event.clientY);
   }
+  private usesAnalyticSpherePick(): boolean {
+    const mode = this.interaction?.interactionMode;
+    return Boolean(
+      mode && (
+        mode.kind === 'build'
+        || mode.kind === 'move'
+        || mode.kind === 'squad_order'
+        || mode.kind === 'theater_zone'
+        || (mode.kind === 'unit_order' && mode.order !== 'guard')
+      ),
+    );
+  }
   private pointerMove = (event: PointerEvent) => {
     const press = this.press.press;
     if (press) {
-      const dx = event.clientX - press.x, dy = event.clientY - press.y;
-      if (Math.abs(dx) + Math.abs(dy) > 3 || press.moved) {
-        this.press.markMoved(event.clientX, event.clientY);
-        const sensitivity = Math.min(0.006, this.altitude / Math.max(this.host.clientHeight, 1) / RADIUS * 0.9);
-        const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(dy * sensitivity, dx * sensitivity, 0));
-        this.world.quaternion.premultiply(rotation);
-        // 角速度（rad/s）供松手惯性用：相邻两次 pointermove 的增量 / 时间差。
-        const now = performance.now();
-        const elapsed = Math.max(8, now - (this.dragVelocity.at || now)) / 1000;
-        this.dragVelocity = { x: dx * sensitivity / elapsed, y: dy * sensitivity / elapsed, at: now };
-        this.emitHover(null);
+      const prevX = press.x;
+      const prevY = press.y;
+      if (this.press.updateMove(event.clientX, event.clientY)) {
+        if (!this.pointerDragging) {
+          this.pointerDragging = true;
+          this.onDragStateChangeCb?.(true);
+          this.motion.cancelMotionKeepingAltitude();
+        }
+        const dx = event.clientX - prevX;
+        const dy = event.clientY - prevY;
+        if (press.button === 1 || press.button === 2) {
+          this.cameraController.applyOrbitDrag(dx, dy, this.baseTilt);
+          this.emitHover(null);
+        } else if (press.button === 0) {
+          const rect = this.renderer.domElement.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            const prevNdcX = ((prevX - rect.left) / rect.width) * 2 - 1;
+            const prevNdcY = -((prevY - rect.top) / rect.height) * 2 + 1;
+            const currNdcX = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+            const currNdcY = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+            const now = performance.now();
+            const dtSec = Math.max(8, now - (this.dragVelocity.at || now)) / 1000;
+            const drag = computeSurfaceArcballDragDelta(
+              prevNdcX,
+              prevNdcY,
+              currNdcX,
+              currNdcY,
+              this.currentCameraPose(),
+              dtSec,
+            );
+            this.world.quaternion.premultiply(drag.quaternionDelta);
+            this.dragVelocity = { x: drag.vx, y: drag.vy, at: now };
+            this.updateCamera();
+          }
+          this.emitHover(null);
+        }
       }
     } else {
       this.hoverPoint = { x: event.clientX, y: event.clientY };
-      if (!this.hoverTimer) this.hoverTimer = window.setTimeout(this.flushHover, HOVER_PICK_MS);
+      if (this.usesAnalyticSpherePick()) {
+        if (this.hoverRaf) { cancelAnimationFrame(this.hoverRaf); this.hoverRaf = 0; }
+        this.emitHover(this.pickAtCoords(event.clientX, event.clientY));
+      } else if (!this.hoverRaf) {
+        this.hoverRaf = requestAnimationFrame(this.flushHover);
+      }
     }
   };
-  /** 节流后的悬停拾取：只在格子变化时通知，避免每次指针移动都触发 store 更新与标记重建。 */
+  /** 合并到 60fps 帧步调的悬停拾取（建造/指令模式已走 0 节流解析球面拾取）。 */
   private flushHover = () => {
-    this.hoverTimer = 0;
+    this.hoverRaf = 0;
     if (this.destroyed || !this.hoverPoint || this.press.press?.moved) return;
     this.emitHover(this.pickAtCoords(this.hoverPoint.x, this.hoverPoint.y));
   };
@@ -2431,8 +2981,39 @@ export class PlanetThreeScene {
     this.lastHover = tile;
     this.onHover(tile);
   }
-  private pointerLeave = () => { this.hoverPoint = null; this.emitHover(null); };
-  private wheel = (event: WheelEvent) => { event.preventDefault(); this.zoomSmooth(Math.exp(-event.deltaY * 0.0015)); };
+  private pointerLeave = () => {
+    this.hoverPoint = null;
+    if (this.hoverRaf) { cancelAnimationFrame(this.hoverRaf); this.hoverRaf = 0; }
+    this.emitHover(null);
+  };
+  private wheel = (event: WheelEvent) => {
+    event.preventDefault();
+    const minAltitude = Math.max(this.tileScale() * 2.5, 0.03);
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const hasRect = rect.width > 0 && rect.height > 0;
+    const ndcX = hasRect ? ((event.clientX - rect.left) / rect.width) * 2 - 1 : 0;
+    const ndcY = hasRect ? -((event.clientY - rect.top) / rect.height) * 2 + 1 : 0;
+    if (this.frozen || this.reducedMotion.matches) {
+      this.motion.cancel();
+      const fromPose = this.currentCameraPose();
+      const factor = computeWheelZoomFactor(event.deltaY, this.altitude, minAltitude, 430);
+      const target = THREE.MathUtils.clamp(this.altitude / factor, minAltitude, 430);
+      const toTilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
+      const toPose = this.currentCameraPose(target, toTilt);
+      if (hasRect) {
+        const anchorDelta = computeCursorAnchoredZoomDelta(ndcX, ndcY, fromPose, toPose);
+        if (anchorDelta) this.world.quaternion.premultiply(anchorDelta);
+      }
+      this.tilt = toTilt;
+      this.setAltitude(target);
+      return;
+    }
+    const now = performance.now();
+    this.wheelAnchorNdc = hasRect ? { x: ndcX, y: ndcY } : null;
+    const target = this.motion.retargetWheelAltitude(this.altitude, event.deltaY, minAltitude, 430, now);
+    const toTilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
+    if (Math.abs(toTilt - this.tilt) > 1e-4) this.motion.tweenTilt(this.tilt, toTilt, now);
+  };
   private animate = (time: number) => {
     if (this.destroyed) return;
     const dt = Math.min((time - this.lastTime) / 1000, 0.05); this.lastTime = time;
@@ -2441,6 +3022,21 @@ export class PlanetThreeScene {
     // 运行发光件呼吸；冻结定格在最亮相位。
     if (!document.hidden) this.industrial.pulseGlow(time / 1000, this.frozen || reducedMotion);
     if (!document.hidden) {
+      this.cameraController.setDeterministic(this.frozen || reducedMotion);
+      if (this.cameraController.active) {
+        this.controllerOut.quaternionDelta = undefined;
+        this.controllerOut.baseTilt = undefined;
+        this.controllerOut.tilt = undefined;
+        if (this.cameraController.step(dt, { altitude: this.altitude, baseTilt: this.baseTilt, tileScale: this.tileScale() }, this.controllerOut)) {
+          if (this.controllerOut.quaternionDelta) this.world.quaternion.premultiply(this.controllerOut.quaternionDelta);
+          if (this.controllerOut.baseTilt !== undefined) {
+            this.baseTilt = this.controllerOut.baseTilt;
+            this.onTiltChangeCb?.(this.baseTilt);
+          }
+          if (this.controllerOut.tilt !== undefined) this.tilt = this.controllerOut.tilt;
+          this.updateCamera();
+        }
+      }
       if (this.motion.active && !this.frozen && !reducedMotion) this.applyMotion(time, dt);
       this.dynamicBatches.update({ paused: this.frozen || reducedMotion });
       // 状态灯：运行/空闲常亮，缺电慢闪；冻结时定格。
@@ -2470,9 +3066,11 @@ export class PlanetThreeScene {
       this.conveyors.update(this.frozen || reducedMotion ? 0 : dt);
       this.sorterRigs.animate(dt, !this.frozen && !reducedMotion);
       this.sorterGhost.animate(dt, !this.frozen && !reducedMotion);
+      this.buildGhostHolo.update(dt, time / 1000, this.frozen || reducedMotion);
+      this.optimisticVfx.update(dt, time / 1000, this.frozen || reducedMotion);
+      this.commandMarkers.update(this.frozen ? 0 : dt * 1000, this.frozen || reducedMotion);
       if (!this.frozen) {
         this.combat.update(dt * 1000);
-        this.commandMarkers.update(dt * 1000);
         this.updateTurretAims(dt, time);
       }
       // 3A 画质 VFX：粒子/距离 LOD 工业氛围/分拣器电磁夹微闪/垂链电网脉冲/巡航物流无人机/全息/选中/光环。
@@ -2542,9 +3140,11 @@ export class PlanetThreeScene {
   destroy() {
     this.destroyed = true;
     cancelAnimationFrame(this.frame);
-    clearTimeout(this.hoverTimer);
+    if (this.hoverRaf) cancelAnimationFrame(this.hoverRaf);
     this.unsubscribeCommandMarkers();
     this.commandMarkers.dispose();
+    this.buildGhostHolo.dispose();
+    this.optimisticVfx.dispose();
     this.observer.disconnect();
     const canvas = this.renderer.domElement;
     this.press.detach();
