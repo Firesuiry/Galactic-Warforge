@@ -1,7 +1,12 @@
+import type { Command } from "@shared/types";
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { submitPlanetCommand } from "@/features/planet-commands/executor";
+import {
+  submitPlanetCommand,
+  submitPlanetCommandBatch,
+} from "@/features/planet-commands/executor";
+import { reportLocalPreflightBlock } from "@/features/planet-commands/local-preflight";
 import { usePlanetCommandStore } from "@/features/planet-commands/store";
 import { useNotificationsStore } from "@/features/notifications/store";
 
@@ -9,6 +14,7 @@ const { sfxMock } = vi.hoisted(() => ({
   sfxMock: {
     commandOk: vi.fn(),
     commandFail: vi.fn(),
+    invalidPlace: vi.fn(),
   },
 }));
 
@@ -23,6 +29,7 @@ describe("planet command executor", () => {
     useNotificationsStore.getState().resetNotifications();
     sfxMock.commandOk.mockClear();
     sfxMock.commandFail.mockClear();
+    sfxMock.invalidPlace.mockClear();
   });
 
   afterEach(() => {
@@ -316,6 +323,231 @@ describe("planet command executor", () => {
       kind: "danger",
       title: "建造失败",
       body: "服务器连接异常，请稍后重试。",
+    });
+  });
+
+  it("silentOk: true 时 HTTP 受理不重复播 commandOk，但拒绝仍播 commandFail（消除双声）", async () => {
+    await submitPlanetCommand({
+      commandType: "build",
+      planetId: "planet-1-1",
+      silentOk: true,
+      execute: vi.fn().mockResolvedValue({
+        request_id: "req-silent-ok",
+        accepted: true,
+        enqueue_tick: 10,
+        results: [{ command_index: 0, status: "accepted", code: "OK", message: "已受理" }],
+      }),
+    });
+
+    expect(sfxMock.commandOk).not.toHaveBeenCalled();
+    expect(sfxMock.commandFail).not.toHaveBeenCalled();
+
+    await submitPlanetCommand({
+      commandType: "build",
+      planetId: "planet-1-1",
+      silentOk: true,
+      execute: vi.fn().mockResolvedValue({
+        request_id: "req-silent-reject",
+        accepted: false,
+        enqueue_tick: 11,
+        results: [{ command_index: 0, status: "rejected", code: "INVALID_POSITION", message: "位置被占用" }],
+      }),
+    });
+
+    expect(sfxMock.commandOk).not.toHaveBeenCalled();
+    expect(sfxMock.commandFail).toHaveBeenCalledTimes(1);
+  });
+
+  it("submitPlanetCommandBatch 单次 POST /commands 下发整批命令，写精简日志摘要并返回对齐 commandIds", async () => {
+    const commands: Command[] = Array.from({ length: 8 }, (_, i) => ({
+      type: "build",
+      target: { layer: "planet", planet_id: "planet-1-1", position: { x: 10 + i, y: 12, z: 0 } },
+      payload: { building_type: "conveyor_belt_mk1", direction: "east" },
+    }));
+    const sendCommands = vi.fn().mockResolvedValue({
+      request_id: "req-belt-batch-1",
+      accepted: true,
+      enqueue_tick: 520,
+      results: commands.map((_, index) => ({
+        command_index: index,
+        status: "accepted",
+        code: "OK",
+        message: "已受理，下一 tick 执行",
+      })),
+    });
+
+    const result = await submitPlanetCommandBatch(
+      { sendCommands },
+      commands,
+      {
+        planetId: "planet-1-1",
+        summaryLabel: "铺设传送带 ×8",
+        silentOk: true,
+      },
+    );
+
+    // 8 格带只发 1 次 HTTP POST，彻底消除 8 次顺序请求抖动
+    expect(sendCommands).toHaveBeenCalledTimes(1);
+    expect(sendCommands).toHaveBeenCalledWith(commands);
+    expect(result.accepted).toBe(true);
+    expect(result.requestId).toBe("req-belt-batch-1");
+    expect(result.commandIds).toEqual([
+      "req-belt-batch-1:0",
+      "req-belt-batch-1:1",
+      "req-belt-batch-1:2",
+      "req-belt-batch-1:3",
+      "req-belt-batch-1:4",
+      "req-belt-batch-1:5",
+      "req-belt-batch-1:6",
+      "req-belt-batch-1:7",
+    ]);
+    expect(result.failedIndices).toEqual([]);
+    expect(sfxMock.commandOk).not.toHaveBeenCalled();
+    expect(sfxMock.commandFail).not.toHaveBeenCalled();
+
+    // 日志只写 1 条精简摘要，而不是 8 遍「已受理 / 已受理 / ...」
+    const journal = usePlanetCommandStore.getState().journal;
+    expect(journal).toHaveLength(1);
+    expect(journal[0]).toMatchObject({
+      requestId: "req-belt-batch-1",
+      commandType: "build",
+      status: "pending",
+      acceptedMessage: "铺设传送带 ×8 已受理（8 条）",
+    });
+  });
+
+  it("submitPlanetCommandBatch：silentOk 未设时仅播 1 次 commandOk；超时触发权威 snapshot 补拉", async () => {
+    const commands: Command[] = [
+      { type: "demolish", target: { layer: "planet", entity_id: "b-1" } },
+      { type: "demolish", target: { layer: "planet", entity_id: "b-2" } },
+    ];
+    const sendCommands = vi.fn().mockResolvedValue({
+      request_id: "req-demolish-batch",
+      accepted: true,
+      enqueue_tick: 600,
+      results: [
+        { command_index: 0, status: "accepted", code: "OK", message: "ok" },
+        { command_index: 1, status: "accepted", code: "OK", message: "ok" },
+      ],
+    });
+    const fetchAuthoritativeSnapshot = vi.fn().mockResolvedValue({
+      available_from_tick: 1,
+      has_more: false,
+      events: [
+        {
+          event_id: "evt-demolish-done",
+          tick: 601,
+          event_type: "command_result",
+          visibility_scope: "p1",
+          payload: {
+            request_id: "req-demolish-batch",
+            code: "OK",
+            message: "已拆除 2 座建筑",
+          },
+        },
+      ],
+    });
+
+    await submitPlanetCommandBatch(
+      { sendCommands },
+      commands,
+      {
+        planetId: "planet-1-1",
+        fetchAuthoritativeSnapshot,
+        recoveryTimeoutMs: 400,
+      },
+    );
+
+    expect(sfxMock.commandOk).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+      await Promise.resolve();
+    });
+
+    expect(fetchAuthoritativeSnapshot).toHaveBeenCalledWith({
+      planetId: "planet-1-1",
+      requestId: "req-demolish-batch",
+    });
+    expect(usePlanetCommandStore.getState().journal[0]).toMatchObject({
+      requestId: "req-demolish-batch",
+      status: "succeeded",
+      authoritativeSource: "snapshot",
+    });
+  });
+
+  it("submitPlanetCommandBatch 遇到部分/整批拒绝或网络错误时回传 failedIndices、播一次 commandFail 并去重提示", async () => {
+    const commands: Command[] = [
+      { type: "build", target: { layer: "planet", position: { x: 1, y: 1, z: 0 } } },
+      { type: "build", target: { layer: "planet", position: { x: 2, y: 1, z: 0 } } },
+      { type: "build", target: { layer: "planet", position: { x: 3, y: 1, z: 0 } } },
+    ];
+    const sendCommands = vi.fn().mockResolvedValue({
+      request_id: "req-batch-reject",
+      accepted: false,
+      enqueue_tick: 700,
+      results: [
+        { command_index: 0, status: "accepted", code: "OK", message: "ok" },
+        { command_index: 1, status: "rejected", code: "INVALID_POSITION", message: "位置被占用" },
+        { command_index: 2, status: "rejected", code: "INVALID_POSITION", message: "位置被占用" },
+      ],
+    });
+
+    const rejected = await submitPlanetCommandBatch(
+      { sendCommands },
+      commands,
+      { planetId: "planet-1-1", silentOk: true },
+    );
+
+    expect(rejected.accepted).toBe(false);
+    expect(rejected.failedIndices).toEqual([1, 2]);
+    expect(rejected.commandIds).toEqual([
+      "req-batch-reject:0",
+      "req-batch-reject:1",
+      "req-batch-reject:2",
+    ]);
+    expect(sfxMock.commandFail).toHaveBeenCalledTimes(1);
+    expect(useNotificationsStore.getState().toasts[0]).toMatchObject({
+      kind: "danger",
+      body: "批量建造 ×3（2/3 条被拒绝）：位置被占用",
+    });
+
+    // 空批次静默返回，不发请求、不写日志
+    const empty = await submitPlanetCommandBatch({ sendCommands }, [], { planetId: "planet-1-1" });
+    expect(empty).toEqual({
+      accepted: false,
+      requestId: null,
+      commandIds: [],
+      results: [],
+      failedIndices: [],
+    });
+    expect(sendCommands).toHaveBeenCalledTimes(1);
+
+    // 网络异常回传全量 failedIndices
+    const failingClient = { sendCommands: vi.fn().mockRejectedValue(new Error("fetch failed")) };
+    const netErr = await submitPlanetCommandBatch(failingClient, commands, { planetId: "planet-1-1" });
+    expect(netErr.accepted).toBe(false);
+    expect(netErr.requestId).toBeNull();
+    expect(netErr.failedIndices).toEqual([0, 1, 2]);
+    expect(netErr.errorMessage).toBe("服务器连接异常，请稍后重试。");
+    expect(sfxMock.commandFail).toHaveBeenCalledTimes(2);
+  });
+
+  it("local-preflight 本地拦截播放柔和 sfx.invalidPlace()，而非刺耳 commandFail()", () => {
+    reportLocalPreflightBlock("build", "planet-1-1", "无法建造：位置被占用", {
+      buildingType: "wind_turbine",
+      position: { x: 5, y: 6, z: 0 },
+    });
+
+    expect(sfxMock.invalidPlace).toHaveBeenCalledTimes(1);
+    expect(sfxMock.commandFail).not.toHaveBeenCalled();
+    expect(usePlanetCommandStore.getState().journal[0]).toMatchObject({
+      status: "failed",
+      authoritativeCode: "LOCAL_PREFLIGHT",
+      authoritativeMessage: "无法建造：位置被占用",
+    });
+    expect(useNotificationsStore.getState().toasts[0]).toMatchObject({
+      kind: "danger",
+      body: "无法建造：位置被占用",
     });
   });
 });

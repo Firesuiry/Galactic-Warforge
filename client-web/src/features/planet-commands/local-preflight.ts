@@ -34,5 +34,5 @@ export function reportLocalPreflightBlock(
     pendingRecovery: false,
   });
   notifyLocalBlock(commandType, message);
-  sfx.commandFail();
+  sfx.invalidPlace();
 }

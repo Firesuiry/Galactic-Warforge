@@ -642,3 +642,159 @@ describe('首次解锁补起已想要的声床', () => {
     expect(audio.getAmbientNames()).toEqual(['space']);
   });
 });
+
+// ---------- AAA/DSP 音高控制与建造触感音效（Wave 1 Track 2） ----------
+
+describe('DSP 音高控制与建造触感音效', () => {
+  function stubFetchOk() {
+    const fetchMock = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) }));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  it('computePitchMultiplier 精确计算 pitchRate * 2^(semitones/12)，pentatonicSemitone 正确钳位', async () => {
+    const { computePitchMultiplier, pentatonicSemitone, PENTATONIC_SEMITONES } = await importFreshAudio();
+    expect(PENTATONIC_SEMITONES).toEqual([0, 2, 4, 7, 9, 12, 14, 16, 19]);
+    expect(computePitchMultiplier(1, 0)).toBeCloseTo(1, 6);
+    expect(computePitchMultiplier(1, 12)).toBeCloseTo(2, 6);
+    expect(computePitchMultiplier(0.8, 7)).toBeCloseTo(0.8 * Math.pow(2, 7 / 12), 6);
+    expect(pentatonicSemitone(-3)).toBe(0);
+    expect(pentatonicSemitone(0)).toBe(0);
+    expect(pentatonicSemitone(4)).toBe(9);
+    expect(pentatonicSemitone(8)).toBe(19);
+    expect(pentatonicSemitone(99)).toBe(19);
+  });
+
+  it('全部 SoundName（含新增触感音效）遵守音量 peak ≤ 0.22 且总时长 < 1s，invalidPlace 无方波蜂鸣', async () => {
+    const { buildSoundSpecs, SAMPLE_KEY } = await importFreshAudio();
+    const allNames = Object.keys(SAMPLE_KEY) as Array<keyof typeof SAMPLE_KEY>;
+    for (const name of allNames) {
+      const specs = buildSoundSpecs(name, { random: () => 0.5 });
+      expect(specs.length, `${name} 应至少生成 1 条合成规格`).toBeGreaterThan(0);
+      for (const spec of specs) {
+        expect(spec.gain, `${name} gain`).toBeLessThanOrEqual(0.22);
+        expect((spec.delay ?? 0) + spec.duration, `${name} duration`).toBeLessThan(1);
+      }
+    }
+    const invalidSpecs = buildSoundSpecs('invalidPlace');
+    expect(invalidSpecs.some((spec) => spec.kind === 'tone' && spec.type === 'square')).toBe(false);
+    expect(invalidSpecs.filter((spec) => spec.kind === 'tone').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('带采样缓存时：semitones / pitchRate 精确写入 BufferSource.playbackRate，并叠加程序合成层', async () => {
+    stubFetchOk();
+    const audio = await importFreshAudio();
+    audio.unlockAudio();
+    const { AUDIO_MANIFEST } = await import('@/engine/audio-manifest');
+    audio.preloadSamples([
+      ...AUDIO_MANIFEST.sfx['belt-place'],
+      ...AUDIO_MANIFEST.sfx['build-place'],
+      ...AUDIO_MANIFEST.sfx.demolish,
+    ]);
+    await flush();
+    await flush();
+
+    const ctx = FakeAudioContext.instances[0];
+    const oscBefore = ctx.oscillators.length;
+    const srcBefore = ctx.sources.length;
+
+    // 拖拽第 5 步（stepIndex=4 → +9 半音）
+    audio.sfx.beltDragTick(4);
+    expect(ctx.sources.length).toBeGreaterThan(srcBefore);
+    const beltSampleSource = ctx.sources[srcBefore];
+    expect(beltSampleSource.playbackRate.value).toBeCloseTo(Math.pow(2, 9 / 12), 4);
+    // 叠加了晶莹泛音层（至少新增振荡器）
+    expect(ctx.oscillators.length).toBeGreaterThan(oscBefore);
+    // 叠加层振荡器频率也按同一音高倍率上移
+    const chimeOsc = ctx.oscillators[oscBefore];
+    expect(chimeOsc.frequency.setValueAtTime).toHaveBeenCalledWith(
+      expect.closeTo(587.33 * Math.pow(2, 9 / 12), 1),
+      0,
+    );
+
+    // 重型建造：采样降调 0.78 + 叠加低频液压子低音层
+    const srcBeforeHeavy = ctx.sources.length;
+    const oscBeforeHeavy = ctx.oscillators.length;
+    audio.sfx.buildHeavyPlace();
+    expect(ctx.sources[srcBeforeHeavy].playbackRate.value).toBeCloseTo(0.78, 4);
+    expect(ctx.oscillators.length).toBeGreaterThanOrEqual(oscBeforeHeavy + 2);
+  });
+
+  it('回退合成路径：beltDragTick(0..8) 沿五声音阶逐级升高振荡器频率', async () => {
+    const audio = await importFreshAudio();
+    audio.unlockAudio();
+    const ctx = FakeAudioContext.instances[0];
+
+    const baseFreqs: number[] = [];
+    for (let step = 0; step < 9; step += 1) {
+      const idxBefore = ctx.oscillators.length;
+      audio.sfx.beltDragTick(step);
+      const firstOsc = ctx.oscillators[idxBefore];
+      const freqArg = firstOsc.frequency.setValueAtTime.mock.calls[0][0] as number;
+      baseFreqs.push(freqArg);
+    }
+    for (let i = 1; i < baseFreqs.length; i += 1) {
+      expect(baseFreqs[i]).toBeGreaterThan(baseFreqs[i - 1]);
+    }
+    expect(baseFreqs[8] / baseFreqs[0]).toBeCloseTo(Math.pow(2, 19 / 12), 3);
+  });
+
+  it('buildHoverTick 内置 45ms 限流防蜂鸣，且全部新增方法在 window.__swAudio 探针可读', async () => {
+    vi.useFakeTimers();
+    try {
+      const audio = await importFreshAudio();
+      audio.unlockAudio();
+
+      audio.sfx.buildHoverTick();
+      audio.sfx.buildHoverTick();
+      audio.sfx.buildHoverTick();
+      const probe = (window as unknown as {
+        __swAudio: {
+          sfxMethods: string[];
+          counts: Record<string, number>;
+          recentPlays: Array<{ name: string; semitones: number; playbackRate: number }>;
+          lastPlay: { name: string } | null;
+          sfx: Record<string, unknown>;
+        };
+      }).__swAudio;
+
+      expect(probe.counts.buildHoverTick).toBe(1);
+      vi.advanceTimersByTime(50);
+      audio.sfx.buildHoverTick();
+      expect(probe.counts.buildHoverTick).toBe(2);
+
+      // 依次调用全部新增 AAA/DSP 触感方法并核对探针记录
+      audio.sfx.buildRotate();
+      audio.sfx.beltDragTick(2);
+      audio.sfx.buildHeavyPlace();
+      audio.sfx.pipette();
+      audio.sfx.invalidPlace();
+      audio.sfx.powerLink();
+      audio.sfx.dismantleTick(3);
+      audio.sfx.unitSelect();
+
+      for (const method of [
+        'buildRotate',
+        'buildHoverTick',
+        'beltDragTick',
+        'buildHeavyPlace',
+        'pipette',
+        'invalidPlace',
+        'powerLink',
+        'dismantleTick',
+        'unitSelect',
+      ]) {
+        expect(probe.sfxMethods).toContain(method);
+        expect(typeof probe.sfx[method]).toBe('function');
+        expect(probe.counts[method], `${method} 应记录播放次数`).toBeGreaterThanOrEqual(1);
+      }
+
+      const beltRecord = probe.recentPlays.find((entry) => entry.name === 'beltDragTick');
+      expect(beltRecord?.semitones).toBe(4);
+      expect(beltRecord?.playbackRate).toBeCloseTo(Math.pow(2, 4 / 12), 4);
+      expect(probe.lastPlay?.name).toBe('unitSelect');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
