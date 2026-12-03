@@ -6,6 +6,7 @@ import {
   InstancedLogisticsUnits,
   isLogisticsHubType,
   LogisticsDroneSwarm,
+  POWER_SURGE_DURATION,
   PowerGridCatenary,
   type AuthoritativeLogisticsUnitInput,
   type LogisticsHubNode,
@@ -82,6 +83,64 @@ describe('PowerGridCatenary（批量高压垂链电网）', () => {
     expect(grid.stats().drawCalls).toBe(0);
     grid.dispose();
     expect(parent.children).toHaveLength(0);
+  });
+
+  it('新接通电缆触发青金能量涌流（首帧存量不闪、新边触发、0 额外 draw call、freeze 安全、超时自动归零）', () => {
+    const parent = new THREE.Group();
+    const grid = new PowerGridCatenary(parent, RADIUS, () => TILE, (tile) => tileNormal(tile, FACE));
+
+    const existing: PowerGridLinkInput = {
+      from: { x: 20, y: 120 },
+      to: { x: 26, y: 120 },
+      fromType: 'tesla_tower',
+      toType: 'tesla_tower',
+      powered: true,
+    };
+    const added: PowerGridLinkInput = {
+      from: { x: 26, y: 120 },
+      to: { x: 32, y: 120 },
+      fromType: 'tesla_tower',
+      toType: 'wireless_power_tower',
+      powered: true,
+    };
+
+    // 首次同步：存量电网不触发涌流。
+    grid.update(1.0, false);
+    grid.sync([existing], FACE);
+    expect(grid.activeSurgeCount).toBe(0);
+    expect(grid.stats().drawCalls).toBe(2);
+
+    // 新增连线：仅新边获得涌流起始时间，旧边保持 < -50，drawCalls 仍为 2。
+    grid.update(2.0, false);
+    grid.sync([existing, added], FACE);
+    expect(grid.activeSurgeCount).toBe(1);
+    expect(grid.stats().drawCalls).toBe(2);
+
+    const cableMesh = grid.group.getObjectByName('vfx-power-catenary-cables') as THREE.Mesh;
+    const surgeAttr = cableMesh.geometry.getAttribute('aSurgeStart') as THREE.BufferAttribute;
+    expect(surgeAttr).toBeDefined();
+    // 每条连线 13 * 3 = 39 个顶点：第 0 条（存量）无涌流，第 1 条（新接通）起点为 2.0。
+    expect(surgeAttr.getX(0)).toBeLessThan(-50);
+    expect(surgeAttr.getX(39)).toBeCloseTo(2.0, 5);
+
+    // 推进超过涌流时长后自动归零。
+    grid.update(2.0 + POWER_SURGE_DURATION + 0.1, false);
+    expect(grid.activeSurgeCount).toBe(0);
+
+    // freeze 模式：新增连线不触发任何涌流。
+    const frozenAdded: PowerGridLinkInput = {
+      from: { x: 32, y: 120 },
+      to: { x: 38, y: 120 },
+      fromType: 'wireless_power_tower',
+      toType: 'tesla_tower',
+      powered: true,
+    };
+    grid.sync([existing, added, frozenAdded], FACE, { frozen: true });
+    expect(grid.activeSurgeCount).toBe(0);
+    const mat = cableMesh.material as THREE.ShaderMaterial;
+    expect(mat.uniforms.uSurgeEnabled.value).toBe(0);
+
+    grid.dispose();
   });
 });
 

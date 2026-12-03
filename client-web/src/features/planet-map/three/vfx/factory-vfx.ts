@@ -128,10 +128,22 @@ export function isLogisticsHubType(type: string): boolean {
 const CATENARY_SEGMENTS = 12;
 /** 3 边形闭口细管（任意俯视/平视/斜视角度皆有稳定体积感，不会侧视消失）。 */
 const TUBE_SIDES = 3;
+/** 新接通电缆时的青金能量涌流脉冲时长（秒）。 */
+export const POWER_SURGE_DURATION = 0.85;
+
+/** 电网无向边规范键（用于识别新接通的电缆以触发能量涌流）。 */
+function canonicalPowerEdgeKey(from: { x: number; y: number }, to: { x: number; y: number }): string {
+  const ax = Math.round(from.x), ay = Math.round(from.y);
+  const bx = Math.round(to.x), by = Math.round(to.y);
+  return ax < bx || (ax === bx && ay <= by)
+    ? `${ax},${ay}|${bx},${by}`
+    : `${bx},${by}|${ax},${ay}`;
+}
 
 const CATENARY_VERTEX = /* glsl */ `
   attribute vec3 aRadial;  // 径向单位法线 × 基础半径
   attribute vec4 aMeta;    // x: uAlong (0..1), y: spanTiles, z: phaseSeed (0..1), w: powerLevel (0 offline / 0.68 feeder / 1.0 trunk)
+  attribute float aSurgeStart; // 新接通边涌流起始时间（< -50 表示无涌流）
 
   uniform float uTileSize;
 
@@ -141,6 +153,7 @@ const CATENARY_VERTEX = /* glsl */ `
   varying float vPowerLevel;
   varying float vRadialShade;
   varying float vCamFade;
+  varying float vSurgeStart;
 
   void main() {
     // 远景最小屏幕可读厚度自适应：近景保持纤细实体电缆，远景全景避免亚像素断线闪烁与粗面条感。
@@ -156,6 +169,7 @@ const CATENARY_VERTEX = /* glsl */ `
     vSpan = aMeta.y;
     vPhase = aMeta.z;
     vPowerLevel = aMeta.w;
+    vSurgeStart = aSurgeStart;
     // 远距地平线柔和衰减：保证大远景构图电缆融入空气透视、不刺穿远景薄雾。
     vCamFade = 1.0 - 0.38 * smoothstep(uTileSize * 48.0, uTileSize * 135.0, camDist);
     // 伪圆柱明暗：基于径向偏移与表面高度产生深金属与暖铜高光层次。
@@ -167,6 +181,9 @@ const CATENARY_VERTEX = /* glsl */ `
 const CATENARY_FRAGMENT = /* glsl */ `
   uniform float uTime;
   uniform float uPulseHdr;
+  uniform float uSurgeDuration;
+  uniform float uSurgeHdr;
+  uniform float uSurgeEnabled;
 
   varying float vAlong;
   varying float vSpan;
@@ -174,6 +191,7 @@ const CATENARY_FRAGMENT = /* glsl */ `
   varying float vPowerLevel;
   varying float vRadialShade;
   varying float vCamFade;
+  varying float vSurgeStart;
 
   void main() {
     float poweredMask = step(0.1, vPowerLevel);
@@ -195,20 +213,35 @@ const CATENARY_FRAGMENT = /* glsl */ `
     // 塔冠挂点绝缘子微辉光（电缆两端接口处微亮）。
     float crownGlow = (1.0 - smoothstep(0.0, 0.065, vAlong) * smoothstep(0.0, 0.065, 1.0 - vAlong)) * 0.32 * vPowerLevel;
 
+    // 新接通电缆青金涌流闪脉冲（0 额外 draw call，freeze 下关闭）。
+    float surgeAge = uTime - vSurgeStart;
+    float surgeActive = uSurgeEnabled * poweredMask * step(0.0, surgeAge) * step(surgeAge, uSurgeDuration) * step(-50.0, vSurgeStart);
+    float surgeP = clamp(surgeAge / max(uSurgeDuration, 0.001), 0.0, 1.0);
+    float wavePos = 1.0 - pow(1.0 - surgeP, 2.2);
+    float surgeDist = abs(vAlong - wavePos);
+    float surgeFront = exp(-surgeDist * surgeDist * 85.0);
+    float surgeTrail = smoothstep(wavePos - 0.36, wavePos, vAlong) * (1.0 - smoothstep(wavePos, wavePos + 0.04, vAlong)) * 0.44;
+    float surgeEnv = sin(surgeP * 3.14159265) * (1.0 - 0.2 * surgeP);
+    float surgeIntensity = (surgeFront + surgeTrail) * surgeEnv * surgeActive;
+    vec3 surgeCol = mix(vec3(0.32, 0.96, 1.0), vec3(1.0, 0.86, 0.42), clamp(surgeFront * 0.85, 0.0, 1.0));
+
     // 轻微青/琥珀色相混合：干线脉冲带暖金核心，其余为电光青。
     vec3 pulseTint = mix(pulseCyan, pulseAmber, smoothstep(0.55, 0.96, head) * 0.48);
 
     vec3 baseCol = mix(offColor, cableBody, poweredMask);
     // 只有紧凑的能量脉冲峰值略微激发 Bloom，整条缆线本体保持深邃锐利的实体感。
-    vec3 finalCol = baseCol + pulseTint * (pulse * uPulseHdr * vCamFade) + pulseCyan * (crownGlow * 0.58 * vCamFade);
-    float alpha = mix(0.68, 0.90, clamp(poweredMask * 0.55 + pulse * 0.45 + crownGlow * 0.22, 0.0, 1.0)) * vCamFade;
+    vec3 finalCol = baseCol
+      + pulseTint * (pulse * uPulseHdr * vCamFade)
+      + pulseCyan * (crownGlow * 0.58 * vCamFade)
+      + surgeCol * (surgeIntensity * uSurgeHdr * vCamFade);
+    float alpha = mix(0.68, 0.94, clamp(poweredMask * 0.55 + pulse * 0.45 + crownGlow * 0.22 + surgeIntensity * 0.45, 0.0, 1.0)) * vCamFade;
     gl_FragColor = vec4(finalCol, alpha);
   }
 `;
 
 /**
  * 批量高压垂链电网：
- * - 1 个合并 `Mesh` 渲染全星球所有垂链能量缆线；
+ * - 1 个合并 `Mesh` 渲染全星球所有垂链能量缆线（含新接通青金涌流脉冲，0 额外 draw call）；
  * - 1 个 `InstancedMesh` 渲染去重后的塔冠绝缘子发光环；
  * 总计 2 次绘制调用（替代旧实现 150–300+ 条 `THREE.Line`）。
  */
@@ -223,6 +256,11 @@ export class PowerGridCatenary {
   private linkCount = 0;
   private crownCount = 0;
   private visible = true;
+  private initialized = false;
+  private frozen = false;
+  private currentTime = 0;
+  private knownEdges = new Set<string>();
+  private readonly activeSurges = new Map<string, number>();
 
   constructor(
     parent: THREE.Object3D,
@@ -243,6 +281,9 @@ export class PowerGridCatenary {
         uTime: { value: 0 },
         uTileSize: { value: 1 },
         uPulseHdr: { value: Math.min(VFX_HDR.beacon, 1.28) },
+        uSurgeDuration: { value: POWER_SURGE_DURATION },
+        uSurgeHdr: { value: Math.min(VFX_HDR.machinery, 2.25) },
+        uSurgeEnabled: { value: 1 },
       },
     });
     // 绝缘子冠环：低面数八面体棱柱（8 三角），视觉利落且 GPU 开销忽略不计。
@@ -258,8 +299,21 @@ export class PowerGridCatenary {
     parent.add(this.group);
   }
 
-  /** 同步权威高压电网拓扑（签名未变时不重建几何）。 */
-  sync(links: readonly PowerGridLinkInput[], faceSize: number): void {
+  /** 冻结开关（`?freeze=1` 下禁用新连线涌流脉冲，保证画面确定性）。 */
+  setFrozen(frozen: boolean): void {
+    this.frozen = frozen;
+    this.cableMaterial.uniforms.uSurgeEnabled.value = frozen ? 0 : 1;
+    if (frozen) this.activeSurges.clear();
+  }
+
+  /** 当前处于青金涌流期的新接通电缆边数量（空闲或冻结时恒为 0）。 */
+  get activeSurgeCount(): number {
+    return this.frozen ? 0 : this.activeSurges.size;
+  }
+
+  /** 同步权威高压电网拓扑（签名未变时不重建几何；新接通边自动触发青金能量涌流）。 */
+  sync(links: readonly PowerGridLinkInput[], faceSize: number, options?: { frozen?: boolean }): void {
+    if (options?.frozen !== undefined) this.setFrozen(options.frozen);
     const tileSize = Math.max(1e-4, this.scale());
     this.cableMaterial.uniforms.uTileSize.value = tileSize;
     const sig = `${faceSize}|${tileSize.toFixed(4)}|` + links.map((l) =>
@@ -267,6 +321,21 @@ export class PowerGridCatenary {
     ).join(';');
     if (sig === this.signature) return;
     this.signature = sig;
+
+    this.pruneExpiredSurges(this.currentTime);
+    const nextEdges = new Set<string>();
+    for (const link of links) {
+      const edgeKey = canonicalPowerEdgeKey(link.from, link.to);
+      nextEdges.add(edgeKey);
+      if (this.initialized && !this.frozen && link.powered !== false && !this.knownEdges.has(edgeKey)) {
+        this.activeSurges.set(edgeKey, this.currentTime);
+      }
+    }
+    for (const edgeKey of [...this.activeSurges.keys()]) {
+      if (!nextEdges.has(edgeKey)) this.activeSurges.delete(edgeKey);
+    }
+    this.knownEdges = nextEdges;
+    this.initialized = true;
 
     this.clearMeshes();
     this.linkCount = links.length;
@@ -282,6 +351,7 @@ export class PowerGridCatenary {
     const positions = new Float32Array(totalVerts * 3);
     const radials = new Float32Array(totalVerts * 3);
     const metas = new Float32Array(totalVerts * 4);
+    const surgeStarts = new Float32Array(totalVerts);
     const indices = totalVerts > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices);
 
     const crownNodes = new Map<string, { pos: THREE.Vector3; normal: THREE.Vector3; powered: boolean; trunk: boolean }>();
@@ -300,6 +370,10 @@ export class PowerGridCatenary {
 
     for (let li = 0; li < links.length; li++) {
       const link = links[li];
+      const edgeKey = canonicalPowerEdgeKey(link.from, link.to);
+      const surgeStart = !this.frozen && link.powered !== false
+        ? (this.activeSurges.get(edgeKey) ?? -100)
+        : -100;
       const fromTile = link.fromFootprint && (link.fromFootprint.width > 1 || link.fromFootprint.height > 1)
         ? footprintCenterTile(link.from, link.fromFootprint, faceSize)
         : link.from;
@@ -390,6 +464,7 @@ export class PowerGridCatenary {
           metas[v4 + 1] = spanTiles;
           metas[v4 + 2] = phase;
           metas[v4 + 3] = powerLevel;
+          surgeStarts[vCursor] = surgeStart;
           vCursor += 1;
         }
       }
@@ -417,6 +492,7 @@ export class PowerGridCatenary {
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geometry.setAttribute('aRadial', new THREE.BufferAttribute(radials, 3));
     geometry.setAttribute('aMeta', new THREE.BufferAttribute(metas, 4));
+    geometry.setAttribute('aSurgeStart', new THREE.BufferAttribute(surgeStarts, 1));
     geometry.setIndex(new THREE.BufferAttribute(indices, 1));
     geometry.computeBoundingSphere();
 
@@ -471,8 +547,19 @@ export class PowerGridCatenary {
     this.group.visible = this.visible;
   }
 
-  /** 每帧推进能量脉冲相位（冻结时传固定相位 `FROZEN_TIME`）。 */
-  update(timeSeconds: number): void {
+  private pruneExpiredSurges(timeSeconds: number): void {
+    for (const [edgeKey, startTime] of [...this.activeSurges.entries()]) {
+      if (timeSeconds - startTime > POWER_SURGE_DURATION || timeSeconds < startTime) {
+        this.activeSurges.delete(edgeKey);
+      }
+    }
+  }
+
+  /** 每帧推进能量脉冲与新连线涌流相位（冻结时传固定相位 `FROZEN_TIME`）。 */
+  update(timeSeconds: number, frozen?: boolean): void {
+    if (frozen !== undefined) this.setFrozen(frozen);
+    this.currentTime = timeSeconds;
+    this.pruneExpiredSurges(timeSeconds);
     this.cableMaterial.uniforms.uTime.value = timeSeconds;
     this.cableMaterial.uniforms.uTileSize.value = Math.max(1e-4, this.scale());
   }

@@ -142,4 +142,45 @@ describe('括号收拢动画（步骤 19：与 VFX 时钟同一时间基）', ()
     expect((mesh.material as THREE.MeshBasicMaterial).opacity).toBeCloseTo(0.95 * 0.55, 6);
     overlay.dispose();
   });
+
+  it('实时框选高亮 API：独立于正式选框、支持单位与建筑候选、签名短路与清空释放', () => {
+    const parent = new THREE.Group();
+    const overlay = new SelectionOverlay(parent, RADIUS, () => 0.4);
+    overlay.sync([{
+      key: 'selected:b', tile: { x: 6, y: 6 }, color: '#ffd166', kind: 'building', opacity: 0.95,
+      footprintSize: { width: 3, height: 3 },
+    }], FACE_SIZE, 0);
+
+    overlay.setMarqueeHighlights([
+      { id: 'u-1', tile: { x: 8, y: 8 }, kind: 'unit' },
+      { id: 'u-2', tile: { x: 9, y: 8 }, kind: 'unit' },
+      { id: 'b-1', tile: { x: 10, y: 10 }, kind: 'building', footprintSize: { width: 2, height: 2 } },
+    ], FACE_SIZE);
+
+    expect(overlay.marqueeCount).toBe(3);
+    expect(overlay.marqueeGroup.children).toHaveLength(3);
+    // 正式选框 children[0] 不受框选组干扰。
+    expect(overlay.group.children[0]).toBeInstanceOf(THREE.Mesh);
+
+    const firstMarqueeMesh = overlay.marqueeGroup.children[0];
+    // 签名不变时不重建几何。
+    overlay.setMarqueeHighlights([
+      { id: 'u-1', tile: { x: 8, y: 8 }, kind: 'unit' },
+      { id: 'u-2', tile: { x: 9, y: 8 }, kind: 'unit' },
+      { id: 'b-1', tile: { x: 10, y: 10 }, kind: 'building', footprintSize: { width: 2, height: 2 } },
+    ], FACE_SIZE);
+    expect(overlay.marqueeGroup.children[0]).toBe(firstMarqueeMesh);
+
+    // 冻结模式下动画相位锁定为 0。
+    overlay.animate(3.5, true);
+    const mat = (firstMarqueeMesh as THREE.Mesh).material as THREE.ShaderMaterial;
+    expect(mat.uniforms.uTime.value).toBe(0);
+
+    overlay.clearMarqueeHighlights();
+    expect(overlay.marqueeCount).toBe(0);
+    expect(overlay.marqueeGroup.children).toHaveLength(0);
+
+    overlay.dispose();
+    expect(parent.children).toHaveLength(0);
+  });
 });

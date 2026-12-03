@@ -15,12 +15,13 @@ import { ribbonGeometry } from '../surface-ribbon';
 import { tileFrame, surfaceTileSize } from '../projection';
 import type { TilePoint } from '../../model';
 
-/** 颜色语义（与场景旧口径一致）。 */
+/** 颜色语义（与场景旧口径一致；追加实时框选候选高光青色）。 */
 export const SELECTION_COLORS = {
   primary: '#fff1a8',
   multi: '#9ef7c9',
   footprint: '#ffd166',
   hover: '#5ef7dc',
+  marquee: '#7cf7ff',
 } as const;
 
 /** 括号臂长（格，占一格的比例）。 */
@@ -308,14 +309,75 @@ export interface SelectionItem {
   opacity: number;
 }
 
+/** 框选拖拽中的实时候选高亮条目（支持单位圈与建筑括号）。 */
+export interface MarqueeCandidate {
+  id: string;
+  tile: TilePoint;
+  kind?: 'unit' | 'building';
+  footprintSize?: BracketFootprint;
+}
+
+/** 框选拖拽候选用共享脉冲青色准星着色器（所有候选单位共用 1 份材质，0 额外编译）。 */
+function makeMarqueeReticleMaterial(): THREE.ShaderMaterial {
+  const col = new THREE.Color(SELECTION_COLORS.marquee).multiplyScalar(1.45);
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    uniforms: {
+      uColor: { value: col },
+      uTime: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uTime;
+      varying vec2 vUv;
+      void main() {
+        float r = length(vUv);
+        if (r > 1.0) discard;
+        float a = atan(vUv.y, vUv.x);
+        float pulse = 0.82 + 0.18 * sin(uTime * 6.0);
+        float ring = exp(-pow((r - 0.78) * 26.0, 2.0));
+        float outerDash = exp(-pow((r - 0.93) * 24.0, 2.0)) * smoothstep(0.15, 0.35, sin((a - uTime * 2.2) * 4.0));
+        float fill = (1.0 - smoothstep(0.0, 0.76, r)) * 0.16;
+        float alpha = (ring * 0.92 + outerDash * 0.78 + fill) * pulse;
+        if (alpha <= 0.004) discard;
+        vec3 col = mix(uColor, vec3(0.95, 1.0, 1.0), ring * 0.4);
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+      }
+    `,
+  });
+}
+
 /**
- * 选中/悬停反馈层：HDR 四角括号 + 3D 角落信标（建筑）、旋转分段准星 + 方向箭头（单位）、悬停全息环。
+ * 选中/悬停反馈层：HDR 四角括号 + 3D 角落信标（建筑）、旋转分段准星 + 方向箭头（单位）、悬停全息环，
+ * 以及 Shift+左键框选拖拽时的实时候选高亮层（独立 sibling 组，不干扰既有 `group.children` 索引）。
  */
 export class SelectionOverlay {
   readonly group = new THREE.Group();
+  readonly marqueeGroup = new THREE.Group();
   private readonly beaconMaterial = new THREE.MeshBasicMaterial({
     color: 0xffffff, transparent: true, opacity: 0.72, depthWrite: false,
     blending: THREE.AdditiveBlending, side: THREE.DoubleSide, vertexColors: true, toneMapped: false,
+  });
+  private readonly marqueeUnitMaterial = makeMarqueeReticleMaterial();
+  private readonly marqueeBracketMaterial = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(SELECTION_COLORS.marquee).multiplyScalar(1.4),
+    transparent: true,
+    opacity: 0.88,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
   });
   private entries = new Map<string, {
     mesh: THREE.Mesh;
@@ -328,6 +390,8 @@ export class SelectionOverlay {
     ownMaterial: boolean;
   }>();
   private extras: { mesh: THREE.Mesh; ownMaterial: boolean; animatedShader?: THREE.ShaderMaterial }[] = [];
+  private marqueeMeshes: THREE.Mesh[] = [];
+  private marqueeSignature = '';
   private radius: number;
   private scale: () => number;
   private signature = '';
@@ -336,7 +400,9 @@ export class SelectionOverlay {
     this.radius = radius;
     this.scale = scale;
     this.group.name = 'selection-overlay';
+    this.marqueeGroup.name = 'selection-marquee-overlay';
     parent.add(this.group);
+    parent.add(this.marqueeGroup);
   }
 
   private createBracketMaterial(color: string, opacity: number): THREE.MeshBasicMaterial {
@@ -419,8 +485,60 @@ export class SelectionOverlay {
   }
 
   /**
+   * 实时框选候选高亮（Shift+LMB 拖拽过程中实时更新候选单位/建筑；签名不变不重建几何）。
+   */
+  setMarqueeHighlights(candidates: readonly MarqueeCandidate[], faceSize: number): void {
+    const signature = candidates.length === 0
+      ? ''
+      : `${faceSize}|` + candidates.map((c) => `${c.id}:${Math.round(c.tile.x)},${Math.round(c.tile.y)}:${c.kind ?? 'unit'}:${c.footprintSize?.width ?? 1}x${c.footprintSize?.height ?? 1}`).join(';');
+    if (signature === this.marqueeSignature) return;
+    this.marqueeSignature = signature;
+
+    for (const mesh of this.marqueeMeshes) {
+      mesh.removeFromParent();
+      mesh.geometry.dispose();
+    }
+    this.marqueeMeshes = [];
+    if (candidates.length === 0) return;
+
+    const tileSize = this.scale();
+    const worldWidth = Math.max(tileSize * 0.024, 0.008);
+    for (const candidate of candidates) {
+      if (candidate.kind === 'building') {
+        const geometry = bracketGeometry(
+          candidate.tile,
+          faceSize,
+          this.radius + tileSize * 0.055,
+          worldWidth,
+          0,
+          candidate.footprintSize ?? { width: 1, height: 1 },
+        );
+        const mesh = new THREE.Mesh(geometry, this.marqueeBracketMaterial);
+        mesh.renderOrder = 14;
+        this.marqueeGroup.add(mesh);
+        this.marqueeMeshes.push(mesh);
+      } else {
+        const geometry = unitReticleQuad(candidate.tile, faceSize, this.radius + tileSize * 0.01, 0.56);
+        const mesh = new THREE.Mesh(geometry, this.marqueeUnitMaterial);
+        mesh.renderOrder = 14;
+        this.marqueeGroup.add(mesh);
+        this.marqueeMeshes.push(mesh);
+      }
+    }
+  }
+
+  /** 清空实时框选候选高亮。 */
+  clearMarqueeHighlights(): void {
+    this.setMarqueeHighlights([], 1);
+  }
+
+  get marqueeCount(): number {
+    return this.marqueeMeshes.length;
+  }
+
+  /**
    * 选中动画：建筑括号 220ms 收拢增亮（精确保持 `0.95 * (0.55 + eased * 0.45)` 单测契约）；
-   * 单位准星与地面光晕在非冻结态缓慢旋转呼吸，冻结时停在固定相位 `0`。
+   * 单位准星、地面光晕与框选高亮在非冻结态缓慢旋转呼吸，冻结时停在固定相位 `0`。
    */
   animate(seconds: number, frozen: boolean): void {
     const shaderTime = frozen ? 0 : seconds;
@@ -436,6 +554,8 @@ export class SelectionOverlay {
     for (const extra of this.extras) {
       if (extra.animatedShader) extra.animatedShader.uniforms.uTime.value = shaderTime;
     }
+    this.marqueeUnitMaterial.uniforms.uTime.value = shaderTime;
+    this.marqueeBracketMaterial.opacity = frozen ? 0.88 : 0.72 + 0.2 * Math.sin(shaderTime * 6);
   }
 
   get count(): number { return this.entries.size; }
@@ -453,7 +573,16 @@ export class SelectionOverlay {
       if (extra.ownMaterial) (extra.mesh.material as THREE.Material).dispose();
     }
     this.extras = [];
+    for (const mesh of this.marqueeMeshes) {
+      mesh.removeFromParent();
+      mesh.geometry.dispose();
+    }
+    this.marqueeMeshes = [];
+    this.marqueeSignature = '';
+    this.marqueeUnitMaterial.dispose();
+    this.marqueeBracketMaterial.dispose();
     this.beaconMaterial.dispose();
+    this.marqueeGroup.removeFromParent();
     this.group.removeFromParent();
   }
 }

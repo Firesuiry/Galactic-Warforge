@@ -17,7 +17,7 @@ import { constructionBarProgress, footprintCenterTile } from '../../three/tactic
 import { logisticsFlightNormal } from '../logistics-flight';
 import { tileNormal } from '../projection';
 import { surfaceOffset } from '@shared/surface';
-import { SELECTION_COLORS, type SelectionItem } from './selection';
+import { SELECTION_COLORS, type MarqueeCandidate, type SelectionItem } from './selection';
 import type { HoloTask } from './construction-holo';
 import { supplyAurasFrom, type SupplyAuraItem } from './supply-aura';
 import {
@@ -100,7 +100,26 @@ export function buildSelectionItems(
   return items;
 }
 
-/** 施工任务 → 全息输入（进度与进度条同一口径）。 */
+/** 框选拖拽候选单位 ID 列表 → 3D 实时高亮条目（过滤已死亡/不存在单位）。 */
+export function buildMarqueeCandidates(
+  data: PlanetThreeData,
+  unitIds: readonly string[],
+): MarqueeCandidate[] {
+  const candidates: MarqueeCandidate[] = [];
+  const units = data.planet.units ?? {};
+  for (const unitId of unitIds) {
+    const unit = units[unitId];
+    if (!unit || unit.hp <= 0) continue;
+    candidates.push({
+      id: unitId,
+      tile: { x: Math.round(unit.position.x), y: Math.round(unit.position.y) },
+      kind: 'unit',
+    });
+  }
+  return candidates;
+}
+
+/** 施工任务 → 全息输入（含传送带、分拣器与分流器，确保施工期间持续可见、无空白真空期）。 */
 export function buildHoloTasks(
   tasks: readonly ConstructionTaskView[],
   catalog: CatalogView | undefined,
@@ -111,8 +130,6 @@ export function buildHoloTasks(
   const result: HoloTask[] = [];
   for (const task of tasks) {
     if (!known(task)) continue;
-    // 带子/分拣器不铺地基也没有「目标模型」，不画全息（脚手架时代也不画它们）。
-    if (/conveyor|sorter|splitter/.test(task.building_type)) continue;
     const definition = catalog?.buildings?.find((entry) => entry.id === task.building_type);
     const width = definition?.footprint?.width ?? 1;
     const height = definition?.footprint?.height ?? 1;

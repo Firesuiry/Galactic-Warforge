@@ -293,49 +293,86 @@ export function canReceiveFog(material: THREE.Material): boolean {
   return true;
 }
 
+const FOG_CACHE_KEY_TAG = '|sw-atmosphere-fog-v4';
+
+/** 记录已由 `applyAtmosphericFog` 包装过的 `onBeforeCompile` 引用（跨场景重建幂等，且不受 `material.clone()` 污染）。 */
+const PATCHED_FOG_WRAPPERS = new WeakMap<
+  THREE.Material,
+  (shader: THREE.WebGLProgramParametersWithUniforms, renderer: THREE.WebGLRenderer) => void
+>();
+
 /**
  * 把空气透视雾、高度分层谷雾、阴影渐隐、云影以及 PBR Specular AA / 防眩光软膝注入材质。
- * 所有材质共享同一份 `FogUniforms`，且严格链式调用既有 `onBeforeCompile` 并区分缓存键。
+ * 所有材质共享同一份 `FogUniforms`，严格链式调用既有 `onBeforeCompile`、区分缓存键，
+ * 并保证跨场景重建（如恒星系 -> 行星复用 GLTF 缓存材质 `CHASIS_P` / `CHASIS_S`）严格幂等，
+ * 永不重复声明 `swCloudShadowTime` / `swShadowFade` 或叠加多余的 `onBeforeCompile` 包装层。
  */
 export function applyAtmosphericFog(material: THREE.Material, uniforms: FogUniforms): void {
   const target = material as THREE.Material & {
     onBeforeCompile: (shader: THREE.WebGLProgramParametersWithUniforms, renderer: THREE.WebGLRenderer) => void;
     userData: Record<string, unknown>;
   };
+  const previousUniforms = target.userData.swFog as FogUniforms | undefined;
   target.userData.swFog = uniforms;
+
+  // 同一材质已被本函数包装过且外部未覆写 onBeforeCompile：直接切换活跃 uniforms 即可，避免重复注入。
+  if (PATCHED_FOG_WRAPPERS.get(target) === target.onBeforeCompile) {
+    if (previousUniforms !== uniforms) target.needsUpdate = true;
+    return;
+  }
+
   const previous = target.onBeforeCompile.bind(target);
-  target.onBeforeCompile = (shader, renderer) => {
+  const wrapped = (shader: THREE.WebGLProgramParametersWithUniforms, renderer: THREE.WebGLRenderer) => {
     previous(shader, renderer);
 
-    shader.uniforms.swFogColor = { value: uniforms.color };
-    shader.uniforms.swFogSunColor = { value: uniforms.sunColor };
-    shader.uniforms.swFogSunDirection = { value: uniforms.sunDirection };
-    shader.uniforms.swFogDensity = uniforms.density;
-    shader.uniforms.swFogStrength = uniforms.strength;
-    shader.uniforms.swFogSunScatter = uniforms.sunScatter;
-    shader.uniforms.swFogTileScale = uniforms.tileScale;
-    shader.uniforms.swCloudShadowTime = uniforms.cloudShadowTime;
-    shader.uniforms.swCloudShadowStrength = uniforms.cloudShadowStrength;
-    shader.uniforms.swCloudShadowFloor = uniforms.cloudShadowFloor;
-    shader.uniforms.swCloudInvWorld = uniforms.cloudInvWorld;
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <fog_pars_vertex>', FOG_VERTEX_PARS)
-      .replace('#include <fog_vertex>', FOG_VERTEX);
-    const hasPhysicalLights = shader.fragmentShader.includes('#include <lights_physical_fragment>');
-    let fragment = shader.fragmentShader
-      .replace('#include <fog_pars_fragment>', FOG_PARS)
-      .replace('#include <fog_fragment>', FOG_FRAGMENT)
-      .replace('#include <shadowmap_pars_fragment>', `#include <shadowmap_pars_fragment>\n${SHADOW_FADE}`)
-      .replace('#include <lights_fragment_begin>', LIGHTS_BEGIN_PATCHED);
-    if (hasPhysicalLights) {
+    const active = (target.userData.swFog as FogUniforms | undefined) ?? uniforms;
+    shader.uniforms.swFogColor = { value: active.color };
+    shader.uniforms.swFogSunColor = { value: active.sunColor };
+    shader.uniforms.swFogSunDirection = { value: active.sunDirection };
+    shader.uniforms.swFogDensity = active.density;
+    shader.uniforms.swFogStrength = active.strength;
+    shader.uniforms.swFogSunScatter = active.sunScatter;
+    shader.uniforms.swFogTileScale = active.tileScale;
+    shader.uniforms.swCloudShadowTime = active.cloudShadowTime;
+    shader.uniforms.swCloudShadowStrength = active.cloudShadowStrength;
+    shader.uniforms.swCloudShadowFloor = active.cloudShadowFloor;
+    shader.uniforms.swCloudInvWorld = active.cloudInvWorld;
+
+    if (!shader.vertexShader.includes('varying float vFogDepth;')) {
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <fog_pars_vertex>', FOG_VERTEX_PARS)
+        .replace('#include <fog_vertex>', FOG_VERTEX);
+    }
+
+    let fragment = shader.fragmentShader;
+    if (!fragment.includes('uniform vec3 swFogColor;')) {
       fragment = fragment
-        .replace('#include <lights_physical_fragment>', SPECULAR_AA_PATCH)
-        .replace('#include <lights_fragment_end>', SPECULAR_GLARE_GUARD);
+        .replace('#include <fog_pars_fragment>', FOG_PARS)
+        .replace('#include <fog_fragment>', FOG_FRAGMENT);
+    }
+    if (!fragment.includes('uniform float swCloudShadowTime;') && !fragment.includes('float swShadowFade(')) {
+      fragment = fragment
+        .replace('#include <shadowmap_pars_fragment>', `#include <shadowmap_pars_fragment>\n${SHADOW_FADE}`)
+        .replace('#include <lights_fragment_begin>', LIGHTS_BEGIN_PATCHED);
+    }
+    if (fragment.includes('#include <lights_physical_fragment>')) {
+      if (!fragment.includes('swNormalVar')) {
+        fragment = fragment.replace('#include <lights_physical_fragment>', SPECULAR_AA_PATCH);
+      }
+      if (!fragment.includes('swSpecHeadroom')) {
+        fragment = fragment.replace('#include <lights_fragment_end>', SPECULAR_GLARE_GUARD);
+      }
     }
     shader.fragmentShader = fragment;
   };
+  target.onBeforeCompile = wrapped;
+  PATCHED_FOG_WRAPPERS.set(target, wrapped);
+
   const previousKey = target.customProgramCacheKey.bind(target);
-  target.customProgramCacheKey = () => `${previousKey()}|sw-atmosphere-fog-v4`;
+  target.customProgramCacheKey = () => {
+    const base = previousKey();
+    return base.includes(FOG_CACHE_KEY_TAG) ? base : `${base}${FOG_CACHE_KEY_TAG}`;
+  };
   target.needsUpdate = true;
 }
 

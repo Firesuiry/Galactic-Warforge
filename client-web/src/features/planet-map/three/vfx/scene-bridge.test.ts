@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import * as THREE from 'three';
 
-import { buildHoloTasks, buildSelectionItems, buildSupplyAuras } from './scene-bridge';
+import { buildHoloTasks, buildMarqueeCandidates, buildSelectionItems, buildSupplyAuras } from './scene-bridge';
 import { FROZEN_TIME } from './index';
 import { VFX_QUALITY, rand, randSigned, hash01 } from './common';
 import { ATLAS_FRAMES } from './atlas';
@@ -49,6 +49,8 @@ function data(overrides: Partial<PlanetThreeData> = {}): PlanetThreeData {
       construction_tasks: [
         { id: 'c-1', player_id: 'p1', building_type: 'assembling_machine_mk1', position: { x: 20, y: 20, z: 0 }, state: 'building', enqueue_tick: 1, remaining_ticks: 45, total_ticks: 100 },
         { id: 'c-2', player_id: 'p1', building_type: 'conveyor_belt_mk1', position: { x: 22, y: 20, z: 0 }, state: 'building', enqueue_tick: 1, remaining_ticks: 5, total_ticks: 10 },
+        { id: 'c-3', player_id: 'p1', building_type: 'sorter_mk1', position: { x: 23, y: 20, z: 0 }, rotation: 90, state: 'building', enqueue_tick: 1, remaining_ticks: 2, total_ticks: 10 },
+        { id: 'c-4', player_id: 'p1', building_type: 'splitter', position: { x: 24, y: 20, z: 0 }, state: 'building', enqueue_tick: 1, remaining_ticks: 4, total_ticks: 10 },
       ],
     },
   } as unknown as PlanetThreeData;
@@ -108,14 +110,32 @@ describe('VFX 场景桥接（纯函数）', () => {
     expect(buildSelectionItems(data(), { ...base, selected: { kind: 'unit', id: 'u-1', position: { x: 11, y: 10, z: 0 } }, interactionMode: { kind: 'inspect' }, layers: { ...base.layers, selection: false } })).toHaveLength(0);
   });
 
-  it('施工全息：进度取 remaining/total，带子/分拣器不画，未探索格过滤', () => {
+  it('施工全息：进度取 remaining/total，传送带/分拣器/分流器施工期持续可见，未探索格过滤', () => {
     const tasks = buildHoloTasks(data().runtime!.construction_tasks!, data().catalog, FACE, () => true);
-    expect(tasks).toHaveLength(1);
-    expect(tasks[0].buildingType).toBe('assembling_machine_mk1');
+    expect(tasks).toHaveLength(4);
+    expect(tasks.map((t) => t.buildingType)).toEqual([
+      'assembling_machine_mk1',
+      'conveyor_belt_mk1',
+      'sorter_mk1',
+      'splitter',
+    ]);
     expect(tasks[0].progress).toBeCloseTo(0.55, 6);
     expect(tasks[0].width).toBe(3);
-    const none = buildHoloTasks(data().runtime!.construction_tasks!, data().catalog, FACE, (task) => task.id !== 'c-1');
-    expect(none).toHaveLength(0);
+    expect(tasks[1].progress).toBeCloseTo(0.5, 6);
+    expect(tasks[2].rotation).toBe(90);
+    expect(tasks[2].progress).toBeCloseTo(0.8, 6);
+    expect(tasks[3].progress).toBeCloseTo(0.6, 6);
+    const filtered = buildHoloTasks(data().runtime!.construction_tasks!, data().catalog, FACE, (task) => task.id === 'c-2');
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].id).toBe('c-2');
+  });
+
+  it('框选候选转换：过滤不存在/已阵亡单位，保留存活单位坐标', () => {
+    const candidates = buildMarqueeCandidates(data(), ['u-1', 'u-truck', 'u-missing']);
+    expect(candidates).toEqual([
+      { id: 'u-1', tile: { x: 11, y: 10 }, kind: 'unit' },
+      { id: 'u-truck', tile: { x: 5, y: 5 }, kind: 'unit' },
+    ]);
   });
 
   it('补给光环：运行薄荷绿、停机暗红、敌方不画、补给车浅蓝', () => {

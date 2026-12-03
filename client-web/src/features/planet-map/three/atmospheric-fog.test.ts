@@ -173,4 +173,58 @@ describe('空气透视雾（审查 P2-6 / P2-7 / P2-8）', () => {
     expect(basicShader.fragmentShader).not.toContain('swKappa');
     expect(basicShader.fragmentShader).not.toContain('swSpecHeadroom');
   });
+
+  it('跨场景重建幂等性（System -> Planet 复用 GLTF 缓存材质 CHASIS_P/S）：绝不重复声明 swCloudShadowTime / swShadowFade', () => {
+    const cachedMaterial = new THREE.MeshStandardMaterial({ name: 'CHASIS_P' });
+    cachedMaterial.customProgramCacheKey = () => 'gltf-chasis-p';
+
+    const fogMount1 = new AtmosphericFog('high');
+    fogMount1.setAltitude(20);
+    fogMount1.apply(cachedMaterial);
+
+    // 模拟从恒星系返回行星：新建 AtmosphericFog 实例并再次 apply 到同一模块缓存材质。
+    const fogMount2 = new AtmosphericFog('high');
+    fogMount2.setAltitude(45);
+    fogMount2.apply(cachedMaterial);
+    // 再次重复调用同样幂等。
+    fogMount2.apply(cachedMaterial);
+
+    // 缓存键只附加一次后缀，绝不堆叠。
+    expect(cachedMaterial.customProgramCacheKey()).toBe('gltf-chasis-p|sw-atmosphere-fog-v4');
+    expect(cachedMaterial.userData.swFog).toBe(fogMount2.uniforms);
+
+    const makeShader = () => ({
+      uniforms: {} as Record<string, unknown>,
+      vertexShader: '#include <fog_pars_vertex>\n#include <fog_vertex>',
+      fragmentShader: '#include <common>\n#include <fog_pars_fragment>\n#include <shadowmap_pars_fragment>\n#include <lights_physical_fragment>\n#include <lights_fragment_begin>\n#include <lights_fragment_end>\n#include <fog_fragment>',
+    } as unknown as THREE.WebGLProgramParametersWithUniforms);
+
+    const shader = makeShader();
+    cachedMaterial.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+
+    // uniform 必须指向最新挂载场景（fogMount2）的活跃 uniforms。
+    expect(shader.uniforms.swCloudShadowTime).toBe(fogMount2.uniforms.cloudShadowTime);
+    expect(shader.uniforms.swFogDensity).toBe(fogMount2.uniforms.density);
+
+    // 关键符号声明均只出现一次，彻底杜绝 WebGL GLSL 重复定义编译错误。
+    expect(shader.fragmentShader.match(/uniform float swCloudShadowTime;/g)).toHaveLength(1);
+    expect(shader.fragmentShader.match(/float swShadowFade\(/g)).toHaveLength(1);
+    expect(shader.fragmentShader.match(/uniform vec3 swFogColor;/g)).toHaveLength(1);
+    expect(shader.fragmentShader.match(/float swNormalVar/g)).toHaveLength(1);
+    expect(shader.fragmentShader.match(/float swSpecHeadroom/g)).toHaveLength(1);
+    expect(shader.vertexShader.match(/varying float vFogDepth;/g)).toHaveLength(1);
+
+    // 即使同一 shader 对象被再次传入 onBeforeCompile，也不会二次拼接声明。
+    cachedMaterial.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+    expect(shader.fragmentShader.match(/uniform float swCloudShadowTime;/g)).toHaveLength(1);
+    expect(shader.fragmentShader.match(/float swShadowFade\(/g)).toHaveLength(1);
+
+    // material.clone() 产生的新材质实例应可正常接种雾补丁（不被旧 userData 误判为已包装）。
+    const cloned = cachedMaterial.clone();
+    fogMount2.apply(cloned);
+    const clonedShader = makeShader();
+    cloned.onBeforeCompile(clonedShader, {} as THREE.WebGLRenderer);
+    expect(clonedShader.fragmentShader.match(/uniform float swCloudShadowTime;/g)).toHaveLength(1);
+    expect(clonedShader.uniforms.swCloudShadowTime).toBe(fogMount2.uniforms.cloudShadowTime);
+  });
 });
