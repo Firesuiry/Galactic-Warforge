@@ -141,3 +141,51 @@ describe('describeMiningCoverage 覆盖框矿种统计', () => {
     expect(rotated.miningItem).toBe('iron_ore');
   });
 });
+
+describe('describeMiningCoverage：bestCount 与 coveredTiles 精确矿脉格（DSP 3D 高亮与 +N 矿脉）', () => {
+  it('返回主矿种精确格数 bestCount、徽标文案与对应矿脉格坐标列表', () => {
+    const coverage = describeMiningCoverage(catalog, 'mining_machine', planetWith([
+      { kind: 'iron_ore', x: 1, y: 1 },
+      { kind: 'iron_ore', x: 2, y: 1 },
+      { kind: 'iron_ore', x: 3, y: 2 },
+      { kind: 'copper_ore', x: 1, y: 2 },
+      { kind: 'iron_ore', x: 4, y: 4, depleted: true },
+    ]), ANCHOR)!;
+
+    expect(coverage.miningItem).toBe('iron_ore');
+    expect(coverage.bestCount).toBe(3);
+    expect(coverage.badgeText).toBe('+3 矿脉');
+    expect(coverage.coveredTiles).toEqual([
+      { x: 1, y: 1 },
+      { x: 2, y: 1 },
+      { x: 3, y: 2 },
+    ]);
+    // allCoveredTiles 包含全部未枯竭矿脉（含非主开采的铜矿，不含枯竭矿脉）
+    expect(coverage.allCoveredTiles).toEqual([
+      { x: 1, y: 1, kind: 'iron_ore' },
+      { x: 2, y: 1, kind: 'iron_ore' },
+      { x: 1, y: 2, kind: 'copper_ore' },
+      { x: 3, y: 2, kind: 'iron_ore' },
+    ]);
+  });
+
+  it('旋转 90° 后 bestCount 与 coveredTiles 同步切换至旋转后的覆盖框', () => {
+    const entryCatalog = {
+      buildings: [
+        { id: 'mining_machine_wide', name: '宽矿机', buildable: true, requires_resource_node: true, coverage_radius: 1, footprint: { width: 3, height: 1 } },
+      ],
+      items: catalog.items,
+    } as unknown as CatalogView;
+    const resources = [
+      { kind: 'iron_ore', x: 1, y: 3 },
+      { kind: 'iron_ore', x: 0, y: 3 },
+      { kind: 'copper_ore', x: 4, y: 1 },
+    ];
+    const rotated = describeMiningCoverage(entryCatalog, 'mining_machine_wide', planetWith(resources), ANCHOR, 90)!;
+    expect(rotated.bestCount).toBe(2);
+    expect(rotated.coveredTiles).toEqual([
+      { x: 0, y: 3 },
+      { x: 1, y: 3 },
+    ]);
+  });
+});

@@ -24,9 +24,24 @@ export interface MiningCount {
   count: number;
 }
 
+export interface MiningCoveredTile {
+  x: number;
+  y: number;
+  /** 矿脉格对应的矿种（目录物品 ID）。 */
+  kind: string;
+}
+
 export interface MiningCoverage {
   /** 将开采的矿种（物品 ID）。 */
   miningItem: string;
+  /** 将开采主矿种命中的矿脉格数（即 `+N 矿脉` 中的 N）。 */
+  bestCount: number;
+  /** 覆盖框内属于主开采矿种的精确矿脉格坐标（供 3D 幽灵高亮与 HUD 计数）。 */
+  coveredTiles: Array<{ x: number; y: number }>;
+  /** 覆盖框内全部未枯竭矿脉格（含非主开采矿种，供混合矿脉警示高亮）。 */
+  allCoveredTiles: MiningCoveredTile[];
+  /** 精简徽标文案，例如 `+6 矿脉`。 */
+  badgeText: string;
   /** 覆盖框内各矿种格数（按物品 ID 排序，含将开采的那种）。 */
   counts: MiningCount[];
   /** 除将开采的矿种外，覆盖框里还有别的矿种——那些矿脉一格都不采。 */
@@ -37,13 +52,19 @@ export interface MiningCoverage {
   text: string;
 }
 
-/** 覆盖框（占地 + 采集圈）内的矿种格数：占地按 rotation 交换宽高，坐标走球面 offset。 */
-function coverageCounts(
+interface CoverageScanResult {
+  counts: MiningCount[];
+  tilesByKind: Map<string, Array<{ x: number; y: number }>>;
+  allCoveredTiles: MiningCoveredTile[];
+}
+
+/** 覆盖框（占地 + 采集圈）内的矿种格数与精确矿脉格：占地按 rotation 交换宽高，坐标走球面 offset。 */
+function scanCoverage(
   entry: ReturnType<typeof getBuildingCatalogEntry>,
   planet: PlanetRenderView,
   position: Position,
   rotation?: number,
-) {
+): CoverageScanResult {
   let width = Math.max(1, entry?.footprint?.width ?? 1);
   let height = Math.max(1, entry?.footprint?.height ?? 1);
   if (rotation === 90 || rotation === 270) [width, height] = [height, width];
@@ -59,6 +80,8 @@ function coverageCounts(
     kindAt.set(`${tile.x},${tile.y}`, resource.kind);
   }
   const counts = new Map<string, number>();
+  const tilesByKind = new Map<string, Array<{ x: number; y: number }>>();
+  const allCoveredTiles: MiningCoveredTile[] = [];
   const seen = new Set<string>();
   for (let dy = -rings; dy < height + rings; dy += 1) {
     for (let dx = -rings; dx < width + rings; dx += 1) {
@@ -70,11 +93,16 @@ function coverageCounts(
       const kind = kindAt.get(key);
       if (!kind) continue;
       counts.set(kind, (counts.get(kind) ?? 0) + 1);
+      const list = tilesByKind.get(kind) ?? [];
+      list.push({ x: cell.x, y: cell.y });
+      tilesByKind.set(kind, list);
+      allCoveredTiles.push({ x: cell.x, y: cell.y, kind });
     }
   }
-  return [...counts.entries()]
+  const sortedCounts = [...counts.entries()]
     .map(([kind, count]) => ({ kind, count }))
     .sort((left, right) => left.kind.localeCompare(right.kind));
+  return { counts: sortedCounts, tilesByKind, allCoveredTiles };
 }
 
 /**
@@ -94,7 +122,7 @@ export function describeMiningCoverage(
   if (!buildingType || !position) return null;
   const entry = getBuildingCatalogEntry(catalog, buildingType);
   if (entry?.requires_resource_node !== true) return null;
-  const counts = coverageCounts(entry, planet, position, rotation);
+  const { counts, tilesByKind, allCoveredTiles } = scanCoverage(entry, planet, position, rotation);
   if (counts.length === 0) return null;
   // 平票取物品 ID 较小者（与服务端 MiningItemAt 的 `kind < best` 同一条规则）。
   const best = counts.reduce((winner, candidate) => (
@@ -105,8 +133,13 @@ export function describeMiningCoverage(
   const others = counts.filter((entryCount) => entryCount.kind !== best.kind);
   const mixed = others.length > 0;
   const othersText = others.map((other) => `${itemName(other.kind)}×${other.count}`).join('、');
+  const coveredTiles = tilesByKind.get(best.kind) ?? [];
   return {
     miningItem: best.kind,
+    bestCount: best.count,
+    coveredTiles,
+    allCoveredTiles,
+    badgeText: `+${best.count} 矿脉`,
     counts,
     others,
     mixed,

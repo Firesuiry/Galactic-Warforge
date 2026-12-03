@@ -65,3 +65,100 @@ describe('悬停提示：高架带（第 19 轮 §3.5）', () => {
     expect(describeHover({ planet: groundOnly, playerId: 'p1', darkFogHostile: false }, { x: 6, y: 6 })?.detail).toBe('血量 100/100');
   });
 });
+
+describe('悬停提示：DSP 建筑丰富遥测信息（hover-info）', () => {
+  const richCatalog = {
+    buildings: [
+      { id: 'arc_smelter', name: '电弧熔炉' },
+      { id: 'mining_machine', name: '采矿机' },
+      { id: 'wind_turbine', name: '风力涡轮机' },
+      { id: 'depot_mk1', name: '储物仓 Mk.I' },
+    ],
+    items: [
+      { id: 'iron_ore', name: '铁矿' },
+      { id: 'iron_ingot', name: '铁块' },
+      { id: 'gear', name: '齿轮' },
+      { id: 'copper_ingot', name: '铜块' },
+    ],
+    recipes: [
+      { id: 'iron_ingot', name: '铁块冶炼' },
+    ],
+  } as never;
+
+  it('己方生产/采矿/发电/仓储建筑返回配方、供电、库存、矿种与操作微提示，敌方建筑不给吸取/拆除提示', () => {
+    const richPlanet = {
+      ...planet,
+      buildings: {
+        smelter: {
+          id: 'smelter',
+          type: 'arc_smelter',
+          owner_id: 'p1',
+          position: { x: 2, y: 6, z: 0 },
+          hp: 200,
+          max_hp: 200,
+          production: { recipe_id: 'iron_ingot' },
+          runtime: { state: 'running', params: { energy_consume: 3, energy_generate: 0, capacity: 10, footprint: { width: 1, height: 1 } } },
+          storage: { inventory: { iron_ingot: 12, gear: 4, copper_ingot: 2 } },
+        },
+        miner: {
+          id: 'miner',
+          type: 'mining_machine',
+          owner_id: 'p1',
+          position: { x: 4, y: 6, z: 0 },
+          hp: 150,
+          max_hp: 150,
+          mining_item: 'iron_ore',
+          runtime: { state: 'no_power', state_reason: 'power_out_of_range', params: { energy_consume: 2, energy_generate: 0, capacity: 8, footprint: { width: 1, height: 1 } } },
+        },
+        gen: {
+          id: 'gen',
+          type: 'wind_turbine',
+          owner_id: 'p1',
+          position: { x: 6, y: 6, z: 0 },
+          hp: 100,
+          max_hp: 100,
+          runtime: { state: 'running', params: { energy_consume: 0, energy_generate: 10, capacity: 0, footprint: { width: 1, height: 1 } } },
+        },
+        depot: {
+          id: 'depot',
+          type: 'depot_mk1',
+          owner_id: 'p1',
+          position: { x: 8, y: 6, z: 0 },
+          hp: 100,
+          max_hp: 100,
+          storage: { capacity: 60, inventory: {} },
+        },
+        enemyB: {
+          id: 'enemyB',
+          type: 'wind_turbine',
+          owner_id: 'p2',
+          position: { x: 8, y: 8, z: 0 },
+          hp: 100,
+          max_hp: 100,
+        },
+      },
+    } as unknown as PlanetRenderView;
+
+    const ctx = { planet: richPlanet, catalog: richCatalog, playerId: 'p1', darkFogHostile: false };
+    expect(describeHover(ctx, { x: 2, y: 6 })).toMatchObject({
+      title: '电弧熔炉',
+      recipeName: '铁块冶炼',
+      powerStatus: '供电正常',
+      storageSummary: '铁块 ×12 · 齿轮 ×4 等3种',
+      actionHints: ['Q 吸取', 'X 拆除'],
+    });
+    expect(describeHover(ctx, { x: 4, y: 6 })).toMatchObject({
+      miningOre: '铁矿',
+      powerStatus: '未接入电网',
+      actionHints: ['Q 吸取', 'X 拆除'],
+    });
+    expect(describeHover(ctx, { x: 6, y: 6 })).toMatchObject({
+      powerStatus: '发电 +10',
+      actionHints: ['Q 吸取', 'X 拆除'],
+    });
+    expect(describeHover(ctx, { x: 8, y: 6 })).toMatchObject({
+      storageSummary: '空仓 0/60',
+    });
+    expect(describeHover(ctx, { x: 8, y: 8 })?.actionHints).toBeUndefined();
+  });
+});

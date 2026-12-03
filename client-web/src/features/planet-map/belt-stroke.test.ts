@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { surfaceStep } from '@shared/surface';
 
+import type { CatalogView, PlanetRuntimeView } from '@shared/types';
+import type { PlanetRenderView } from './model';
 import {
   applyBeltStrokeStep,
+  countBeltPathTurns,
+  evaluateBeltPath,
+  findBeltCornerTile,
+  planBeltLPath,
+  snapBeltEndpoint,
+  type BeltSnapBuildingLike,
   assignBeltElevations,
   resolveBeltStartElevation,
   stepBeltElevation,
@@ -192,5 +200,205 @@ describe('跨面笔迹（立方体接缝）', () => {
     expect(next.map(part => part.tile)).toEqual([{ x: 20, y: 7 }, { x: 19, y: 15 }]);
     expect(next.map(part => part.direction)).toEqual(['south', 'south']);
     expect(surfaceStep(next[0].tile, next[0].direction, size).tile).toEqual(next[1].tile);
+  });
+});
+
+describe('DSP 正交 L 形拐角与 Tab 翻转（belt-stroke）', () => {
+  it('斜向拖拽生成严格 2 段正交 L 路径，绝不产生锯齿阶梯，且 Tab 翻转拐角准确', () => {
+    const xy = traceBeltStroke({ x: 2, y: 2 }, { x: 6, y: 5 }, 16, { cornerFlip: false });
+    expect(xy.map((p) => p.tile)).toEqual([
+      { x: 2, y: 2 }, { x: 3, y: 2 }, { x: 4, y: 2 }, { x: 5, y: 2 }, { x: 6, y: 2 },
+      { x: 6, y: 3 }, { x: 6, y: 4 }, { x: 6, y: 5 },
+    ]);
+    // 拐角格 (6,2) 必须朝向南（指向下一格 (6,3)）
+    expect(xy.map((p) => p.direction)).toEqual([
+      'east', 'east', 'east', 'east', 'south', 'south', 'south', 'south',
+    ]);
+    expect(countBeltPathTurns(xy)).toBe(1);
+    expect(findBeltCornerTile(xy)).toEqual({ x: 6, y: 2 });
+
+    const yx = traceBeltStroke({ x: 2, y: 2 }, { x: 6, y: 5 }, 16, { cornerFlip: true });
+    expect(yx.map((p) => p.tile)).toEqual([
+      { x: 2, y: 2 }, { x: 2, y: 3 }, { x: 2, y: 4 }, { x: 2, y: 5 },
+      { x: 3, y: 5 }, { x: 4, y: 5 }, { x: 5, y: 5 }, { x: 6, y: 5 },
+    ]);
+    expect(yx.map((p) => p.direction)).toEqual([
+      'south', 'south', 'south', 'east', 'east', 'east', 'east', 'east',
+    ]);
+    expect(countBeltPathTurns(yx)).toBe(1);
+    expect(findBeltCornerTile(yx)).toEqual({ x: 2, y: 5 });
+  });
+
+  it('直线拖拽 0 拐角，跨立方体面接缝 L 路径保持逐格首尾相接且最多 1 拐角', () => {
+    const straight = traceBeltStroke({ x: 2, y: 4 }, { x: 7, y: 4 }, 16);
+    expect(countBeltPathTurns(straight)).toBe(0);
+    expect(findBeltCornerTile(straight)).toBeNull();
+
+    // 跨面接缝 L 形：从面 0 的 (6,3) 东跨过接缝 2 格再南折 2 格
+    const size = 8;
+    const s1 = surfaceStep({ x: 6, y: 3 }, 'east', size);
+    const s2 = surfaceStep(s1.tile, s1.direction, size);
+    const s3 = surfaceStep(s2.tile, 'south', size);
+    const s4 = surfaceStep(s3.tile, s3.direction, size);
+    const cross = traceBeltStroke({ x: 6, y: 3 }, s4.tile, size, { cornerFlip: false });
+    expect(cross[0].tile).toEqual({ x: 6, y: 3 });
+    expect(cross.at(-1)?.tile).toEqual(s4.tile);
+    expect(countBeltPathTurns(cross)).toBeLessThanOrEqual(1);
+    for (let i = 0; i < cross.length - 1; i += 1) {
+      expect(surfaceStep(cross[i].tile, cross[i].direction, size).tile).toEqual(cross[i + 1].tile);
+    }
+  });
+});
+
+describe('磁吸端点（snapBeltEndpoint）与一体化规划（planBeltLPath）', () => {
+  const buildings: BeltSnapBuildingLike[] = [
+    // 上游带 (3,5) 朝东输出到 (4,5)
+    { id: 'b-up', type: 'conveyor_belt_mk1', owner_id: 'p1', position: { x: 3, y: 5 }, conveyor: { output: 'east', elevation: 1 } },
+    // 下游带 (9,7) 朝南输出（北/西/东侧可插入，南侧不可）
+    { id: 'b-down', type: 'conveyor_belt_mk1', owner_id: 'p1', position: { x: 9, y: 7 }, conveyor: { output: 'south', elevation: 0 } },
+    // 反向拒收带 (9,3) 朝西输出（西侧是输出端，从 (8,3) 往东推应拒吸）
+    { id: 'b-reject', type: 'conveyor_belt_mk1', owner_id: 'p1', position: { x: 9, y: 3 }, conveyor: { output: 'west', elevation: 0 } },
+    // 敌方带子（传 playerId 时忽略）
+    { id: 'b-enemy', type: 'conveyor_belt_mk1', owner_id: 'p2', position: { x: 1, y: 1 }, conveyor: { output: 'east', elevation: 0 } },
+    // 带输入口的建筑 (6,9)
+    {
+      id: 'm-in',
+      type: 'arc_smelter',
+      owner_id: 'p1',
+      position: { x: 6, y: 9 },
+      runtime: {
+        params: {
+          energy_consume: 1,
+          energy_generate: 0,
+          capacity: 10,
+          footprint: { width: 1, height: 1 },
+          io_ports: [{ id: 'in', direction: 'input', offset: { x: 0, y: 0 }, capacity: 2 }],
+        },
+        state: 'running',
+      },
+    },
+    // 带输出口的建筑 (2,9)
+    {
+      id: 'm-out',
+      type: 'mining_machine',
+      owner_id: 'p1',
+      position: { x: 2, y: 9 },
+      runtime: {
+        params: {
+          energy_consume: 1,
+          energy_generate: 0,
+          capacity: 10,
+          footprint: { width: 1, height: 1 },
+          io_ports: [{ id: 'out', direction: 'output', offset: { x: 0, y: 0 }, capacity: 2 }],
+        },
+        state: 'running',
+      },
+    },
+  ];
+
+  it('起点磁吸上游带与输出口，终点磁吸下游带与输入口，并忽略输出侧与敌方建筑', () => {
+    expect(snapBeltEndpoint({ x: 4, y: 5 }, 'start', buildings, 16, { playerId: 'p1', elevation: 1 }))
+      .toMatchObject({ kind: 'belt', direction: 'east', buildingId: 'b-up', elevation: 1 });
+    expect(snapBeltEndpoint({ x: 3, y: 9 }, 'start', buildings, 16, { playerId: 'p1' }))
+      .toMatchObject({ kind: 'port', direction: 'east', buildingId: 'm-out' });
+    expect(snapBeltEndpoint({ x: 8, y: 7 }, 'end', buildings, 16, { playerId: 'p1' }))
+      .toMatchObject({ kind: 'belt', direction: 'east', buildingId: 'b-down' });
+    expect(snapBeltEndpoint({ x: 6, y: 8 }, 'end', buildings, 16, { playerId: 'p1' }))
+      .toMatchObject({ kind: 'port', direction: 'south', buildingId: 'm-in' });
+    // 输出侧对着 (8,3) 的带子不可插入
+    expect(snapBeltEndpoint({ x: 8, y: 3 }, 'end', buildings, 16, { playerId: 'p1' })).toBeNull();
+    // 敌方带子被过滤
+    expect(snapBeltEndpoint({ x: 2, y: 1 }, 'start', buildings, 16, { playerId: 'p1' })).toBeNull();
+  });
+
+  it('planBeltLPath 组合 L 路径、Tab 翻转与终点自动转向对接端口', () => {
+    // 从 (3,8) 拉到 (6,8)：主干向东，但 (6,9) 是输入口 → 末端 (6,8) 自动南折接入建筑
+    const plan = planBeltLPath({
+      startTile: { x: 3, y: 8 },
+      endTile: { x: 6, y: 8 },
+      faceSize: 16,
+      buildings,
+      playerId: 'p1',
+    });
+    expect(plan.endSnap).toMatchObject({ kind: 'port', direction: 'south', buildingId: 'm-in' });
+    expect(plan.placements.at(-1)).toMatchObject({ tile: { x: 6, y: 8 }, direction: 'south' });
+  });
+});
+
+describe('evaluateBeltPath：逐格合法性与累计耗材评估', () => {
+  const catalog = {
+    buildings: [
+      {
+        id: 'conveyor_belt_mk1',
+        name: '传送带 Mk.I',
+        buildable: true,
+        footprint: { width: 1, height: 1 },
+        build_cost: { items: [{ item_id: 'iron_ingot', quantity: 2 }, { item_id: 'gear', quantity: 1 }] },
+      },
+    ],
+    items: [
+      { id: 'iron_ingot', name: '铁块' },
+      { id: 'gear', name: '齿轮' },
+    ],
+  } as unknown as CatalogView;
+
+  it('精确标出地形/施工任务阻挡格，并按剩余背包预算判定可建格数与总耗材', () => {
+    const terrain = Array.from({ length: 16 }, () => Array.from({ length: 24 }, () => 'buildable'));
+    terrain[2][4] = 'water';
+    const planet = {
+      planet_id: 'planet-1-1',
+      discovered: true,
+      surface: { topology: 'cube_sphere', face_size: 8 },
+      map_width: 24,
+      map_height: 16,
+      tick: 10,
+      terrain,
+      buildings: {},
+      units: {},
+      resources: [],
+    } as unknown as PlanetRenderView;
+    const runtime = {
+      planet_id: 'planet-1-1',
+      tick: 10,
+      construction_tasks: [
+        { id: 'ct-1', player_id: 'p1', building_type: 'conveyor_belt_mk1', position: { x: 5, y: 2, z: 0 }, state: 'pending', enqueue_tick: 1 },
+      ],
+    } as unknown as PlanetRuntimeView;
+
+    // 5 格传送带 (2,2)..(6,2)：(4,2) 水体，(5,2) 施工任务；背包只够 2 格（4 铁块 + 2 齿轮）
+    // → (2,2), (3,2) 可建，(4,2) 地形阻挡不扣料，(5,2) 施工阻挡不扣料，(6,2) 缺料！
+    const placements: BeltElevationPlacement[] = [2, 3, 4, 5, 6].map((x) => ({
+      tile: { x, y: 2 },
+      direction: 'east' as const,
+      elevation: 0,
+    }));
+    const evaluation = evaluateBeltPath({
+      placements,
+      catalog,
+      buildingType: 'conveyor_belt_mk1',
+      planet,
+      playerId: 'p1',
+      runtime,
+      inventory: { iron_ingot: 4, gear: 2 },
+    });
+
+    expect(evaluation.totalCount).toBe(5);
+    expect(evaluation.validCount).toBe(2);
+    expect(evaluation.invalidCount).toBe(3);
+    expect(evaluation.affordableCount).toBe(2);
+    expect(evaluation.allValid).toBe(false);
+    expect(evaluation.tiles[0].valid).toBe(true);
+    expect(evaluation.tiles[1].valid).toBe(true);
+    expect(evaluation.tiles[2]).toMatchObject({ valid: false, spatiallyValid: false });
+    expect(evaluation.tiles[2].reason).toContain('地形');
+    expect(evaluation.tiles[3]).toMatchObject({ valid: false, spatiallyValid: false });
+    expect(evaluation.tiles[3].reason).toContain('施工任务');
+    expect(evaluation.tiles[4]).toMatchObject({ valid: false, spatiallyValid: true, affordable: false });
+    expect(evaluation.tiles[4].reason).toContain('缺少');
+    expect(evaluation.costSummary).toBe('铁块 ×10 · 齿轮 ×5');
+    expect(evaluation.validCost).toEqual([
+      { item_id: 'iron_ingot', quantity: 4 },
+      { item_id: 'gear', quantity: 2 },
+    ]);
   });
 });
