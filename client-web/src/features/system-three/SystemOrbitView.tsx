@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useApiClient } from '@/hooks/use-api-client';
 import { useSessionSnapshot } from '@/hooks/use-session';
 import { translatePlanetKind } from '@/i18n/translate';
 import { starTypeLabel } from '@/features/starmap/model';
-import { SystemThreeScene } from './system-three-scene';
+import { resolveSystemOrbitShortcut, SystemThreeScene } from './system-three-scene';
 import { exposeTestHook } from '@/test-hooks';
 
 export function SystemOrbitView({ systemId }: { systemId: string }) {
   const client = useApiClient(), session = useSessionSnapshot();
+  const navigate = useNavigate();
   const [params] = useSearchParams();
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<SystemThreeScene | null>(null);
@@ -19,6 +20,9 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
   const [ready, setReady] = useState(false);
   const query = useQuery({ queryKey:['system',session.serverUrl,session.playerId,systemId], queryFn:()=>client.fetchSystem(systemId) });
   const runtime = useQuery({ queryKey:['system-runtime',session.serverUrl,session.playerId,systemId], queryFn:()=>client.fetchSystemRuntime(systemId), refetchInterval:2000 });
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+
   useEffect(() => {
     if (!host.current || !query.data?.discovered) return;
     let renderer: SystemThreeScene;
@@ -26,6 +30,7 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
       renderer = new SystemThreeScene(host.current, {
         onSelectPlanet: id => { selectPlanet(id); selectFleet(null); },
         onSelectFleet: id => { selectFleet(id); selectPlanet(null); },
+        onEnterPlanet: id => { navigateRef.current(`/planet/${encodeURIComponent(id)}`); },
       });
     } catch { setError('无法启动 3D 星系画面，请启用浏览器硬件加速后重试。'); return; }
     scene.current = renderer; setReady(true);
@@ -34,12 +39,15 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
     if (exposeHook) (window as unknown as {__systemThree?:SystemThreeScene}).__systemThree = renderer;
     return () => { renderer.destroy(); scene.current=null; if (exposeHook) delete (window as unknown as {__systemThree?:SystemThreeScene}).__systemThree; };
   }, [Boolean(query.data?.discovered)]);
+
   useEffect(() => {
     if (ready && query.data) scene.current?.setData({system:query.data,runtime:runtime.data});
   }, [ready,query.data,runtime.data]);
+
   useEffect(() => {
     if (ready) scene.current?.setSelection(selectedPlanet, selectedFleet);
   }, [ready, selectedPlanet, selectedFleet]);
+
   const system=query.data;
   const planets=(system?.planets??[]).filter(p=>p.discovered);
   const planet=planets.find(p=>p.planet_id===selectedPlanet);
@@ -49,6 +57,39 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
   const nodes=(dyson?.layers??[]).flatMap(l=>l.nodes??[]).filter(n=>n.built).length;
   const frames=(dyson?.layers??[]).flatMap(l=>l.frames??[]).filter(f=>f.built).length;
   const starType=typeof system?.star?.type==='string'?system.star.type:'';
+
+  // 键盘快捷键：1–9 聚焦行星、Space/R 平滑复位全系视角、Esc 取消选中、Enter 进入已选行星。
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = resolveSystemOrbitShortcut(event, {
+        planetCount: planets.length,
+        hasSelectedPlanet: Boolean(selectedPlanet),
+        hasSelection: Boolean(selectedPlanet || selectedFleet),
+      });
+      if (!action) return;
+      if (action.kind === 'focus-planet') {
+        const target = planets[action.index];
+        if (!target) return;
+        event.preventDefault();
+        selectPlanet(target.planet_id);
+        selectFleet(null);
+        scene.current?.focusPlanetSmooth(target.planet_id);
+      } else if (action.kind === 'reset-view') {
+        event.preventDefault();
+        scene.current?.resetViewSmooth();
+      } else if (action.kind === 'deselect') {
+        event.preventDefault();
+        selectPlanet(null);
+        selectFleet(null);
+      } else if (action.kind === 'enter-selected' && selectedPlanet) {
+        event.preventDefault();
+        navigateRef.current(`/planet/${encodeURIComponent(selectedPlanet)}`);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [planets, selectedPlanet, selectedFleet]);
+
   return <div className="system-orbit">
     <div ref={host} className="system-orbit__canvas" role="application" aria-label="3D 恒星系地图" />
     <div className="system-orbit__heading">
@@ -57,7 +98,7 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
       <p>{starTypeLabel(starType)} · 已发现 {planets.length} 颗行星</p>
     </div>
     <div className="system-orbit__tools">
-      <button className="secondary-button" onClick={()=>scene.current?.resetView()}>全系视角</button>
+      <button className="secondary-button" onClick={()=>scene.current?.resetViewSmooth()}>全系视角</button>
       <Link className="secondary-button" to="/war">军事指挥</Link>
     </div>
     {(query.isLoading||runtime.isLoading)&&<div className="system-orbit__notice" role="status">正在同步恒星系...</div>}
@@ -78,15 +119,21 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
         <p>{translatePlanetKind(planet.kind)} · {planet.orbit?.distance_au.toFixed(2)??'—'} AU</p>
         <p>公转周期 {planet.orbit?.period_days.toFixed(1)??'—'} 天 · 卫星 {planet.moon_count??0}</p>
         <Link className="secondary-button" to={`/planet/${encodeURIComponent(planet.planet_id)}`}>进入行星</Link>
-        <button className="secondary-button" onClick={()=>scene.current?.focusPlanet(planet.planet_id)}>观测星体</button>
+        <button className="secondary-button" onClick={()=>scene.current?.focusPlanetSmooth(planet.planet_id)}>观测星体</button>
       </> : fleet ? <><span className="system-orbit__eyebrow">舰队态势</span><h2>{fleet.fleet_id}</h2><p>{fleet.transit?'跃迁中':fleet.state==='attacking'?'交战中':'待命'}</p><Link className="secondary-button" to="/war">打开战术调度</Link></> : null}
     </aside>}
     <div className="system-orbit__bodies" aria-label="已发现行星">
-      {planets.map((body,i)=><button key={body.planet_id} className="system-orbit__body" aria-pressed={selectedPlanet===body.planet_id} onClick={()=>{selectPlanet(body.planet_id);selectFleet(null);}}>
+      {planets.map((body,i)=><button
+        key={body.planet_id}
+        className="system-orbit__body"
+        aria-pressed={selectedPlanet===body.planet_id}
+        onClick={()=>{selectPlanet(body.planet_id);selectFleet(null);scene.current?.focusPlanetSmooth(body.planet_id);}}
+        onDoubleClick={()=>{navigate(`/planet/${encodeURIComponent(body.planet_id)}`);}}
+      >
         <span className={`system-orbit__planet-icon system-orbit__planet-icon--${body.kind??'rocky'}`} aria-hidden="true"/>
         <span><small>0{i+1} / {translatePlanetKind(body.kind)}</small><strong>{body.name||body.planet_id}</strong><small>{body.orbit?.distance_au.toFixed(2)??'—'} AU</small></span>
       </button>)}
     </div>
-    <p className="system-orbit__hint">拖动旋转 · 滚轮缩放 · 点击星体观测　<span>轨道与舰队位置为态势示意</span></p>
+    <p className="system-orbit__hint">拖动旋转 · 滚轮缩放 · 双击进入行星 · 1–9 聚焦 · Space/R 重置 · Enter 进入　<span>轨道与舰队位置为态势示意</span></p>
   </div>;
 }

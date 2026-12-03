@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { Camera2D } from '@/engine/camera';
+import { Camera2D, lerpZoomLog } from '@/engine/camera';
 
 const viewport = { width: 800, height: 600 };
 
@@ -40,17 +40,19 @@ describe('Camera2D', () => {
     expect(cam.zoom).toBe(0.5);
   });
 
-  it('flyTo 补间到目标，update 推进直到完成', () => {
+  it('flyTo 使用对数缩放插值，update 推进直到完成', () => {
+    expect(lerpZoomLog(1, 16, 0.5)).toBeCloseTo(4, 6);
     const cam = new Camera2D({ x: 0, y: 0, zoom: 1 });
-    cam.flyTo({ x: 100, y: 0, zoom: 2 }, 100);
+    // 线性缓动 t=0.5 时对数缩放经过几何中点 sqrt(1*16)=4，而非线性中点 8.5
+    cam.flyTo({ x: 100, y: 0, zoom: 16 }, 100, (t) => t);
     expect(cam.animating).toBe(true);
     cam.update(50);
-    expect(cam.x).toBeGreaterThan(0);
-    expect(cam.x).toBeLessThan(100);
+    expect(cam.x).toBeCloseTo(50, 5);
+    expect(cam.zoom).toBeCloseTo(4, 5);
     cam.update(100);
     expect(cam.animating).toBe(false);
     expect(cam.x).toBe(100);
-    expect(cam.zoom).toBe(2);
+    expect(cam.zoom).toBe(16);
   });
 
   it('panBy/zoomAt/jumpTo 会取消进行中的飞行动画', () => {
@@ -62,5 +64,59 @@ describe('Camera2D', () => {
     cam.jumpTo({ x: 5 });
     expect(cam.animating).toBe(false);
     expect(cam.x).toBe(5);
+  });
+
+  it('可选阻尼平移与锚定缩放：中间帧光标下世界点零漂移，并平滑收敛至目标', () => {
+    const cam = new Camera2D({ x: 0, y: 0, zoom: 1 }, { dampingLambda: 14 });
+    const anchorBefore = cam.screenToWorld(620, 180, viewport);
+    cam.zoomAt(620, 180, 4, viewport);
+    expect(cam.animating).toBe(true);
+    expect(cam.zoom).toBe(1); // 阻尼模式首帧不跳变
+
+    // 推进多帧，验证每一中间帧锚点世界坐标均零漂移
+    for (let i = 0; i < 10; i++) {
+      cam.update(16);
+      const midAnchor = cam.screenToWorld(620, 180, viewport);
+      expect(midAnchor.x).toBeCloseTo(anchorBefore.x, 4);
+      expect(midAnchor.y).toBeCloseTo(anchorBefore.y, 4);
+    }
+    expect(cam.zoom).toBeGreaterThan(1);
+    expect(cam.zoom).toBeLessThan(4);
+
+    for (let i = 0; i < 80; i++) cam.update(16);
+    expect(cam.animating).toBe(false);
+    expect(cam.zoom).toBeCloseTo(4, 4);
+
+    // 阻尼平移平滑收敛
+    const beforePanX = cam.x;
+    cam.panBy(40, 0);
+    expect(cam.animating).toBe(true);
+    cam.update(16);
+    expect(cam.x).toBeLessThan(beforePanX);
+    expect(cam.x).toBeGreaterThan(beforePanX - 10);
+    for (let i = 0; i < 80; i++) cam.update(16);
+    expect(cam.animating).toBe(false);
+    expect(cam.x).toBeCloseTo(beforePanX - 10, 4);
+  });
+
+  it('freeze 模式（frozen=true / setFrozen）：flyTo、阻尼平移与阻尼缩放全部瞬时落位', () => {
+    const cam = new Camera2D({ x: 0, y: 0, zoom: 1 }, { dampingLambda: 14, frozen: true });
+    cam.flyTo({ x: 80, y: -40, zoom: 4 }, 500);
+    expect(cam.animating).toBe(false);
+    expect(cam.x).toBe(80);
+    expect(cam.y).toBe(-40);
+    expect(cam.zoom).toBe(4);
+
+    cam.panBySmooth(40, 0);
+    expect(cam.animating).toBe(false);
+    expect(cam.x).toBe(70);
+
+    // 运行中切换 setFrozen(true) 立刻把未完成阻尼落位
+    cam.setFrozen(false);
+    cam.zoomAtSmooth(400, 300, 2, viewport);
+    expect(cam.animating).toBe(true);
+    cam.setFrozen(true);
+    expect(cam.animating).toBe(false);
+    expect(cam.zoom).toBe(8);
   });
 });

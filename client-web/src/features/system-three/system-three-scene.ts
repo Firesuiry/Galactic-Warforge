@@ -7,6 +7,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { IndustrialModels } from '../planet-map/three/industrial-models';
+import { EASING } from '../planet-map/three/camera-motion';
 import { EMISSIVE_TIERS, LIGHTING_CALIBRATION } from '../planet-map/three/palette';
 import {
   displayOrbitRadius,
@@ -22,9 +23,148 @@ import {
 } from './model';
 export type { SystemThreeData } from './model';
 
+export interface SystemHoverTarget {
+  kind: 'planet' | 'fleet';
+  id: string;
+}
+
 export interface SystemThreeCallbacks {
   onSelectPlanet(id: string): void;
   onSelectFleet(id: string): void;
+  /** 双击行星进入地表视图（可选）。 */
+  onEnterPlanet?(id: string): void;
+  /** 悬停星体/舰队变化通知（可选）。 */
+  onHoverChange?(target: SystemHoverTarget | null): void;
+}
+
+export interface SystemCameraPose {
+  cameraPos: THREE.Vector3;
+  target: THREE.Vector3;
+}
+
+/** 恒星系平滑飞行的默认时长（ms）。 */
+export const SYSTEM_FLY_TO_DURATION_MS = 560;
+
+/** 聚焦单颗行星的目标相机姿态（同步与平滑共用同一真源）。 */
+export function computePlanetFocusPose(planet: Pick<OrbitalPlanet, 'position' | 'radius'>): SystemCameraPose {
+  return {
+    target: planet.position.clone(),
+    cameraPos: planet.position.clone().add(new THREE.Vector3(0, planet.radius * 4.5, planet.radius * 7)),
+  };
+}
+
+/** 全系总览的目标相机姿态（同步与平滑共用同一真源）。 */
+export function computeSystemOverviewPose(extent: number): SystemCameraPose {
+  const safeExtent = Math.max(10, Number.isFinite(extent) ? extent : 35);
+  return {
+    target: new THREE.Vector3(0, 0, 0),
+    cameraPos: new THREE.Vector3(safeExtent * 0.4, safeExtent * 1.3, safeExtent * 2),
+  };
+}
+
+/**
+ * 恒星系 3D 平滑镜头飞行（纯状态机，可单测）：
+ * 沿 `easeInOutCubic` 同时插值 `camera.position` 与 `controls.target`，
+ * 长距离跨星系飞行时在 +Y 方向施加柔和抛物弧抬升，避免直穿中央恒星。
+ */
+export class SystemCameraFlyTo {
+  private from: SystemCameraPose | null = null;
+  private to: SystemCameraPose | null = null;
+  private startMs = 0;
+  private durationMs = SYSTEM_FLY_TO_DURATION_MS;
+  private arcLift = 0;
+
+  get active(): boolean {
+    return this.from !== null && this.to !== null;
+  }
+
+  start(from: SystemCameraPose, to: SystemCameraPose, nowMs: number, durationMs = SYSTEM_FLY_TO_DURATION_MS): void {
+    const travel = from.cameraPos.distanceTo(to.cameraPos) + from.target.distanceTo(to.target);
+    if (travel < 1e-4 || durationMs <= 0) {
+      this.from = null;
+      this.to = null;
+      return;
+    }
+    this.from = { cameraPos: from.cameraPos.clone(), target: from.target.clone() };
+    this.to = { cameraPos: to.cameraPos.clone(), target: to.target.clone() };
+    this.startMs = nowMs;
+    this.durationMs = durationMs;
+    const dist = from.cameraPos.distanceTo(to.cameraPos);
+    this.arcLift = dist > 6 ? Math.min(12, dist * 0.14) : 0;
+  }
+
+  cancel(): void {
+    this.from = null;
+    this.to = null;
+  }
+
+  sample(nowMs: number, outCameraPos: THREE.Vector3, outTarget: THREE.Vector3): boolean {
+    if (!this.from || !this.to) return false;
+    const raw = Math.min(1, Math.max(0, (nowMs - this.startMs) / this.durationMs));
+    const eased = EASING.inOutCubic(raw);
+    outCameraPos.lerpVectors(this.from.cameraPos, this.to.cameraPos, eased);
+    if (this.arcLift > 0 && raw < 1) {
+      outCameraPos.y += Math.sin(Math.PI * eased) * this.arcLift;
+    }
+    outTarget.lerpVectors(this.from.target, this.to.target, eased);
+    if (raw >= 1) {
+      outCameraPos.copy(this.to.cameraPos);
+      outTarget.copy(this.to.target);
+      this.from = null;
+      this.to = null;
+    }
+    return true;
+  }
+}
+
+export type SystemOrbitShortcutAction =
+  | { kind: 'focus-planet'; index: number }
+  | { kind: 'reset-view' }
+  | { kind: 'deselect' }
+  | { kind: 'enter-selected' };
+
+/**
+ * 恒星系视图键盘快捷键纯解析器（可单测）：
+ * - `1–9`：聚焦第 1–9 颗已发现行星；
+ * - `Space` / `R`：平滑复位全系视角；
+ * - `Escape`：取消当前星体/舰队选中；
+ * - `Enter`：进入当前选中的行星。
+ * 忽略输入框及带 Ctrl/Meta/Alt 修饰的组合键；焦点位于按钮/链接时不抢 Space/Enter。
+ */
+export function resolveSystemOrbitShortcut(
+  event: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'target'>,
+  context: { planetCount: number; hasSelectedPlanet: boolean; hasSelection: boolean },
+): SystemOrbitShortcutAction | null {
+  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+  const target = event.target as HTMLElement | null;
+  if (target) {
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+      return null;
+    }
+  }
+  const onInteractiveControl = Boolean(target && (target.tagName === 'BUTTON' || target.tagName === 'A'));
+  if (event.key === 'Escape') {
+    return context.hasSelection ? { kind: 'deselect' } : null;
+  }
+  if (event.key === 'Enter') {
+    if (onInteractiveControl || !context.hasSelectedPlanet) return null;
+    return { kind: 'enter-selected' };
+  }
+  if (event.key === ' ' || event.code === 'Space') {
+    if (onInteractiveControl) return null;
+    return { kind: 'reset-view' };
+  }
+  if (event.key === 'r' || event.key === 'R') {
+    return { kind: 'reset-view' };
+  }
+  if (event.key >= '1' && event.key <= '9') {
+    const index = Number(event.key) - 1;
+    if (index < context.planetCount) {
+      return { kind: 'focus-planet', index };
+    }
+  }
+  return null;
 }
 
 export interface PlanetVisualProfile {
@@ -208,6 +348,10 @@ export class SystemThreeScene {
   private starHalo?: THREE.Mesh;
   private selection?: THREE.Group;
   private selectionSpinner?: THREE.Object3D;
+  private hoverReticle?: THREE.Group;
+  private hoverRing?: THREE.LineLoop;
+  private hoveredTarget: SystemHoverTarget | null = null;
+  private lastHoverPickMs = 0;
   private selectedPlanet?: string;
   private selectedFleet?: string;
   private signatures = { system: '', dyson: '', fleets: '' };
@@ -216,6 +360,8 @@ export class SystemThreeScene {
   private lastFrameMs = 0;
   private destroyed = false;
   private pointer?: { x: number; y: number; moved: boolean };
+  private readonly flyTo = new SystemCameraFlyTo();
+  private readonly reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? { matches: false };
   private readonly frozen = new URLSearchParams(window.location.search).has('freeze');
 
   constructor(private readonly host: HTMLElement, private readonly callbacks: SystemThreeCallbacks) {
@@ -254,8 +400,8 @@ export class SystemThreeScene {
     this.composer.addPass(this.bloom);
     this.composer.addPass(this.output);
 
-    this.renderer.domElement.style.cssText = 'display:block;width:100%;height:100%;touch-action:none;outline:none';
-    this.renderer.domElement.setAttribute('aria-label', '3D 恒星系态势图：拖动旋转，滚轮缩放，点击行星或舰队');
+    this.renderer.domElement.style.cssText = 'display:block;width:100%;height:100%;touch-action:none;outline:none;cursor:grab';
+    this.renderer.domElement.setAttribute('aria-label', '3D 恒星系态势图：拖动旋转，滚轮缩放，点击行星或舰队，双击进入行星');
     host.appendChild(this.renderer.domElement);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -267,6 +413,7 @@ export class SystemThreeScene {
     this.controls.maxDistance = 240;
     this.controls.maxPolarAngle = Math.PI * 0.87;
     this.controls.enablePan = true;
+    this.controls.addEventListener('start', this.cancelFlyTo);
 
     this.addSky();
     this.resetView();
@@ -279,6 +426,8 @@ export class SystemThreeScene {
     this.renderer.domElement.addEventListener('pointermove', this.pointerMove);
     this.renderer.domElement.addEventListener('pointerup', this.pointerUp);
     this.renderer.domElement.addEventListener('pointercancel', this.pointerCancel);
+    this.renderer.domElement.addEventListener('pointerleave', this.pointerLeave);
+    this.renderer.domElement.addEventListener('dblclick', this.doubleClick);
     this.animate(0);
   }
 
@@ -1169,22 +1318,63 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     this.refreshSelection();
   }
 
+  /** 瞬时同步聚焦行星（供 E2E 测试钩子 `window.__systemThree.focusPlanet` 与冻结模式使用）。 */
   focusPlanet(id: string) {
     const planet = this.planets.get(id);
     if (!planet) return;
+    this.flyTo.cancel();
     this.selectedPlanet = id;
     this.selectedFleet = undefined;
-    this.controls.target.copy(planet.position);
-    this.camera.position.copy(planet.position).add(new THREE.Vector3(0, planet.radius * 4.5, planet.radius * 7));
+    const pose = computePlanetFocusPose(planet);
+    this.controls.target.copy(pose.target);
+    this.camera.position.copy(pose.cameraPos);
     this.controls.update();
     this.refreshSelection();
   }
 
+  /** 平滑飞行聚焦行星（用户点击/快捷键路径；`?freeze=1` 或 reduced-motion 下自动退化为瞬时 `focusPlanet`）。 */
+  focusPlanetSmooth(id: string, durationMs = SYSTEM_FLY_TO_DURATION_MS) {
+    const planet = this.planets.get(id);
+    if (!planet) return;
+    if (this.frozen || this.reducedMotion.matches) {
+      this.focusPlanet(id);
+      return;
+    }
+    this.selectedPlanet = id;
+    this.selectedFleet = undefined;
+    this.refreshSelection();
+    const targetPose = computePlanetFocusPose(planet);
+    this.flyTo.start(
+      { cameraPos: this.camera.position, target: this.controls.target },
+      targetPose,
+      performance.now(),
+      durationMs,
+    );
+  }
+
+  /** 瞬时同步复位全系总览（初始化与冻结/测试路径）。 */
   resetView() {
-    this.controls?.target.set(0, 0, 0);
-    this.camera.position.set(this.extent * 0.4, this.extent * 1.3, this.extent * 2);
-    this.camera.lookAt(0, 0, 0);
+    this.flyTo.cancel();
+    const pose = computeSystemOverviewPose(this.extent);
+    this.controls?.target.copy(pose.target);
+    this.camera.position.copy(pose.cameraPos);
+    this.camera.lookAt(pose.target);
     this.controls?.update();
+  }
+
+  /** 平滑飞行复位全系总览（UI 按钮 / Space / R；`?freeze=1` 或 reduced-motion 下自动瞬时复位）。 */
+  resetViewSmooth(durationMs = SYSTEM_FLY_TO_DURATION_MS) {
+    if (this.frozen || this.reducedMotion.matches) {
+      this.resetView();
+      return;
+    }
+    const targetPose = computeSystemOverviewPose(this.extent);
+    this.flyTo.start(
+      { cameraPos: this.camera.position, target: this.controls.target },
+      targetPose,
+      performance.now(),
+      durationMs,
+    );
   }
 
   projectPlanet(id: string) {
@@ -1199,6 +1389,10 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     };
   }
 
+  private cancelFlyTo = () => {
+    this.flyTo.cancel();
+  };
+
   private clearSelectionMesh() {
     if (!this.selection) return;
     this.disposeGroup(this.selection);
@@ -1207,12 +1401,84 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     this.selectionSpinner = undefined;
   }
 
+  private clearHoverMesh() {
+    if (!this.hoverReticle) return;
+    this.disposeGroup(this.hoverReticle);
+    this.hoverReticle.removeFromParent();
+    this.hoverReticle = undefined;
+    this.hoverRing = undefined;
+  }
+
+  private setHoveredTarget(next: SystemHoverTarget | null) {
+    const prev = this.hoveredTarget;
+    if (prev?.kind === next?.kind && prev?.id === next?.id) return;
+    this.hoveredTarget = next;
+    this.refreshHover();
+    this.updateCanvasCursor();
+    this.callbacks.onHoverChange?.(next);
+  }
+
+  private updateCanvasCursor() {
+    const canvas = this.renderer.domElement;
+    if (this.pointer?.moved) {
+      canvas.style.cursor = 'grabbing';
+    } else if (this.hoveredTarget) {
+      canvas.style.cursor = 'pointer';
+    } else {
+      canvas.style.cursor = 'grab';
+    }
+  }
+
+  private refreshHover() {
+    this.clearHoverMesh();
+    const target = this.hoveredTarget;
+    if (!target) return;
+    const object = target.kind === 'planet'
+      ? this.planetObjects.get(target.id)
+      : this.fleetObjects.get(target.id);
+    if (!object) {
+      this.hoveredTarget = null;
+      this.updateCanvasCursor();
+      this.callbacks.onHoverChange?.(null);
+      return;
+    }
+
+    const alreadySelected = (target.kind === 'planet' && this.selectedPlanet === target.id)
+      || (target.kind === 'fleet' && this.selectedFleet === target.id);
+    const baseRadius = target.kind === 'planet'
+      ? (this.planets.get(target.id)?.radius ?? 1) * (alreadySelected ? 2.15 : 1.54)
+      : (alreadySelected ? 1.42 : 0.98);
+
+    const group = new THREE.Group();
+    group.position.copy(object.position);
+    const pts = Array.from({ length: 64 }, (_, i) => {
+      const a = (i / 64) * Math.PI * 2;
+      return new THREE.Vector3(Math.cos(a) * baseRadius, 0, Math.sin(a) * baseRadius);
+    });
+    const ring = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({
+        color: new THREE.Color(target.kind === 'planet' ? '#8bf8ff' : '#ffd27d').multiplyScalar(EMISSIVE_TIERS.indicator),
+        transparent: true,
+        opacity: alreadySelected ? 0.45 : 0.72,
+        depthWrite: false,
+      }),
+    );
+    group.add(ring);
+    this.hoverReticle = group;
+    this.hoverRing = ring;
+    this.scene.add(group);
+  }
+
   private refreshSelection() {
     this.clearSelectionMesh();
     const planet = this.selectedPlanet && this.planetObjects.get(this.selectedPlanet);
     const fleet = this.selectedFleet && this.fleetObjects.get(this.selectedFleet);
     const object = planet || fleet;
-    if (!object) return;
+    if (!object) {
+      if (this.hoveredTarget) this.refreshHover();
+      return;
+    }
 
     const radius = planet ? (this.planets.get(this.selectedPlanet!)?.radius ?? 1) * 1.72 : 1.15;
     const reticle = new THREE.Group();
@@ -1264,6 +1530,7 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     this.selection = reticle;
     this.selectionSpinner = spinner;
     this.scene.add(reticle);
+    if (this.hoveredTarget) this.refreshHover();
   }
 
   capture() {
@@ -1280,31 +1547,15 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     this.camera.updateProjectionMatrix();
   };
 
-  private pointerDown = (event: PointerEvent) => {
-    if (event.button === 0) this.pointer = { x: event.clientX, y: event.clientY, moved: false };
-  };
-
-  private pointerMove = (event: PointerEvent) => {
-    if (this.pointer && Math.abs(event.clientX - this.pointer.x) + Math.abs(event.clientY - this.pointer.y) > 4) {
-      this.pointer.moved = true;
-    }
-  };
-
-  private pointerCancel = () => {
-    this.pointer = undefined;
-  };
-
-  private pointerUp = (event: PointerEvent) => {
-    const pointer = this.pointer;
-    this.pointer = undefined;
-    if (!pointer || pointer.moved) return;
+  private pickInteractiveAt(clientX: number, clientY: number): SystemHoverTarget | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
     this.camera.updateMatrixWorld();
     this.scene.updateMatrixWorld(true);
     this.raycaster.setFromCamera(
       new THREE.Vector2(
-        ((event.clientX - rect.left) / rect.width) * 2 - 1,
-        1 - ((event.clientY - rect.top) / rect.height) * 2,
+        ((clientX - rect.left) / rect.width) * 2 - 1,
+        1 - ((clientY - rect.top) / rect.height) * 2,
       ),
       this.camera,
     );
@@ -1313,29 +1564,83 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
       let object: THREE.Object3D | null = hit.object;
       while (object && !object.userData.planetId && !object.userData.fleetId) object = object.parent;
       if (object?.userData.planetId) {
-        this.selectedPlanet = object.userData.planetId;
-        this.selectedFleet = undefined;
-        this.refreshSelection();
-        this.callbacks.onSelectPlanet(object.userData.planetId);
-        return;
+        return { kind: 'planet', id: object.userData.planetId as string };
       }
       if (object?.userData.fleetId) {
-        this.selectedFleet = object.userData.fleetId;
-        this.selectedPlanet = undefined;
-        this.refreshSelection();
-        this.callbacks.onSelectFleet(object.userData.fleetId);
-        return;
+        return { kind: 'fleet', id: object.userData.fleetId as string };
       }
+    }
+    return null;
+  }
+
+  private pointerDown = (event: PointerEvent) => {
+    this.flyTo.cancel();
+    if (event.button === 0) this.pointer = { x: event.clientX, y: event.clientY, moved: false };
+  };
+
+  private pointerMove = (event: PointerEvent) => {
+    if (this.pointer) {
+      if (!this.pointer.moved && Math.hypot(event.clientX - this.pointer.x, event.clientY - this.pointer.y) > 5) {
+        this.pointer.moved = true;
+        this.setHoveredTarget(null);
+      }
+      this.updateCanvasCursor();
+      return;
+    }
+    const now = performance.now();
+    if (now - this.lastHoverPickMs < 32) return;
+    this.lastHoverPickMs = now;
+    this.setHoveredTarget(this.pickInteractiveAt(event.clientX, event.clientY));
+  };
+
+  private pointerCancel = () => {
+    this.pointer = undefined;
+    this.updateCanvasCursor();
+  };
+
+  private pointerLeave = () => {
+    this.pointer = undefined;
+    this.setHoveredTarget(null);
+  };
+
+  private pointerUp = (event: PointerEvent) => {
+    const pointer = this.pointer;
+    this.pointer = undefined;
+    this.updateCanvasCursor();
+    if (!pointer || pointer.moved) return;
+    const hit = this.pickInteractiveAt(event.clientX, event.clientY);
+    if (!hit) return;
+    if (hit.kind === 'planet') {
+      this.selectedPlanet = hit.id;
+      this.selectedFleet = undefined;
+      this.refreshSelection();
+      this.callbacks.onSelectPlanet(hit.id);
+      return;
+    }
+    this.selectedFleet = hit.id;
+    this.selectedPlanet = undefined;
+    this.refreshSelection();
+    this.callbacks.onSelectFleet(hit.id);
+  };
+
+  private doubleClick = (event: MouseEvent) => {
+    const hit = this.pickInteractiveAt(event.clientX, event.clientY);
+    if (hit?.kind === 'planet') {
+      this.callbacks.onEnterPlanet?.(hit.id);
     }
   };
 
   private animate = (time: number) => {
     if (this.destroyed) return;
+    const now = time > 0 ? time : performance.now();
     const dt = this.lastFrameMs > 0 ? Math.min(0.05, Math.max(0, (time - this.lastFrameMs) / 1000)) : 0;
     this.lastFrameMs = time;
+    if (this.flyTo.active && this.flyTo.sample(now, this.camera.position, this.controls.target)) {
+      this.camera.lookAt(this.controls.target);
+    }
     this.controls.update();
     if (!document.hidden) {
-      const motionAllowed = !this.frozen && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const motionAllowed = !this.frozen && !this.reducedMotion.matches;
       if (motionAllowed) {
         this.starTime.value = time / 1000;
         for (const item of this.planetSpinMeshes) {
@@ -1343,6 +1648,10 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
         }
         if (this.selectionSpinner) {
           this.selectionSpinner.rotation.y += dt * 0.36;
+        }
+        if (this.hoverRing) {
+          const pulse = 1 + Math.sin((time / 1000) * 3.8) * 0.035;
+          this.hoverRing.scale.setScalar(pulse);
         }
       }
       if (this.starHalo) this.starHalo.quaternion.copy(this.camera.quaternion);
@@ -1368,14 +1677,18 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
 
   destroy() {
     this.destroyed = true;
+    this.flyTo.cancel();
     cancelAnimationFrame(this.frame);
     this.observer.disconnect();
+    this.controls.removeEventListener('start', this.cancelFlyTo);
     this.controls.dispose();
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('pointerdown', this.pointerDown);
     canvas.removeEventListener('pointermove', this.pointerMove);
     canvas.removeEventListener('pointerup', this.pointerUp);
     canvas.removeEventListener('pointercancel', this.pointerCancel);
+    canvas.removeEventListener('pointerleave', this.pointerLeave);
+    canvas.removeEventListener('dblclick', this.doubleClick);
     this.disposeGroup(this.celestial);
     this.disposeGroup(this.megastructure);
     this.disposeGroup(this.fleetDecor);
@@ -1383,6 +1696,7 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     this.fleetLayer.clear();
     this.industrial.dispose();
     this.clearSelectionMesh();
+    this.clearHoverMesh();
     this.environment.dispose();
     this.bloom.dispose();
     this.output.dispose();
