@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 import {
+  cinematicFovForAltitude,
   cinematicTiltForAltitude,
   computeBlendedLookTarget,
   computeOrbitBlend,
@@ -176,7 +177,7 @@ function buildCameraBasis(pose: PlanetCameraPoseInput): {
     -Math.sin(effectiveTilt) * altitude,
     radius + Math.cos(effectiveTilt) * altitude,
   );
-  const target = computeBlendedLookTarget(effectiveTilt, altitude, radius, orbitBlend);
+  const target = computeBlendedLookTarget(pose.tilt, altitude, radius, orbitBlend);
   const forward = new THREE.Vector3(0, target.y - origin.y, target.z - origin.z).normalize();
   const right = new THREE.Vector3().crossVectors(forward, UP).normalize();
   const up = new THREE.Vector3().crossVectors(right, forward).normalize();
@@ -265,6 +266,91 @@ export function computeCursorAnchoredZoomDelta(
     out.slerp(IDENTITY_QUAT, 1 - weight);
   }
   return out;
+}
+
+export interface AnchoredZoomTiltInput {
+  ndcX: number;
+  ndcY: number;
+  fromPose: PlanetCameraPoseInput;
+  targetAltitude: number;
+  desiredTilt: number;
+  baseTilt: number;
+  tileScale: number;
+}
+
+/**
+ * 光标锚定滚轮缩放的目标俯仰角解算（防止上半屏滚轮放大时近地自动抬镜把目标推入天空）：
+ * - 仅在拉近放大（`targetAltitude < fromPose.altitude`）且光标在缩放前有效命中球面时生效；
+ * - 当光标位于视口上半区（`ndcY > 0`）或目标俯仰使光标射线接近地平线/射出球面时，
+ *   柔化超过 `baseTilt` 的自动抬镜增量，并通过二分求取能保证目标高度下光标射线仍稳健命中球面
+ *   （`cosIncidence >= minSafeCos` 且单步锚定转角不超限）的最大安全俯仰角。
+ */
+export function resolveAnchoredZoomTilt(input: AnchoredZoomTiltInput): number {
+  const { ndcX, ndcY, fromPose, targetAltitude, desiredTilt, baseTilt, tileScale } = input;
+  const safeDesired = THREE.MathUtils.clamp(
+    Number.isFinite(desiredTilt) ? desiredTilt : fromPose.tilt,
+    0,
+    MAX_CAMERA_TILT,
+  );
+  // 仅在严格缩小拉远（targetAltitude > fromPose.altitude）时走原始连续回正曲线；
+  // 放大拉近（含触底 minAltitude 后的继续滚入）必须保护光标不因自动抬镜掉出地平线。
+  if (targetAltitude > fromPose.altitude) {
+    return safeDesired;
+  }
+  const hitBefore = intersectNdcWithSphere(ndcX, ndcY, fromPose);
+  if (!hitBefore || hitBefore.cosIncidence < 0.08) {
+    return safeDesired;
+  }
+
+  const radius = Math.max(fromPose.radius ?? DEFAULT_PLANET_RADIUS, 1);
+  const targetOrbitBlend = computeOrbitBlend(targetAltitude);
+  const safeBase = THREE.MathUtils.clamp(Number.isFinite(baseTilt) ? baseTilt : 0.65, 0, MAX_CAMERA_TILT);
+
+  // 上半屏光标放大时柔化超出 baseTilt 的自动抬镜增幅，避免地平线快速上压与玩家抢视野。
+  let candidate = safeDesired;
+  if (ndcY > 0 && candidate > safeBase) {
+    const upperAtten = 1 - THREE.MathUtils.smoothstep(ndcY, 0, 0.38);
+    const softenedBoost = (candidate - safeBase) * upperAtten;
+    const floorTilt = Math.min(fromPose.tilt, candidate);
+    candidate = Math.max(floorTilt, safeBase + softenedBoost);
+  }
+
+  const minSafeCos = Math.max(0.16, Math.min(0.28, hitBefore.cosIncidence * 0.85));
+  const makeToPose = (tilt: number): PlanetCameraPoseInput => {
+    const effTilt = THREE.MathUtils.clamp(tilt * (1 - targetOrbitBlend), 0, MAX_CAMERA_TILT);
+    return {
+      altitude: targetAltitude,
+      tilt,
+      fov: cinematicFovForAltitude(targetAltitude, tileScale, targetOrbitBlend < 0.999, effTilt),
+      aspect: fromPose.aspect,
+      radius,
+      orbitBlend: targetOrbitBlend,
+    };
+  };
+
+  const isTiltSafe = (tilt: number): boolean => {
+    const toPose = makeToPose(tilt);
+    const hitAfter = intersectNdcWithSphere(ndcX, ndcY, toPose);
+    if (!hitAfter || hitAfter.cosIncidence < minSafeCos) return false;
+    const stepAngle = Math.acos(THREE.MathUtils.clamp(hitBefore.normal.dot(hitAfter.normal), -1, 1));
+    return stepAngle <= 0.60;
+  };
+
+  if (isTiltSafe(candidate)) {
+    return candidate;
+  }
+
+  let lo = 0;
+  let hi = candidate;
+  if (!isTiltSafe(lo)) {
+    return Math.min(fromPose.tilt, candidate);
+  }
+  for (let i = 0; i < 12; i++) {
+    const mid = (lo + hi) * 0.5;
+    if (isTiltSafe(mid)) lo = mid;
+    else hi = mid;
+  }
+  return lo;
 }
 
 /** 从小角度增量四元数还原 `(vx, vy)` 惯性角速度分量（与 `CameraMotion.startInertia` 同口径）。 */

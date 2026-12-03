@@ -29,6 +29,8 @@ let optimisticSyncCalls: Array<{ builds: number; demolishes: number }> = [];
 let focusSmoothCalls: Array<{ tile: { x: number; y: number }; close?: boolean }> = [];
 let toggleOrbitCalls = 0;
 let onMiddleClick: ((tile: { x: number; y: number }, buildingId?: string) => void) | undefined;
+let onContextClick: ((tile: { x: number; y: number } | null) => void) | undefined;
+let rightPointerSuppressed = false;
 let onDragStateChange: ((dragging: boolean) => void) | undefined;
 
 vi.mock('./planet-three-scene', () => ({
@@ -68,6 +70,8 @@ vi.mock('./planet-three-scene', () => ({
     setOnTiltChange() {}
     setOnDragStateChange(cb: ((dragging: boolean) => void) | null) { onDragStateChange = cb ?? undefined; }
     setOnMiddleClick(cb: ((tile: { x: number; y: number }, buildingId?: string) => void) | null) { onMiddleClick = cb ?? undefined; }
+    setOnContextClick(cb: ((tile: { x: number; y: number } | null) => void) | null) { onContextClick = cb ?? undefined; }
+    isRightPointerContextSuppressed() { return rightPointerSuppressed; }
     syncOptimisticActions(builds: readonly unknown[], demolishes: readonly unknown[]) {
       optimisticSyncCalls.push({ builds: builds.length, demolishes: demolishes.length });
     }
@@ -93,6 +97,8 @@ afterEach(() => {
   onHover = undefined;
   onMiss = undefined;
   onMiddleClick = undefined;
+  onContextClick = undefined;
+  rightPointerSuppressed = false;
   onDragStateChange = undefined;
   pickResult = null;
   dragPaths = [];
@@ -1129,5 +1135,90 @@ describe('AAA/DSP 场景接线（批量建造、吸管、光标准星与乐观�
     });
     expect(optimisticSyncCalls.length).toBeGreaterThan(before);
     expect(optimisticSyncCalls[optimisticSyncCalls.length - 1]).toEqual({ builds: 1, demolishes: 0 });
+  });
+
+  it('RMB 轨道拖拽期间的 contextmenu 仅 preventDefault 不退出建造模式，干净 RMB 单击通过 onContextClick 退出/下令', () => {
+    const scenario = getFixtureScenario('baseline');
+    const onContextTile = vi.fn();
+    render(<PlanetMapThree onContextTile={onContextTile} planet={scenario.planets['planet-1-1']} />);
+    const surface = screen.getByRole('application', { name: '3D 行星地图' });
+
+    // 进入建造模式 + 模拟真实 RMB 按下/拖拽（Linux/macOS mousedown 即派发 contextmenu）
+    act(() => usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'wind_turbine', direction: 'auto' }));
+    rightPointerSuppressed = true;
+    const dragCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+    surface.dispatchEvent(dragCtx);
+    expect(dragCtx.defaultPrevented).toBe(true);
+    expect(usePlanetViewStore.getState().interactionMode.kind).toBe('build');
+    expect(onContextTile).not.toHaveBeenCalled();
+
+    // 干净 RMB 单击（< 5px）：PointerPress 经 onContextClick 退出建造模式，随后原生 contextmenu 不重复触发
+    act(() => onContextClick?.({ x: 8, y: 8 }));
+    expect(usePlanetViewStore.getState().interactionMode.kind).toBe('inspect');
+    expect(onContextTile).not.toHaveBeenCalled();
+
+    // 勘查模式下干净 RMB 单击 → 触发 RTS 情境指令
+    act(() => onContextClick?.({ x: 9, y: 9 }));
+    expect(onContextTile).toHaveBeenCalledTimes(1);
+    expect(onContextTile).toHaveBeenCalledWith({ x: 9, y: 9 });
+
+    // 合成 contextmenu（无真实 RMB pointerdown）：保留兼容回退
+    rightPointerSuppressed = false;
+    pickResult = { x: 11, y: 12 };
+    fireEvent.contextMenu(surface);
+    expect(onContextTile).toHaveBeenCalledTimes(2);
+    expect(onContextTile).toHaveBeenLastCalledWith({ x: 11, y: 12 });
+  });
+
+  it('Alt+滚轮通过原生非 passive 监听旋转朝向（CW/CCW），不缩放镜头', () => {
+    const scenario = getFixtureScenario('baseline');
+    render(<PlanetMapThree planet={scenario.planets['planet-1-1']} />);
+    const surface = screen.getByRole('application', { name: '3D 行星地图' });
+
+    act(() => usePlanetViewStore.getState().setInteractionMode({
+      kind: 'build',
+      buildingType: 'assembling_machine_mk1',
+      direction: 'auto',
+      rotation: 0,
+    }));
+
+    const wheelUp = new WheelEvent('wheel', { altKey: true, deltaY: -100, bubbles: true, cancelable: true });
+    surface.dispatchEvent(wheelUp);
+    expect(wheelUp.defaultPrevented).toBe(true);
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 90 });
+
+    const wheelDown = new WheelEvent('wheel', { altKey: true, deltaY: 100, bubbles: true, cancelable: true });
+    surface.dispatchEvent(wheelDown);
+    expect(wheelDown.defaultPrevented).toBe(true);
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 0 });
+    expect(zoomCalls).toHaveLength(0);
+  });
+
+  it('建造模式点击导航栏按钮不误触发传送带/分拣器拖拽，表面拖拽期间持续同步 hoveredTile', () => {
+    vi.stubGlobal('PointerEvent', class extends MouseEvent {
+      pointerId: number;
+      constructor(type: string, init: PointerEventInit = {}) { super(type, init); this.pointerId = init.pointerId ?? 0; }
+    });
+    const scenario = getFixtureScenario('baseline');
+    const onDragHintChange = vi.fn();
+    render(<PlanetMapThree catalog={scenario.catalog} onDragHintChange={onDragHintChange} planet={scenario.planets['planet-1-1']} />);
+
+    act(() => usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'conveyor_belt_mk1', direction: 'east' }));
+    onDragHintChange.mockClear();
+    pickResult = { x: 10, y: 10 };
+    const orbitBtn = screen.getByRole('button', { name: '全球视角' });
+    fireEvent.pointerDown(orbitBtn, { button: 0, pointerId: 1, clientX: 20, clientY: 20 });
+    expect(onDragHintChange).not.toHaveBeenCalled();
+    expect(dragPaths).toHaveLength(0);
+
+    // 表面拖拽传送带时 hoveredTile 实时更新
+    const surface = screen.getByRole('application', { name: '3D 行星地图' });
+    pickResult = { x: 10, y: 10 };
+    fireEvent.pointerDown(surface, { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    expect(usePlanetViewStore.getState().hoveredTile).toEqual({ x: 10, y: 10 });
+    pickResult = { x: 12, y: 10 };
+    fireEvent.pointerMove(surface, { buttons: 1, pointerId: 1, clientX: 140, clientY: 100 });
+    expect(usePlanetViewStore.getState().hoveredTile).toEqual({ x: 12, y: 10 });
+    fireEvent.pointerUp(surface, { button: 0, pointerId: 1, clientX: 140, clientY: 100 });
   });
 });

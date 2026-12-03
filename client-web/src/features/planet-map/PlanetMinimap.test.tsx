@@ -210,12 +210,17 @@ describe('PlanetMinimap 右键下令', () => {
   });
 
   it('renders tactical radar bezel frame and decorative aria-hidden reticle around canvas', () => {
-    render(<PlanetMinimap fog={makePlanet()} planet={makePlanet()} />);
+    const { rerender } = render(<PlanetMinimap fog={makePlanet()} planet={makePlanet()} />);
     expect(document.querySelector('.planet-minimap__frame')).not.toBeNull();
     const reticle = document.querySelector('.planet-minimap__reticle');
     expect(reticle).not.toBeNull();
     expect(reticle).toHaveAttribute('aria-hidden', 'true');
+    expect(reticle?.className).not.toContain('planet-minimap__reticle--subtle');
     expect(document.querySelector('.planet-minimap__footer')).not.toBeNull();
+
+    // 实时相机准星激活时弱化外框角标，突出 Canvas 视口准星
+    rerender(<PlanetMinimap cameraLookAt={{ x: 12, y: 14 }} cameraFovRadius={10} fog={makePlanet()} planet={makePlanet()} />);
+    expect(document.querySelector('.planet-minimap__reticle')?.className).toContain('planet-minimap__reticle--subtle');
   });
 
   it('左键按住拖拽在小地图上平滑漫游并调用 onScrubTile，不误触发尾随 click', () => {

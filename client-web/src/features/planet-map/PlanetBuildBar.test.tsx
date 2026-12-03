@@ -474,34 +474,39 @@ describe('PlanetBuildBar', () => {
     expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ direction: 'east' });
   });
 
-  it('朝向复位：Shift+R 或「重置朝向」按钮一键回到默认（试玩 1016 U-1）', async () => {
+  it('Shift+R 逆时针旋转 90°，「重置朝向」按钮一键回到默认（DSP 标准对齐速查表）', async () => {
     const user = userEvent.setup();
     renderBuildBar(<PlanetBuildBar catalog={catalog} summary={summary} planet={makePlanet()} />);
 
     await openCategory(user, '运输');
     await user.click(screen.getByRole('button', { name: /传送带 Mk.I/ }));
     expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ direction: 'east' });
-    // 误点三次：东 → 北 → 南 → 西
+    // 顺时针三次：东 → 北 → 南 → 西
     await user.keyboard('r');
     await user.keyboard('r');
     await user.keyboard('r');
     expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ direction: 'west' });
-    // Shift+R 直接回默认（朝东），不需要再循环 2 次
+    // Shift+R 逆时针回退一步：西 → 南
     await user.keyboard('{Shift>}r{/Shift}');
-    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ direction: 'east' });
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ direction: 'south' });
 
-    // 按钮同样可用
-    await user.keyboard('r');
-    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ direction: 'north' });
+    // 「重置朝向」按钮一键回默认（朝东）
     await user.click(screen.getByTestId('planet-build-direction-reset'));
     expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ direction: 'east' });
 
-    // 分拣器：rotation 回到 0（正面北）
+    // 分拣器：R 顺时针 0 → 90 → 180，Shift+R 逆时针 180 → 90 → 0 → 270
     await user.click(screen.getByRole('button', { name: /分拣器 Mk\.I/ }));
     await user.keyboard('r');
     await user.keyboard('r');
     expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 180 });
     await user.keyboard('{Shift>}r{/Shift}');
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 90 });
+    await user.keyboard('{Shift>}r{/Shift}');
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 0 });
+    await user.keyboard('{Shift>}r{/Shift}');
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 270 });
+    // 「重置朝向」按钮回 0（正面北）
+    await user.click(screen.getByTestId('planet-build-direction-reset'));
     expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 0 });
   });
 

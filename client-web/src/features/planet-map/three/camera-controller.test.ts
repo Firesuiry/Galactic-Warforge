@@ -8,11 +8,19 @@ import {
   DEFAULT_PLANET_RADIUS,
   intersectNdcWithSphere,
   panAngularSpeedForAltitude,
+  resolveAnchoredZoomTilt,
   SphereCameraController,
   type CameraControllerStepOutput,
   type PlanetCameraPoseInput,
 } from './camera-controller';
-import { computeBlendedLookTarget, computeOrbitBlend, MAX_CAMERA_TILT } from './camera-motion';
+import {
+  cinematicFovForAltitude,
+  cinematicTiltForAltitude,
+  computeBlendedLookTarget,
+  computeOrbitBlend,
+  computeWheelZoomFactor,
+  MAX_CAMERA_TILT,
+} from './camera-motion';
 
 const FRONT = new THREE.Vector3(0, 0, 1);
 
@@ -23,7 +31,7 @@ function projectOuterNormalToNdc(normal: THREE.Vector3, pose: PlanetCameraPoseIn
   const effTilt = pose.tilt * (1 - blend);
   const camera = new THREE.PerspectiveCamera(pose.fov, pose.aspect, 0.01, 2000);
   camera.position.set(0, -Math.sin(effTilt) * pose.altitude, radius + Math.cos(effTilt) * pose.altitude);
-  const look = computeBlendedLookTarget(effTilt, pose.altitude, radius, blend);
+  const look = computeBlendedLookTarget(pose.tilt, pose.altitude, radius, blend);
   camera.lookAt(0, look.y, look.z);
   camera.updateMatrixWorld();
   camera.updateProjectionMatrix();
@@ -209,5 +217,85 @@ describe('SphereCameraController 与 AAA 球面数学助手', () => {
     expect(ctrl.step(0.016, { altitude: 20, baseTilt: 0.65 }, outOrbit)).toBe(true);
     expect(outOrbit.baseTilt).toBeCloseTo(preview.targetBaseTilt, 6);
     expect(ctrl.active).toBe(false);
+  });
+
+  it('上半屏光标锚定连续放大：柔化近地自动抬镜，连续 6 格滚轮绝不把目标推入天空且零漂移', () => {
+    const aspect = 1440 / 900;
+    const tileScale = 1.0;
+    const baseTilt = 0.65;
+    // 复现实测点 (440, 320) 在 1440×900 下的 NDC 坐标（视口上半区）
+    const ndcX = (440 / 1440) * 2 - 1;
+    const ndcY = -(320 / 900) * 2 + 1;
+
+    let altitude = 20;
+    let tilt = cinematicTiltForAltitude(altitude, baseTilt, tileScale);
+    const makePose = (alt: number, t: number): PlanetCameraPoseInput => {
+      const blend = computeOrbitBlend(alt);
+      const eff = t * (1 - blend);
+      return {
+        altitude: alt,
+        tilt: t,
+        fov: cinematicFovForAltitude(alt, tileScale, blend < 0.999, eff),
+        aspect,
+        radius: 100,
+        orbitBlend: blend,
+      };
+    };
+
+    const initialPose = makePose(altitude, tilt);
+    const initialHit = intersectNdcWithSphere(ndcX, ndcY, initialPose);
+    expect(initialHit).not.toBeNull();
+
+    const world = new THREE.Quaternion();
+    for (let step = 0; step < 6; step++) {
+      const fromPose = makePose(altitude, tilt);
+      const factor = computeWheelZoomFactor(-120, altitude, 2.5, 430);
+      const nextAlt = Math.max(2.5, altitude / factor);
+      const desiredTilt = cinematicTiltForAltitude(nextAlt, baseTilt, tileScale);
+      const nextTilt = resolveAnchoredZoomTilt({
+        ndcX,
+        ndcY,
+        fromPose,
+        targetAltitude: nextAlt,
+        desiredTilt,
+        baseTilt,
+        tileScale,
+      });
+      const toPose = makePose(nextAlt, nextTilt);
+      const hitAfter = intersectNdcWithSphere(ndcX, ndcY, toPose);
+      expect(hitAfter).not.toBeNull();
+      expect(hitAfter!.cosIncidence).toBeGreaterThanOrEqual(0.20);
+
+      const deltaQ = computeCursorAnchoredZoomDelta(ndcX, ndcY, fromPose, toPose);
+      if (nextAlt < altitude || Math.abs(nextTilt - tilt) > 1e-5) {
+        expect(deltaQ).not.toBeNull();
+      }
+      if (deltaQ) world.premultiply(deltaQ);
+      altitude = nextAlt;
+      tilt = nextTilt;
+    }
+
+    expect(altitude).toBeLessThan(5);
+    // 经过 6 格连续滚轮放大后，最初悬停的地表点仍精确钉在 (ndcX, ndcY) 下方
+    const finalPose = makePose(altitude, tilt);
+    const anchoredNormal = initialHit!.normal.clone().applyQuaternion(world);
+    const projected = projectOuterNormalToNdc(anchoredNormal, finalPose);
+    expect(projected.x).toBeCloseTo(ndcX, 3);
+    expect(projected.y).toBeCloseTo(ndcY, 3);
+
+    // 下半屏 (500, 560) 放大仍保留完整电影感近地自动抬镜（接近 1.12 rad）
+    const lowerNdcX = (500 / 1440) * 2 - 1;
+    const lowerNdcY = -(560 / 900) * 2 + 1;
+    const lowerDesired = cinematicTiltForAltitude(3.5, baseTilt, tileScale);
+    const lowerTilt = resolveAnchoredZoomTilt({
+      ndcX: lowerNdcX,
+      ndcY: lowerNdcY,
+      fromPose: makePose(12, cinematicTiltForAltitude(12, baseTilt, tileScale)),
+      targetAltitude: 3.5,
+      desiredTilt: lowerDesired,
+      baseTilt,
+      tileScale,
+    });
+    expect(lowerTilt).toBeCloseTo(lowerDesired, 3);
   });
 });

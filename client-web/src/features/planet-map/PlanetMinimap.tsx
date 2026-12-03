@@ -579,7 +579,10 @@ export function PlanetMinimap({
           role="img"
           width={devSize}
         />
-        <span aria-hidden="true" className="planet-minimap__reticle" />
+        <span
+          aria-hidden="true"
+          className={`planet-minimap__reticle${cameraLookAt ? ' planet-minimap__reticle--subtle' : ''}`}
+        />
       </div>
       <div className="planet-minimap__footer">
         <span aria-hidden="true" className={`planet-minimap__pip${liveWaves.length > 0 ? ' planet-minimap__pip--alert' : ''}`} />

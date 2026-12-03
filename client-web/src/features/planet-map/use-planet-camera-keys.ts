@@ -19,8 +19,10 @@ export interface UsePlanetCameraKeysInput {
   enabled?: boolean;
   /** 当前选中的可受理 unit_order 战斗单位数（>0 时 WASD 自动让位于 RTS 指令）。 */
   orderEligibleUnitCount: number;
-  /** 当前是否悬停或选中了建筑（Q 键为吸管时抑制 Q 偏航；Shift+Q / E / Z / C 不受影响）。 */
+  /** 当前是否悬停在建筑上（Q 键为吸管时抑制 Q 偏航；Shift+Q / E / Z / C 不受影响）。 */
   hasPipetteTarget: boolean;
+  /** 可选同步实时判定（直接读 store.hoveredTile，消除 React 渲染滞后造成的 Q 偏航泄漏）。 */
+  isPipetteTarget?: () => boolean;
   /** 推送归一化相机输入到 `PlanetThreeScene.setCameraKeyInput`。 */
   onAxisChange: (input: CameraControllerInput) => void;
   /** 失焦 / 禁用 / 卸载时彻底清空按键与惯性（`PlanetThreeScene.clearCameraKeyInputs`）。 */
@@ -67,12 +69,13 @@ export function usePlanetCameraKeys({
   enabled = true,
   orderEligibleUnitCount,
   hasPipetteTarget,
+  isPipetteTarget,
   onAxisChange,
   onClear,
 }: UsePlanetCameraKeysInput): void {
   const pressedRef = useRef<Set<string>>(new Set());
-  const ctxRef = useRef({ orderEligibleUnitCount, hasPipetteTarget });
-  ctxRef.current = { orderEligibleUnitCount, hasPipetteTarget };
+  const ctxRef = useRef({ orderEligibleUnitCount, hasPipetteTarget, isPipetteTarget });
+  ctxRef.current = { orderEligibleUnitCount, hasPipetteTarget, isPipetteTarget };
   const callbacksRef = useRef({ onAxisChange, onClear });
   callbacksRef.current = { onAxisChange, onClear };
 
@@ -95,7 +98,13 @@ export function usePlanetCameraKeys({
     }
 
     const emit = () => {
-      callbacksRef.current.onAxisChange(resolveCameraControllerInput(pressedRef.current, ctxRef.current));
+      const pipetteActive = ctxRef.current.isPipetteTarget
+        ? ctxRef.current.isPipetteTarget()
+        : ctxRef.current.hasPipetteTarget;
+      callbacksRef.current.onAxisChange(resolveCameraControllerInput(pressedRef.current, {
+        orderEligibleUnitCount: ctxRef.current.orderEligibleUnitCount,
+        hasPipetteTarget: pipetteActive,
+      }));
     };
 
     const clearAll = () => {
@@ -109,10 +118,18 @@ export function usePlanetCameraKeys({
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (isEditableTarget(event.target)) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const tracked = normalizeTrackedKey(event.key);
       if (!tracked) return;
+      // 悬停建筑上按 Q（无 Shift）由 DSP 吸管独占：绝不把 q 记入按住集合，彻底杜绝 0° 以上偏航泄漏。
+      if (tracked === 'q' && !event.shiftKey) {
+        const pipetteActive = ctxRef.current.isPipetteTarget
+          ? ctxRef.current.isPipetteTarget()
+          : ctxRef.current.hasPipetteTarget;
+        if (pipetteActive) return;
+      }
       if (tracked.startsWith('Arrow')) {
         event.preventDefault();
       }

@@ -12,6 +12,7 @@ import type { CatalogView, ItemInventory, PlanetRuntimeView } from '@shared/type
 import {
   assessBuildTiles,
   describeBuildBlock,
+  isBuildingRotatable,
   isConveyorBeltBuilding,
   shouldBlockBuildLocally,
 } from '@/features/planet-map/build-workflow';
@@ -155,8 +156,13 @@ export function BuildPlacementHint({
   useEffect(() => {
     if (!active) return undefined;
     const onMove = (event: PointerEvent) => setPointer({ x: event.clientX, y: event.clientY });
-    window.addEventListener('pointermove', onMove);
-    return () => window.removeEventListener('pointermove', onMove);
+    // 捕获阶段监听 pointermove / pointerdown：即使 3D 画布在捕获拖拽中 stopPropagation 仍实时跟手。
+    window.addEventListener('pointermove', onMove, { capture: true });
+    window.addEventListener('pointerdown', onMove, { capture: true });
+    return () => {
+      window.removeEventListener('pointermove', onMove, { capture: true });
+      window.removeEventListener('pointerdown', onMove, { capture: true });
+    };
   }, [active]);
 
   useLayoutEffect(() => {
@@ -226,9 +232,73 @@ export function BuildPlacementHint({
     );
   }
 
+  const effectiveRotation = rotationDeg ?? mode.rotation;
+  const buildingName = getBuildingDisplayName(catalog, mode.buildingType);
+  const isBelt = isConveyorBeltBuilding(mode.buildingType);
+  const isSorter = isSorterBuilding({ type: mode.buildingType });
+  const elevation = mode.elevation ?? 0;
+
+  // 活跃拖拽胶囊优先于 !tile 与 assessment.buildable 渲染：
+  // 传送带 L 拖拽、Shift 连建与分拣器 1-Gesture 连接（起点常在已占用源建筑上）必须全程可见。
+  if (isBelt && beltSegmentCount && beltSegmentCount > 0) {
+    const totalCost = beltTotalCost ?? formatScaledBuildCost(catalog, mode.buildingType, beltSegmentCount);
+    return (
+      <div
+        className="build-placement-hint build-placement-hint--belt"
+        data-testid="build-belt-hint"
+        ref={hintRef}
+        role="status"
+        style={style}
+      >
+        <span className="build-placement-hint__badge">{beltSegmentCount} 格</span>
+        {totalCost ? <span className="build-placement-hint__cost">{totalCost}</span> : null}
+        {elevation > 0 ? <span className="build-placement-hint__meta">{elevation} 层</span> : null}
+        <span className="build-placement-hint__kbd-tip">
+          Tab 切换拐角{cornerFlipHint ? `（${cornerFlipHint}）` : ''}
+        </span>
+      </div>
+    );
+  }
+
+  if (chainCount && chainCount > 1) {
+    const totalCost = beltTotalCost ?? formatScaledBuildCost(catalog, mode.buildingType, chainCount);
+    return (
+      <div
+        className="build-placement-hint build-placement-hint--chain"
+        data-testid="build-chain-hint"
+        ref={hintRef}
+        role="status"
+        style={style}
+      >
+        <span className="build-placement-hint__badge">连建 ×{chainCount}</span>
+        <span>{buildingName}</span>
+        {totalCost ? <span className="build-placement-hint__cost">{totalCost}</span> : null}
+      </div>
+    );
+  }
+
+  if (isSorter && sorterHint) {
+    const facing = ROTATION_FACING[rotationTurns(effectiveRotation)];
+    const speed = resolveSorterSpeedLabel(mode.buildingType);
+    return (
+      <div
+        className="build-placement-hint build-placement-hint--sorter"
+        data-testid="build-sorter-hint"
+        ref={hintRef}
+        role="status"
+        style={style}
+      >
+        <span>{sorterHint}</span>
+        {speed ? <span className="build-placement-hint__badge">{speed}</span> : null}
+        <span className="build-placement-hint__meta">
+          {DIRECTION_NAMES[OPPOSITE_DIRECTION[facing]]}→{DIRECTION_NAMES[facing]}
+        </span>
+      </div>
+    );
+  }
+
   if (!tile) return null;
 
-  const effectiveRotation = rotationDeg ?? mode.rotation;
   const assessment = assessBuildTiles(
     catalog,
     mode.buildingType,
@@ -238,7 +308,7 @@ export function BuildPlacementHint({
     effectiveRotation,
     inventory,
     runtime,
-    mode.elevation ?? 0,
+    elevation,
     mechaUnbound,
   );
   const describe = (value: NonNullable<typeof assessment>) => describeBuildBlock(
@@ -270,54 +340,10 @@ export function BuildPlacementHint({
       );
     }
 
-    const buildingName = getBuildingDisplayName(catalog, mode.buildingType);
-    const isBelt = isConveyorBeltBuilding(mode.buildingType);
-    const isSorter = isSorterBuilding({ type: mode.buildingType });
-    const elevation = mode.elevation ?? 0;
-
-    // 2. 传送带拖拽中：显示段数、总耗材与 Tab 切换拐角
-    if (isBelt && beltSegmentCount && beltSegmentCount > 0) {
-      const totalCost = beltTotalCost ?? formatScaledBuildCost(catalog, mode.buildingType, beltSegmentCount);
-      return (
-        <div
-          className="build-placement-hint build-placement-hint--belt"
-          data-testid="build-belt-hint"
-          ref={hintRef}
-          role="status"
-          style={style}
-        >
-          <span className="build-placement-hint__badge">{beltSegmentCount} 格</span>
-          {totalCost ? <span className="build-placement-hint__cost">{totalCost}</span> : null}
-          {elevation > 0 ? <span className="build-placement-hint__meta">{elevation} 层</span> : null}
-          <span className="build-placement-hint__kbd-tip">
-            Tab 切换拐角{cornerFlipHint ? `（${cornerFlipHint}）` : ''}
-          </span>
-        </div>
-      );
-    }
-
-    // 3. Shift 连建中：显示连建 ×N · 总耗材
-    if (chainCount && chainCount > 1) {
-      const totalCost = formatScaledBuildCost(catalog, mode.buildingType, chainCount);
-      return (
-        <div
-          className="build-placement-hint build-placement-hint--chain"
-          data-testid="build-chain-hint"
-          ref={hintRef}
-          role="status"
-          style={style}
-        >
-          <span className="build-placement-hint__badge">连建 ×{chainCount}</span>
-          <span>{buildingName}</span>
-          {totalCost ? <span className="build-placement-hint__cost">{totalCost}</span> : null}
-        </div>
-      );
-    }
-
-    // 4. 分拣器：显示拖拽连接与速度档位
+    // 2. 分拣器静置悬停：显示拖拽连接与速度档位
     if (isSorter) {
       const facing = ROTATION_FACING[rotationTurns(effectiveRotation)];
-      const speed = sorterHint ?? resolveSorterSpeedLabel(mode.buildingType);
+      const speed = resolveSorterSpeedLabel(mode.buildingType);
       return (
         <div
           className="build-placement-hint build-placement-hint--sorter"
@@ -335,7 +361,9 @@ export function BuildPlacementHint({
       );
     }
 
-    // 5. 普通合法落点：轻量光标操作胶囊（不用 role="status"，避免每格移动刷屏无障碍实时区）
+    // 3. 普通合法落点：轻量光标操作胶囊（非方向建筑不误报 R 旋转）
+    const entry = getBuildingCatalogEntry(catalog, mode.buildingType);
+    const rotatable = isBuildingRotatable(entry, mode.buildingType);
     const unitCost = formatScaledBuildCost(catalog, mode.buildingType, 1);
     return (
       <div
@@ -349,7 +377,9 @@ export function BuildPlacementHint({
         <span className="build-placement-hint__meta">
           {isBelt
             ? `拖拽铺带 · Tab 切换拐角${elevation > 0 ? ` · ${elevation} 层` : ''}`
-            : 'R 旋转 · Shift 连建'}
+            : rotatable
+              ? 'R 旋转 · Shift 连建'
+              : 'Shift 连建'}
         </span>
         {unitCost ? (
           <>

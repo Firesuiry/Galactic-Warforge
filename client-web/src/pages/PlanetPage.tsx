@@ -635,6 +635,12 @@ export function PlanetPage() {
     }
   }, [interactions]);
 
+  /** 键盘 Q 吸管：仅针对当前悬停建筑生效，避免选中建筑查看详情后劫持空地 Q 旋转镜头。 */
+  const handleKeyboardPipette = useCallback(() => {
+    const hovered = usePlanetViewStore.getState().hoveredTile;
+    if (hovered) interactions.pipetteAtTile?.(hovered);
+  }, [interactions]);
+
   const handleToggleOrbitGround = useCallback(() => {
     sceneHandleRef.current?.toggleOrbitGroundSmooth();
   }, []);
@@ -661,7 +667,7 @@ export function PlanetPage() {
     onFocusTile: handleFocusTileSmooth,
     onToggleOrbitGround: handleToggleOrbitGround,
     onToggleSystemView: handleToggleSystemView,
-    onPipette: handlePipetteTrigger,
+    onPipette: handleKeyboardPipette,
     drawerOpen,
     onCloseDrawer: () => toggleDrawer(false),
   });

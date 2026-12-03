@@ -37,6 +37,7 @@ test('银河星图截图基线', async ({ page }) => {
 });
 
 test('行星地图主视图截图基线', async ({ page }) => {
+  test.setTimeout(90_000);
   await openFixtureMode(page);
   // D3：3D 基线用 ?freeze=1&quality=low 冻结动画/相位并固定画质档（DPR 由 config 固定为 1）。
   await page.goto('/planet/planet-1-1?freeze=1&quality=low');

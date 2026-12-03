@@ -252,10 +252,13 @@ describe('BuildPlacementHint 采集建筑「将开采哪一种矿」（第 16 �
 describe('BuildPlacementHint DSP 光标胶囊升级（边缘钳制 / 矿脉计数 / 传送带 / 连建 / 分拣器 / 拆除）', () => {
   const dspCatalog = {
     buildings: [
-      { id: 'wind_turbine', name: '风力涡轮机', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 6 }] } },
-      { id: 'mining_machine', name: '采矿机', buildable: true, requires_resource_node: true, coverage_radius: 1, footprint: { width: 3, height: 3 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 4 }] } },
-      { id: 'conveyor_belt_mk1', name: '传送带 Mk.I', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 2 }] } },
-      { id: 'sorter_mk1', name: '分拣器 Mk.I', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 1 }] } },
+      { id: 'wind_turbine', name: '风力涡轮机', category: 'power', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 6 }] } },
+      { id: 'tesla_tower', name: '电力感应塔', category: 'power_grid', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 2 }] } },
+      { id: 'matrix_lab', name: '矩阵研究站', category: 'research', buildable: true, footprint: { width: 3, height: 3 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 8 }] } },
+      { id: 'assembling_machine_mk1', name: '制造台 Mk.I', category: 'production', buildable: true, footprint: { width: 3, height: 3 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 4 }] } },
+      { id: 'mining_machine', name: '采矿机', category: 'collect', buildable: true, requires_resource_node: true, coverage_radius: 1, footprint: { width: 3, height: 3 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 4 }] } },
+      { id: 'conveyor_belt_mk1', name: '传送带 Mk.I', category: 'transport', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 2 }] } },
+      { id: 'sorter_mk1', name: '分拣器 Mk.I', category: 'transport', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 1 }] } },
     ],
     items: [
       { id: 'iron_ingot', name: '铁块' },
@@ -344,9 +347,9 @@ describe('BuildPlacementHint DSP 光标胶囊升级（边缘钳制 / 矿脉计�
     expect(hint).toHaveTextContent('拆除：风力涡轮机 · 点击或框选批量拆除');
   });
 
-  it('普通合法建筑展示简洁光标操作胶囊并在贴近右/下视口边缘时自动翻转钳制', () => {
+  it('非方向建筑（风力涡轮机/电塔/研究站）省略「R 旋转」，方向建筑显示「R 旋转 · Shift 连建」且贴边钳制', () => {
     usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'wind_turbine', direction: 'auto' });
-    render(<BuildPlacementHint catalog={dspCatalog} planet={makePlanet()} playerId="p1" />);
+    const { rerender } = render(<BuildPlacementHint catalog={dspCatalog} planet={makePlanet()} playerId="p1" />);
     act(() => {
       usePlanetViewStore.getState().setHoveredTile({ x: 5, y: 6 });
       window.dispatchEvent(new MouseEvent('pointermove', {
@@ -358,11 +361,92 @@ describe('BuildPlacementHint DSP 光标胶囊升级（边缘钳制 / 矿脉计�
 
     const pill = screen.getByTestId('build-cursor-pill');
     expect(pill).toHaveTextContent('风力涡轮机');
-    expect(pill).toHaveTextContent('R 旋转 · Shift 连建');
+    expect(pill).toHaveTextContent('Shift 连建');
+    expect(pill).not.toHaveTextContent('R 旋转');
     expect(pill).toHaveTextContent('铁块 ×6');
     const left = parseInt(pill.style.left, 10);
     const top = parseInt(pill.style.top, 10);
     expect(left).toBeLessThan(window.innerWidth - 10);
     expect(top).toBeLessThan(window.innerHeight - 10);
+
+    // 电力感应塔 / 矩阵研究站同样省略 R 旋转
+    act(() => {
+      usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'tesla_tower', direction: 'auto' });
+    });
+    rerender(<BuildPlacementHint catalog={dspCatalog} planet={makePlanet()} playerId="p1" />);
+    expect(screen.getByTestId('build-cursor-pill')).not.toHaveTextContent('R 旋转');
+
+    act(() => {
+      usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'matrix_lab', direction: 'auto' });
+    });
+    rerender(<BuildPlacementHint catalog={dspCatalog} planet={makePlanet()} playerId="p1" />);
+    expect(screen.getByTestId('build-cursor-pill')).not.toHaveTextContent('R 旋转');
+
+    // 制造台属于有物流方向的建筑，显示 R 旋转 · Shift 连建
+    act(() => {
+      usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'assembling_machine_mk1', direction: 'auto' });
+    });
+    rerender(<BuildPlacementHint catalog={dspCatalog} planet={makePlanet()} playerId="p1" />);
+    expect(screen.getByTestId('build-cursor-pill')).toHaveTextContent('R 旋转 · Shift 连建');
+  });
+
+  it('活跃拖拽胶囊（传送带 / Shift 连建 / 分拣器一拖连接）在 hoveredTile=null 或起点被占用时仍全程可见', () => {
+    const occupiedPlanet = makePlanet();
+    occupiedPlanet.buildings = {
+      'b-depot': {
+        id: 'b-depot',
+        type: 'depot_mk1',
+        owner_id: 'p1',
+        position: { x: 5, y: 6, z: 0 },
+        hp: 100,
+        max_hp: 100,
+        runtime: { params: { footprint: { width: 1, height: 1 } } },
+      } as never,
+    };
+
+    // 1. 分拣器起点落在已占用建筑上（assessment.buildable === false）：仍显示 build-sorter-hint
+    usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'sorter_mk1', direction: 'auto', rotation: 270 });
+    const { rerender } = render(
+      <BuildPlacementHint
+        catalog={dspCatalog}
+        planet={occupiedPlanet}
+        playerId="p1"
+        sorterHint="小型储物仓 → 传送带（1 格）"
+      />,
+    );
+    pointAt({ x: 5, y: 6 });
+    const sorterHint = screen.getByTestId('build-sorter-hint');
+    expect(sorterHint).toHaveTextContent('小型储物仓 → 传送带（1 格）');
+
+    // 2. 传送带拖拽中 hoveredTile 为 null 时：仍显示 build-belt-hint（捕获阶段跟踪 pointermove）
+    act(() => {
+      usePlanetViewStore.getState().setHoveredTile(null);
+      usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'conveyor_belt_mk1', direction: 'east' });
+    });
+    rerender(
+      <BuildPlacementHint
+        beltSegmentCount={6}
+        catalog={dspCatalog}
+        cornerFlipHint="先竖后横"
+        planet={occupiedPlanet}
+        playerId="p1"
+      />,
+    );
+    expect(screen.getByTestId('build-belt-hint')).toHaveTextContent('6 格');
+    expect(screen.getByTestId('build-belt-hint')).toHaveTextContent('先竖后横');
+
+    // 3. Shift 连建中 hoveredTile 为 null 或被占用：仍显示 build-chain-hint
+    act(() => {
+      usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'wind_turbine', direction: 'auto' });
+    });
+    rerender(
+      <BuildPlacementHint
+        catalog={dspCatalog}
+        chainCount={4}
+        planet={occupiedPlanet}
+        playerId="p1"
+      />,
+    );
+    expect(screen.getByTestId('build-chain-hint')).toHaveTextContent('连建 ×4');
   });
 });

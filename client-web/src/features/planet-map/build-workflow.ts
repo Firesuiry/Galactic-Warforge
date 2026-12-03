@@ -776,6 +776,89 @@ export function nextBeltDirection(current: Direction): Direction {
   return BELT_DIRECTION_CYCLE[(index + 1) % BELT_DIRECTION_CYCLE.length];
 }
 
+export function prevBeltDirection(current: Direction): Direction {
+  const index = BELT_DIRECTION_CYCLE.indexOf(current);
+  const safeIndex = index < 0 ? 0 : index;
+  return BELT_DIRECTION_CYCLE[(safeIndex - 1 + BELT_DIRECTION_CYCLE.length) % BELT_DIRECTION_CYCLE.length];
+}
+
+/** 无物流进出方向端口的辐射/基础设施/科研类建筑（不在提示行与光标胶囊中误报「R 旋转 / 物流方向」）。 */
+export const NON_DIRECTIONAL_BUILDING_IDS = new Set([
+  'wind_turbine',
+  'solar_panel',
+  'thermal_power_plant',
+  'geothermal_power_station',
+  'mini_fusion_power_plant',
+  'energy_exchanger',
+  'accumulator',
+  'accumulator_full',
+  'ray_receiver',
+  'artificial_star',
+  'tesla_tower',
+  'wireless_power_tower',
+  'satellite_substation',
+  'matrix_lab',
+  'planetary_shield_generator',
+  'signal_tower',
+  'jammer_tower',
+  'em_rail_ejector',
+  'vertical_launching_silo',
+  'foundation',
+  'gauss_turret',
+  'missile_turret',
+  'implosion_cannon',
+  'laser_turret',
+  'plasma_turret',
+  'sr_plasma_turret',
+  'anti_air_turret',
+  'artillery_turret',
+  'battlefield_analysis_base',
+  'supply_station',
+]);
+
+/** 判断建筑是否具有物流端口 / 进出料方向（风机、电塔、研究站、炮塔等非方向建筑返回 false）。 */
+export function hasDirectionalLogistics(
+  entry: Pick<BuildingCatalogEntry, 'id' | 'category' | 'requires_resource_node'> | undefined,
+  buildingType: string,
+): boolean {
+  if (!buildingType || NON_DIRECTIONAL_BUILDING_IDS.has(buildingType)) {
+    return false;
+  }
+  if (isConveyorBeltBuilding(buildingType) || buildingType.startsWith('sorter_') || buildingType === 'pile_sorter') {
+    return true;
+  }
+  if (entry?.requires_resource_node) {
+    return true;
+  }
+  const cat = entry?.category ?? '';
+  if (
+    cat === 'transport'
+    || cat === 'logistics'
+    || cat === 'collect'
+    || cat === 'production'
+    || cat === 'refining'
+    || cat === 'chemical'
+    || cat === 'storage'
+    || cat === 'logistics_hub'
+  ) {
+    return true;
+  }
+  return /belt|sorter|splitter|piler|monitor|coater|miner|mining|smelter|assembler|assembling|refinery|chemical|fractionator|collider|depot|tank|station/.test(
+    buildingType,
+  );
+}
+
+/** 判断建筑放置时是否需要/支持 R 旋转（有物流方向端口，或矩形非正方形占地）。 */
+export function isBuildingRotatable(
+  entry: Pick<BuildingCatalogEntry, 'id' | 'category' | 'requires_resource_node' | 'footprint'> | undefined,
+  buildingType: string,
+): boolean {
+  if (hasDirectionalLogistics(entry, buildingType)) {
+    return true;
+  }
+  return Boolean(entry?.footprint && entry.footprint.width !== entry.footprint.height);
+}
+
 /**
  * 建筑可携配方列表（建造时选定，写入 interactionMode.recipeId 随 build 命令下发）。
  * 配方归属由 recipe.building_types 声明（与服务端校验一致）；

@@ -3,9 +3,9 @@ import { Bug, Crosshair, Globe2, House, Layers, Minus, Plus, Settings2 } from 'l
 import { useShallow } from 'zustand/react/shallow';
 import type { AlertEntry, CatalogView, ItemInventory, CombatSquad, FogMapView, PlanetNetworksView, PlanetOverviewView, PlanetRuntimeView, PlanetSceneView, WarTheaterView } from '@shared/types';
 import type { PlanetMapCapture, PlanetThreeViewportSnapshot } from './planet-map-capture';
-import { getFogState, getBuildingCatalogEntry, getBuildingFootprint, isTileUncharted, resolveHomeTile, resolveSelectionAtTile, tileContainsBuilding, toTilePoint, type PlanetRenderView, type TilePoint } from './model';
+import { getFogState, getBuildingCatalogEntry, getBuildingDisplayName, getBuildingFootprint, isTileUncharted, resolveHomeTile, resolveSelectionAtTile, tileContainsBuilding, toTilePoint, type PlanetRenderView, type TilePoint } from './model';
 import { assignBeltElevations, evaluateBeltPath, isCardinalDirection, planBeltLPath, resolveBeltStartElevation, type BeltElevationPlacement } from './belt-stroke';
-import { DEFAULT_BELT_DIRECTION, isConveyorBeltBuilding, nextBeltDirection } from './build-workflow';
+import { DEFAULT_BELT_DIRECTION, isConveyorBeltBuilding, nextBeltDirection, prevBeltDirection } from './build-workflow';
 import { planChainBuild, type ChainBuildPlan } from './chain-build';
 import { ROTATION_FACING, rotationTurns } from './logistics-direction';
 import { isOptimisticallyDemolished, useOptimisticActionsStore } from './optimistic-actions';
@@ -328,16 +328,24 @@ export function PlanetMapThree(props: Props) {
     [props.planet, selectedUnits, session.playerId],
   );
   const hasPipetteTarget = useMemo(() => {
-    if (selected?.kind === 'building') return true;
     if (!hoveredTile) return false;
     const faceSize = props.planet.surface?.face_size ?? props.planet.map_width / 3;
     return Object.values(props.planet.buildings ?? {}).some((b) => tileContainsBuilding(b, hoveredTile.x, hoveredTile.y, faceSize));
-  }, [hoveredTile, props.planet, selected]);
+  }, [hoveredTile, props.planet]);
+
+  const isPipetteTargetLive = useCallback(() => {
+    const hovered = usePlanetViewStore.getState().hoveredTile;
+    if (!hovered) return false;
+    const planet = latest.current.planet;
+    const faceSize = planet.surface?.face_size ?? planet.map_width / 3;
+    return Object.values(planet.buildings ?? {}).some((b) => tileContainsBuilding(b, hovered.x, hovered.y, faceSize));
+  }, []);
 
   usePlanetCameraKeys({
     enabled: ready,
     orderEligibleUnitCount: orderEligibleCount,
     hasPipetteTarget,
+    isPipetteTarget: isPipetteTargetLive,
     onAxisChange: useCallback((input) => {
       scene.current?.setCameraKeyInput?.(input);
     }, []),
@@ -347,6 +355,7 @@ export function PlanetMapThree(props: Props) {
   });
 
   const root = useRef<HTMLDivElement>(null);
+  const lastRightDragCancelAt = useRef(-Infinity);
   const viewportReader = useRef<(() => PlanetThreeViewportSnapshot) | null>(null);
 
   function capturePointer(element: Element, pointerId: number) {
@@ -434,6 +443,45 @@ export function PlanetMapThree(props: Props) {
     }
     return hadAny;
   }, [cancelBeltDrag, cancelChainDrag, cancelDemolishDrag, cancelSorterDrag, cancelZoneDrag]);
+
+  /** 干净右键单击或合成 contextmenu 共用的情境动作：依次取消拖拽 → 退出非勘查模式 → 下达 RTS 情境指令。 */
+  const handleContextAction = useCallback((tile: TilePoint | null) => {
+    if (cancelAllDrags()) return;
+    const store = usePlanetViewStore.getState();
+    if (store.interactionMode.kind !== 'inspect') {
+      store.exitInteractionMode();
+      return;
+    }
+    if (tile) latest.current.onContextTile?.(tile);
+  }, [cancelAllDrags]);
+  const handleContextActionRef = useRef(handleContextAction);
+  handleContextActionRef.current = handleContextAction;
+
+  // 原生非 passive 捕获阶段滚轮监听：Alt+滚轮旋转建造朝向且不缩放镜头，避免 React 被动监听 console.error。
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return undefined;
+    const onAltWheel = (event: WheelEvent) => {
+      if (!event.altKey) return;
+      const store = usePlanetViewStore.getState();
+      const mode = store.interactionMode;
+      if (mode.kind !== 'build') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (isConveyorBeltBuilding(mode.buildingType)) {
+        store.setInteractionMode({
+          ...mode,
+          direction: event.deltaY < 0 ? nextBeltDirection(mode.direction) : prevBeltDirection(mode.direction),
+        });
+      } else {
+        const delta = event.deltaY < 0 ? 90 : 270;
+        store.setInteractionMode({ ...mode, rotation: (((mode.rotation ?? 0) + delta) % 360) as 0 | 90 | 180 | 270 });
+      }
+      sfx.buildRotate();
+    };
+    el.addEventListener('wheel', onAltWheel, { passive: false, capture: true });
+    return () => el.removeEventListener('wheel', onAltWheel, { capture: true });
+  }, []);
 
   useEffect(() => {
     const cancelInteraction = (event: KeyboardEvent) => {
@@ -603,6 +651,9 @@ export function PlanetMapThree(props: Props) {
     });
     renderer.setOnMiddleClick?.((tile, buildingId) => {
       latest.current.onPipette?.(tile, buildingId);
+    });
+    renderer.setOnContextClick?.((tile) => {
+      handleContextActionRef.current(tile);
     });
     if (latest.current.sceneHandleRef) {
       latest.current.sceneHandleRef.current = {
@@ -781,10 +832,21 @@ export function PlanetMapThree(props: Props) {
   }
 
   function handleMarqueeDown(event: React.PointerEvent<HTMLDivElement>) {
+    // 拖拽进行中按右键：直接取消当前拖拽预览，不启动相机旋转也不退出建造模式。
+    if (event.button === 2 && cancelAllDrags()) {
+      lastRightDragCancelAt.current = performance.now();
+      event.stopPropagation();
+      event.preventDefault();
+      return;
+    }
+    // 导航栏/按钮/HUD 浮层点击绝不误触发任何表面拖拽（传送带/分拣器/连建/拆除/战区/框选）。
+    if (!isSurfaceTarget(event.target)) return;
+
     // 1. 传送带正交 L 形拖拽（左键）
     if (event.button === 0 && interactionMode.kind === 'build' && isConveyorBeltBuilding(interactionMode.buildingType)) {
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
       if (tile) {
+        usePlanetViewStore.getState().setHoveredTile(tile);
         const startElevation = resolveBeltStartElevation(
           tile,
           interactionMode.elevation ?? 0,
@@ -810,7 +872,19 @@ export function PlanetMapThree(props: Props) {
     if (event.button === 0 && interactionMode.kind === 'build' && isSorterType(interactionMode.buildingType)) {
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
       if (tile) {
+        usePlanetViewStore.getState().setHoveredTile(tile);
         sorterDrag.current = { startTile: tile, endTile: tile, moved: false, solution: null };
+        const current = latest.current;
+        const faceSize = current.planet.surface?.face_size ?? current.planet.map_width / 3;
+        const sourceBuilding = Object.values(current.planet.buildings ?? {}).find((b) =>
+          tileContainsBuilding(b, tile.x, tile.y, faceSize),
+        );
+        const sourceLabel = sourceBuilding
+          ? getBuildingDisplayName(current.catalog, sourceBuilding.type)
+          : undefined;
+        current.onDragHintChange?.({
+          sorterHint: sourceLabel ? `${sourceLabel} → 拖向相邻目标连接` : '拖向相邻建筑或传送带连接',
+        });
         capturePointer(event.currentTarget, event.pointerId);
         event.stopPropagation(); event.preventDefault();
       }
@@ -821,6 +895,7 @@ export function PlanetMapThree(props: Props) {
     if (event.button === 0 && event.shiftKey && interactionMode.kind === 'build') {
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
       if (tile) {
+        usePlanetViewStore.getState().setHoveredTile(tile);
         const current = latest.current;
         const plan = planChainBuild({
           anchorTile: tile,
@@ -877,6 +952,7 @@ export function PlanetMapThree(props: Props) {
       event.stopPropagation();
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
       if (tile) {
+        usePlanetViewStore.getState().setHoveredTile(tile);
         const drag = beltDrag.current;
         if (tile.x !== drag.endTile.x || tile.y !== drag.endTile.y) {
           drag.hasMoved = true;
@@ -891,6 +967,9 @@ export function PlanetMapThree(props: Props) {
       event.stopPropagation();
       const drag = sorterDrag.current;
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
+      if (tile) {
+        usePlanetViewStore.getState().setHoveredTile(tile);
+      }
       if (tile && (tile.x !== drag.endTile.x || tile.y !== drag.endTile.y)) {
         drag.endTile = tile;
         drag.moved = true;
@@ -929,6 +1008,9 @@ export function PlanetMapThree(props: Props) {
       event.stopPropagation();
       const drag = chainDrag.current;
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
+      if (tile) {
+        usePlanetViewStore.getState().setHoveredTile(tile);
+      }
       if (tile && (tile.x !== drag.endTile.x || tile.y !== drag.endTile.y)) {
         const current = latest.current;
         const mode = usePlanetViewStore.getState().interactionMode;
@@ -1344,34 +1426,13 @@ export function PlanetMapThree(props: Props) {
             : '指令';
 
   return <div className="planet-three" ref={root}
-    onWheelCapture={event => {
-      // Alt+滚轮：建造模式下快速旋转朝向 + 清脆咔哒音效（不缩放镜头）。
-      if (event.altKey && interactionMode.kind === 'build') {
-        event.preventDefault();
-        event.stopPropagation();
-        const store = usePlanetViewStore.getState();
-        const mode = store.interactionMode;
-        if (mode.kind === 'build') {
-          if (isConveyorBeltBuilding(mode.buildingType)) {
-            store.setInteractionMode({ ...mode, direction: nextBeltDirection(mode.direction) });
-          } else {
-            const delta = event.deltaY < 0 ? 90 : 270;
-            store.setInteractionMode({ ...mode, rotation: (((mode.rotation ?? 0) + delta) % 360) as 0 | 90 | 180 | 270 });
-          }
-          sfx.buildRotate();
-        }
-      }
-    }}
     onPointerDownCapture={event => {
-      if ((interactionMode.kind === 'theater_zone' || interactionMode.kind === 'demolish') && !isSurfaceTarget(event.target)) return;
       handleMarqueeDown(event);
     }}
     onPointerMoveCapture={event => {
-      if ((interactionMode.kind === 'theater_zone' || interactionMode.kind === 'demolish') && !isSurfaceTarget(event.target)) return;
       handleMarqueeMove(event);
     }}
     onPointerUpCapture={event => {
-      if ((interactionMode.kind === 'theater_zone' || interactionMode.kind === 'demolish') && !isSurfaceTarget(event.target)) return;
       handleMarqueeUp(event);
     }}
     onPointerCancelCapture={() => { cancelAllDrags(); }}
@@ -1396,15 +1457,12 @@ export function PlanetMapThree(props: Props) {
     }}
     onContextMenu={event => {
       event.preventDefault();
-      // 拖拽中按右键 = 取消当前拖拽预览，不进入情境指令。
-      if (cancelAllDrags()) return;
-      const store = usePlanetViewStore.getState();
-      if (store.interactionMode.kind !== 'inspect') {
-        store.exitInteractionMode();
-        return;
-      }
-      const tile = scene.current?.pickAt(event.clientX, event.clientY);
-      if (tile) latest.current.onContextTile?.(tile);
+      // 真实右键按下/轨道拖拽/干净单击均由 PointerPress.onRelease → onContextClick 处理；
+      // 避免 Linux/macOS mousedown 派发 contextmenu 误退出建造模式，以及 Windows mouseup 重复派发。
+      if (scene.current?.isRightPointerContextSuppressed?.()) return;
+      if (performance.now() - lastRightDragCancelAt.current <= 400) return;
+      // 仅对无 RMB pointerdown 的合成/键盘 contextmenu 事件走回退分支（兼容 Playwright/RTL 合成测试）。
+      handleContextAction(scene.current?.pickAt(event.clientX, event.clientY) ?? null);
     }}>
     <div
       ref={host}

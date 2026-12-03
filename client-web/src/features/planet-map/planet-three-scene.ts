@@ -20,12 +20,15 @@ import {
   computeBlendedLookTarget,
   computeOrbitBlend,
   computeWheelZoomFactor,
+  EASING,
   MAX_CAMERA_TILT,
+  MOTION,
   type MotionOutput,
 } from './three/camera-motion';
 import {
   computeCursorAnchoredZoomDelta,
   computeSurfaceArcballDragDelta,
+  resolveAnchoredZoomTilt,
   SphereCameraController,
   type CameraControllerInput,
   type CameraControllerStepOutput,
@@ -275,6 +278,8 @@ export class PlanetThreeScene {
   private onTiltChangeCb: ((baseTilt: number) => void) | null = null;
   private onDragStateChangeCb: ((dragging: boolean) => void) | null = null;
   private onMiddleClickCb: ((tile: TilePoint, buildingId?: string) => void) | null = null;
+  private onContextClickCb: ((tile: TilePoint | null) => void) | null = null;
+  private lastRightPointerUpAt = -Infinity;
   private pointerDragging = false;
   private lastCameraEmitAt = 0;
   private lastCameraEmitSig = '';
@@ -693,10 +698,17 @@ export class PlanetThreeScene {
         this.pointerDragging = false;
         this.onDragStateChangeCb?.(false);
       }
-      // RMB / MMB 轨道拖拽结束；中键干净单击走吸管回调；右键干净单击交给原生 contextmenu。
+      // RMB / MMB 轨道拖拽结束；中键干净单击走吸管回调；右键干净单击直派 onContextClickCb
+      //（避免 Linux/macOS 在 mousedown 即派发的原生 contextmenu 误取消建造模式或重复触发指令）。
       if (button === 1 || button === 2) {
         this.cameraController.endOrbitDrag(this.frozen || this.reducedMotion.matches);
-        if (button === 1 && tap) {
+        if (button === 2) {
+          this.lastRightPointerUpAt = performance.now();
+          if (tap) {
+            const target = this.pickTargetAtCoords(event.clientX, event.clientY);
+            this.onContextClickCb?.(target ? target.tile : null);
+          }
+        } else if (button === 1 && tap) {
           const target = this.pickTargetAtCoords(event.clientX, event.clientY);
           if (target) this.onMiddleClickCb?.(target.tile, target.buildingId);
         }
@@ -2511,6 +2523,14 @@ export class PlanetThreeScene {
   setOnMiddleClick(cb: ((tile: TilePoint, buildingId?: string) => void) | null) {
     this.onMiddleClickCb = cb;
   }
+  setOnContextClick(cb: ((tile: TilePoint | null) => void) | null) {
+    this.onContextClickCb = cb;
+  }
+  /** 当前是否处于真实右键手势中或刚结束右键手势（供组件 onContextMenu 区分原生右键与合成/键盘 contextmenu）。 */
+  isRightPointerContextSuppressed(now = performance.now()): boolean {
+    if (this.press.press?.button === 2) return true;
+    return now - this.lastRightPointerUpAt <= 400;
+  }
   projectTileToScreen(tile: TilePoint) {
     return this.project(tile);
   }
@@ -2697,7 +2717,7 @@ export class PlanetThreeScene {
     if (out.groundView !== undefined) this.groundView = out.groundView;
     if (out.quaternion !== undefined) this.world.quaternion.copy(out.quaternion);
     if (out.quaternionDelta !== undefined) this.world.quaternion.premultiply(out.quaternionDelta);
-    if (fromPose && this.wheelAnchorNdc && out.altitude !== undefined) {
+    if (fromPose && this.wheelAnchorNdc && (out.altitude !== undefined || out.tilt !== undefined)) {
       const toPose = this.currentCameraPose(this.altitude, this.tilt);
       const anchorDelta = computeCursorAnchoredZoomDelta(this.wheelAnchorNdc.x, this.wheelAnchorNdc.y, fromPose, toPose);
       if (anchorDelta) this.world.quaternion.premultiply(anchorDelta);
@@ -2821,6 +2841,7 @@ export class PlanetThreeScene {
       // 右键（R20-A 测试接口 `__planetThree.clickTile(tile, 2)`）：在画布上合成一次
       // contextmenu，走**真实右键同一条路径**（组件的 onContextMenu → pickAt → onContextTile：
       // 情境指令/退出模式）。合成事件冒泡到画布父节点，React 的 onContextMenu 照常收到。
+      this.lastRightPointerUpAt = -Infinity;
       const projectedPoint = this.project(rounded);
       const canvas = this.renderer.domElement;
       const rect = canvas.getBoundingClientRect();
@@ -2998,7 +3019,18 @@ export class PlanetThreeScene {
       const fromPose = this.currentCameraPose();
       const factor = computeWheelZoomFactor(event.deltaY, this.altitude, minAltitude, 430);
       const target = THREE.MathUtils.clamp(this.altitude / factor, minAltitude, 430);
-      const toTilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
+      const rawTilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
+      const toTilt = hasRect
+        ? resolveAnchoredZoomTilt({
+          ndcX,
+          ndcY,
+          fromPose,
+          targetAltitude: target,
+          desiredTilt: rawTilt,
+          baseTilt: this.baseTilt,
+          tileScale: this.tileScale(),
+        })
+        : rawTilt;
       const toPose = this.currentCameraPose(target, toTilt);
       if (hasRect) {
         const anchorDelta = computeCursorAnchoredZoomDelta(ndcX, ndcY, fromPose, toPose);
@@ -3010,9 +3042,23 @@ export class PlanetThreeScene {
     }
     const now = performance.now();
     this.wheelAnchorNdc = hasRect ? { x: ndcX, y: ndcY } : null;
+    const fromPose = this.currentCameraPose();
     const target = this.motion.retargetWheelAltitude(this.altitude, event.deltaY, minAltitude, 430, now);
-    const toTilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
-    if (Math.abs(toTilt - this.tilt) > 1e-4) this.motion.tweenTilt(this.tilt, toTilt, now);
+    const rawTilt = cinematicTiltForAltitude(target, this.baseTilt, this.tileScale());
+    const toTilt = hasRect
+      ? resolveAnchoredZoomTilt({
+        ndcX,
+        ndcY,
+        fromPose,
+        targetAltitude: target,
+        desiredTilt: rawTilt,
+        baseTilt: this.baseTilt,
+        tileScale: this.tileScale(),
+      })
+      : rawTilt;
+    if (Math.abs(toTilt - this.tilt) > 1e-4) {
+      this.motion.tweenTilt(this.tilt, toTilt, now, MOTION.wheel, EASING.outQuart);
+    }
   };
   private animate = (time: number) => {
     if (this.destroyed) return;

@@ -425,7 +425,7 @@ export const HOTKEY_LEGEND_GROUPS: readonly HotkeyLegendGroup[] = [
       { keys: ['R'], label: '顺时针旋转 90°' },
       { keys: ['Shift', 'R'], label: '逆时针旋转 90°' },
       { keys: ['Shift', '左键拖拽'], label: '直线智能连建', note: '自动按占地或电网连距排布' },
-      { keys: ['Q'], label: '吸管吸取建筑、朝向与配方', note: '悬停或选中建筑时触发' },
+      { keys: ['Q'], label: '吸管吸取建筑、朝向与配方', note: '悬停建筑时触发' },
       { keys: ['X'], label: '切换拆除模式', note: '点击或框选批量拆除' },
       { keys: ['Delete'], label: '拆除当前选中或进入拆除模式', note: 'Backspace 同效' },
     ],

@@ -972,6 +972,10 @@
   opacity:.65;
 }
 
+.planet-minimap__reticle--subtle {
+  opacity:.14;
+}
+
 .planet-minimap__canvas {
   display:block;
   /* §3.2：小地图约 180px（与 minimap-geometry.ts 的 MINI_CSS 必须一致，

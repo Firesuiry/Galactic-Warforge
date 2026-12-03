@@ -287,8 +287,24 @@ describe('usePlanetRtsHotkeys DSP + AAA 统一快捷键集成', () => {
     expect(onToggleOrbitGround).toHaveBeenCalledTimes(1);
     expect(onToggleSystemView).toHaveBeenCalledTimes(1);
 
-    // 选中建筑时 Q 触发吸管
+    // 仅选中建筑而光标悬停空地时，Q 不劫持为吸管（交由相机左偏航）；只有光标悬停建筑时 Q 触发吸管
+    planet.buildings = {
+      'b-1': {
+        id: 'b-1',
+        type: 'wind_turbine',
+        owner_id: 'p1',
+        position: { x: 2, y: 2, z: 0 },
+        hp: 100,
+        max_hp: 100,
+        runtime: { params: { footprint: { width: 1, height: 1 } } },
+      } as never,
+    };
     usePlanetViewStore.getState().setSelected({ kind: 'building', id: 'b-1', position: { x: 2, y: 2, z: 0 } });
+    usePlanetViewStore.getState().setHoveredTile({ x: 8, y: 8 });
+    keydown('q');
+    expect(onPipette).not.toHaveBeenCalled();
+
+    usePlanetViewStore.getState().setHoveredTile({ x: 2, y: 2 });
     keydown('q');
     expect(onPipette).toHaveBeenCalledTimes(1);
   });

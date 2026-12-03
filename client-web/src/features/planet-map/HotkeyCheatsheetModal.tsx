@@ -45,7 +45,7 @@ export const DEFAULT_HOTKEY_GROUPS: readonly HotkeyLegendGroup[] = [
     items: [
       { keys: ['F1–F8'], label: '切换建造分类页签（Alt+1–9 通用）' },
       { keys: ['1–9'], label: '直接选取当前分类第 1–9 号建筑' },
-      { keys: ['R', 'Shift+R'], label: '旋转朝向 / 一键复位朝向' },
+      { keys: ['R', 'Shift+R'], label: '顺时针 / 逆时针旋转 90°' },
       { keys: ['Shift+拖拽'], label: '直线连续建造（自动间距）' },
       { keys: ['Q', '中键'], label: '吸管吸取（复制建筑 + 朝向 + 配方）' },
       { keys: ['X', 'Delete'], label: '切换拆除模式 / 拆除选中建筑' },

@@ -126,4 +126,37 @@ describe('usePlanetCameraKeys（持续键盘相机控制 Hook）', () => {
     rerender({ count: 3 });
     expect(onAxisChange).toHaveBeenLastCalledWith({ panX: 0, panY: 0, yaw: 0, fast: false });
   });
+
+  it('悬停建筑上按 Q（吸管）零偏航泄漏：即使随后悬停离开也不触发 yaw，Shift+Q 仍可偏航', () => {
+    let hoveringBuilding = true;
+    const onAxisChange = vi.fn();
+    const { rerender } = renderHook(
+      ({ hasPipetteTarget }: { hasPipetteTarget: boolean }) => usePlanetCameraKeys({
+        enabled: true,
+        orderEligibleUnitCount: 0,
+        hasPipetteTarget,
+        isPipetteTarget: () => hoveringBuilding,
+        onAxisChange,
+      }),
+      { initialProps: { hasPipetteTarget: true } },
+    );
+
+    // 悬停建筑时按 Q：不得入队也不得触发任何 yaw（0.00° 泄漏）
+    dispatchKey('keydown', 'q');
+    expect(onAxisChange).not.toHaveBeenCalled();
+
+    // 吸管进入建造模式或鼠标移离建筑后：因为 q 未入队，rerender 也不会漏出偏航
+    hoveringBuilding = false;
+    rerender({ hasPipetteTarget: false });
+    expect(onAxisChange).not.toHaveBeenCalled();
+    dispatchKey('keyup', 'q');
+    expect(onAxisChange).not.toHaveBeenCalled();
+
+    // 悬停建筑时按 Shift+Q：仍显式触发加速偏航
+    hoveringBuilding = true;
+    rerender({ hasPipetteTarget: true });
+    dispatchKey('keydown', 'Q', { shiftKey: true });
+    expect(onAxisChange).toHaveBeenLastCalledWith({ panX: 0, panY: 0, yaw: -1, fast: true });
+    dispatchKey('keyup', 'Q', { shiftKey: false });
+  });
 });

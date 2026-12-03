@@ -29,11 +29,13 @@ import {
   deriveBuildWorkflowView,
   describeBuildShortage,
   DIRECTION_LABELS,
+  hasDirectionalLogistics,
   initialBuildDirection,
   isConveyorBeltBuilding,
   listBuildingRecipes,
   MECHA_UNBOUND_REASON,
   nextBeltDirection,
+  prevBeltDirection,
   type BuildCatalogEntryView,
 } from '@/features/planet-map/build-workflow';
 import { isSorterBuilding, DIRECTION_NAMES, OPPOSITE_DIRECTION, ROTATION_FACING, rotationTurns } from '@/features/planet-map/logistics-direction';
@@ -89,70 +91,7 @@ const RAW_TO_DSP_BUCKET = new Map<string, { id: string; label: string; order: nu
   ),
 );
 
-/** 无物流进出方向端口的辐射/基础设施类建筑（不在提示行里误报「物流方向」）。 */
-const NON_DIRECTIONAL_BUILDING_IDS = new Set([
-  'wind_turbine',
-  'solar_panel',
-  'thermal_power_plant',
-  'geothermal_power_station',
-  'mini_fusion_power_plant',
-  'energy_exchanger',
-  'accumulator',
-  'accumulator_full',
-  'ray_receiver',
-  'artificial_star',
-  'tesla_tower',
-  'wireless_power_tower',
-  'satellite_substation',
-  'planetary_shield_generator',
-  'signal_tower',
-  'jammer_tower',
-  'em_rail_ejector',
-  'vertical_launching_silo',
-  'foundation',
-  'gauss_turret',
-  'missile_turret',
-  'implosion_cannon',
-  'laser_turret',
-  'plasma_turret',
-  'sr_plasma_turret',
-  'anti_air_turret',
-  'artillery_turret',
-  'battlefield_analysis_base',
-  'supply_station',
-]);
-
-/** 判断建筑是否具有物流端口 / 进出料方向（风机、电塔、炮塔等无进出料方向）。 */
-export function hasDirectionalLogistics(
-  entry: Pick<BuildCatalogEntryView, 'id' | 'category' | 'requires_resource_node'> | undefined,
-  buildingType: string,
-): boolean {
-  if (!buildingType || NON_DIRECTIONAL_BUILDING_IDS.has(buildingType)) {
-    return false;
-  }
-  if (isConveyorBeltBuilding(buildingType) || isSorterBuilding({ type: buildingType })) {
-    return true;
-  }
-  if (entry?.requires_resource_node) {
-    return true;
-  }
-  const cat = entry?.category ?? '';
-  if (
-    cat === 'transport'
-    || cat === 'logistics'
-    || cat === 'collect'
-    || cat === 'production'
-    || cat === 'refining'
-    || cat === 'chemical'
-    || cat === 'storage'
-    || cat === 'logistics_hub'
-  ) {
-    return true;
-  }
-  return /belt|sorter|splitter|piler|monitor|coater|miner|mining|smelter|assembler|assembling|refinery|chemical|fractionator|collider|depot|tank|station/.test(
-    buildingType,
-  );
-}
+export { hasDirectionalLogistics };
 
 /** 按当前背包估算最多可连续建造的数量；零造价建筑返回 null。 */
 export function computeBuildableCount(
@@ -315,18 +254,26 @@ export function PlanetBuildBar({
     }
   }, [onRotateSound]);
 
-  const cycleBeltDirection = useCallback(() => {
+  const rotateDirection = useCallback((delta: 1 | -1) => {
     const mode = usePlanetViewStore.getState().interactionMode;
     if (mode.kind !== 'build') {
       return;
     }
     if (isConveyorBeltBuilding(mode.buildingType)) {
-      setInteractionMode({ ...mode, direction: nextBeltDirection(mode.direction) });
+      setInteractionMode({
+        ...mode,
+        direction: delta > 0 ? nextBeltDirection(mode.direction) : prevBeltDirection(mode.direction),
+      });
     } else {
-      setInteractionMode({ ...mode, rotation: ((mode.rotation ?? 0) + 90) % 360 as 0 | 90 | 180 | 270 });
+      const step = delta > 0 ? 90 : 270;
+      setInteractionMode({ ...mode, rotation: (((mode.rotation ?? 0) + step) % 360) as 0 | 90 | 180 | 270 });
     }
     playRotateCue();
   }, [playRotateCue, setInteractionMode]);
+
+  const cycleBeltDirection = useCallback(() => {
+    rotateDirection(1);
+  }, [rotateDirection]);
 
   const resetDirection = useCallback(() => {
     const mode = usePlanetViewStore.getState().interactionMode;
@@ -354,7 +301,7 @@ export function PlanetBuildBar({
     usePlanetViewStore.getState().adjustBuildElevation(delta);
   };
 
-  // R / Shift+R 旋转建筑朝向：严格忽略 ctrl/meta/alt 与 event.repeat（修复 Ctrl+R 浏览器刷新误触）。
+  // R / Shift+R 顺/逆时针旋转建筑朝向：严格忽略 ctrl/meta/alt 与 event.repeat（修复 Ctrl+R 浏览器刷新误触）。
   useEffect(() => {
     if (!buildMode) {
       return undefined;
@@ -368,16 +315,12 @@ export function PlanetBuildBar({
       }
       if (event.key === 'r' || event.key === 'R') {
         event.preventDefault();
-        if (event.shiftKey) {
-          resetDirection();
-          return;
-        }
-        cycleBeltDirection();
+        rotateDirection(event.shiftKey ? -1 : 1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [buildMode, cycleBeltDirection, resetDirection]);
+  }, [buildMode, rotateDirection]);
 
   // 背包读「我的机甲」档案（契约 §7.3）。
   const myMecha = selectMyMecha(summary, session.playerId, planet.planet_id);
@@ -965,7 +908,7 @@ export function PlanetBuildBar({
             <button
               className="planet-build-bar__control"
               type="button"
-              title="旋转建筑或传送带方向（快捷键 R；Shift+R 复位朝向）"
+              title="旋转建筑或传送带方向（快捷键 R 顺时针；Shift+R 逆时针）"
               onClick={cycleBeltDirection}
               data-testid="planet-build-direction"
             >
@@ -981,7 +924,7 @@ export function PlanetBuildBar({
             <button
               className="planet-build-bar__control"
               type="button"
-              title="把朝向复位到默认（传送带朝东、分拣器朝北；快捷键 Shift+R）"
+              title="把朝向复位到默认（传送带朝东、分拣器朝北）"
               onClick={resetDirection}
               data-testid="planet-build-direction-reset"
             >

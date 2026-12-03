@@ -109,8 +109,7 @@ export function usePlanetRtsHotkeys({
         if ((store.controlGroups[i]?.length ?? 0) > 0) assignedControlGroups.add(i);
       }
 
-      const hasPipetteTarget = store.selected?.kind === 'building'
-        || hasBuildingAtTile(planet, store.hoveredTile);
+      const hasPipetteTarget = hasBuildingAtTile(planet, store.hoveredTile);
       const now = Date.now();
 
       const action = resolvePlanetHotkey(event, {
@@ -229,11 +228,6 @@ export function usePlanetRtsHotkeys({
             callbacksRef.current.onPipette();
           } else if (store.hoveredTile) {
             interactions.pipetteAtTile?.(store.hoveredTile);
-          } else if (store.selected?.kind === 'building') {
-            interactions.pipetteAtTile?.(
-              { x: Math.round(store.selected.position.x), y: Math.round(store.selected.position.y) },
-              store.selected.id,
-            );
           }
           event.preventDefault();
           return;
