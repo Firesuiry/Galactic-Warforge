@@ -980,6 +980,11 @@
   height:180px;
   border-radius:2px;
   cursor:pointer;
+  touch-action:none;
+}
+
+.planet-minimap__canvas--scrubbing {
+  cursor:grabbing;
 }
 
 .planet-minimap__footer {
@@ -1802,6 +1807,18 @@
 .planet-three { position:relative; width:100%; height:100%; min-height:360px; background:#030812; }
 .planet-three__surface { position:absolute; inset:0; touch-action:none; outline:none; }
 .planet-three__surface canvas { display:block; width:100%; height:100%; }
+.planet-three__surface[data-cursor-mode="grab"] { cursor:grab; }
+.planet-three__surface[data-cursor-mode="grabbing"] { cursor:grabbing; }
+.planet-three__surface[data-cursor-mode="pointer"] { cursor:pointer; }
+.planet-three__surface[data-cursor-mode="build"] {
+  cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='6' fill='none' stroke='%2338e2d0' stroke-width='1.6'/%3E%3Cpath d='M12 2v4M12 18v4M2 12h4M18 12h4' stroke='%2338e2d0' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") 12 12, crosshair;
+}
+.planet-three__surface[data-cursor-mode="attack"] {
+  cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='6' fill='none' stroke='%23ff5c66' stroke-width='1.7'/%3E%3Cpath d='M12 2v5M12 17v5M2 12h5M17 12h5' stroke='%23ff5c66' stroke-width='1.7' stroke-linecap='round'/%3E%3Ccircle cx='12' cy='12' r='1.6' fill='%23ff5c66'/%3E%3C/svg%3E") 12 12, crosshair;
+}
+.planet-three__surface[data-cursor-mode="dismantle"] {
+  cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='8' fill='rgba(42,10,14,0.75)' stroke='%23ff5c66' stroke-width='1.6'/%3E%3Cpath d='M8.5 8.5l7 7M15.5 8.5l-7 7' stroke='%23ffb4b8' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") 12 12, crosshair;
+}
 /* §3.2 3D 镜头控制：竖排小图标 + 设置弹出层（原来是一大块常驻面板，压住左下角地图）。 */
 .planet-three__navigation { position:absolute; left:24px; bottom:150px; display:flex; flex-direction:column; gap:6px; align-items:flex-start; pointer-events:auto; }
 /* 取消按钮与坐标/框选状态行收进同一条纵向栈（试玩 1017 K4-01 后复核）：
@@ -2064,6 +2081,55 @@
   box-shadow: var(--shadow-hud);
   display: flex; flex-direction: column; gap: 6px; font-size: 12px;
 }
+.planet-legion-panel--collapsed {
+  width: auto;
+  min-width: 146px;
+  max-height: none;
+  overflow: visible;
+  padding: 6px 10px;
+}
+.planet-legion-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.planet-legion-panel__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.planet-legion-panel__alert-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(255, 92, 102, 0.48);
+  background: rgba(68, 14, 20, 0.84);
+  color: #ffc2c6;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.planet-legion-panel__toggle {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-xs);
+  background: rgba(16, 28, 44, 0.56);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.planet-legion-panel__toggle:hover {
+  color: var(--amber);
+  border-color: rgba(242, 184, 87, 0.52);
+  background: rgba(242, 184, 87, 0.14);
+}
 .planet-legion-panel ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .planet-legion-panel li { display: flex; flex-direction: column; gap: 4px; padding: 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.05); }
 .planet-legion-panel__pick { display: flex; flex-direction: column; align-items: flex-start; background: none; border: 0; color: inherit; cursor: pointer; padding: 0; }
@@ -2131,16 +2197,139 @@
 .planet-build-bar__detail-head { color:var(--text-muted); font-size:.68rem; }
 .planet-build-bar__detail .is-short { color:var(--danger, #ff6b6b); font-weight:600; }
 
-.build-placement-hint { position:fixed; z-index:40; padding:4px 9px; border-radius:var(--radius-xs); border:1px solid rgba(255, 92, 102, 0.56); border-left:2.5px solid var(--danger); background:rgba(38, 10, 15, 0.90); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); color:#ffc2c6; font-size:.74rem; font-variant-numeric:tabular-nums; white-space:nowrap; pointer-events:none; box-shadow:var(--shadow-popover); }
+.build-placement-hint {
+  position:fixed;
+  z-index:40;
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  padding:5px 10px;
+  border-radius:var(--radius-sm);
+  border:1px solid rgba(255, 92, 102, 0.56);
+  border-left:2.5px solid var(--danger);
+  background:rgba(38, 10, 15, 0.92);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+  color:#ffc2c6;
+  font-size:.73rem;
+  line-height:1.3;
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+  pointer-events:none;
+  box-shadow:var(--shadow-popover);
+}
+/* 合法建筑轻量光标胶囊 */
+.build-placement-hint--valid {
+  border-color:var(--border-strong);
+  border-left-color:var(--accent);
+  background:rgba(7, 14, 24, 0.88);
+  color:var(--text);
+}
+/* 传送带拖拽长度/耗材/Tab 拐角提示 */
+.build-placement-hint--belt {
+  border-color:rgba(56, 226, 208, 0.48);
+  border-left-color:var(--accent);
+  background:rgba(6, 20, 28, 0.92);
+  color:#d9fcf7;
+}
+/* Shift 连建计数与总耗材 */
+.build-placement-hint--chain {
+  border-color:rgba(242, 184, 87, 0.52);
+  border-left-color:var(--amber);
+  background:rgba(24, 18, 8, 0.92);
+  color:#ffe7b8;
+}
+/* 分拣器拖拽连接与速度档位 */
+.build-placement-hint--sorter {
+  border-color:rgba(98, 182, 255, 0.52);
+  border-left-color:var(--accent-2);
+  background:rgba(8, 18, 32, 0.92);
+  color:#d6ecff;
+}
+/* 拆除模式光标胶囊 */
+.build-placement-hint--demolish {
+  border-color:rgba(255, 92, 102, 0.64);
+  border-left-color:var(--danger);
+  background:rgba(44, 10, 16, 0.94);
+  color:#ffd0d4;
+  font-weight:500;
+}
 /* 未探索区：本地无法判定是否可建（服务端说了算），用中性色而不是红色拒绝。 */
-.build-placement-hint--unknown { border-color:#7cbcc355; background:#06131ee6; color:#a6c4d1; }
-/* 采集建筑合法落点：绿色提示「将开采：铁矿」（不再是只说「有矿」）。 */
-.build-placement-hint--mining { border-color:#7ee08a55; background:#0a1c12e6; color:#b6f0c2; }
+.build-placement-hint--unknown {
+  border-color:#7cbcc355;
+  border-left-color:#7cbcc3;
+  background:#06131ee6;
+  color:#a6c4d1;
+}
+/* 采集建筑合法落点：翡翠绿 + 醒目矿脉数徽章 */
+.build-placement-hint--mining {
+  border-color:rgba(94, 230, 168, 0.46);
+  border-left-color:var(--good);
+  background:rgba(8, 28, 18, 0.92);
+  color:#c2f7d4;
+}
 /* 覆盖框里混了别的矿种：那些矿脉一格都不采，换警示色并列出矿种与格数。 */
-.build-placement-hint--mining-mixed { border-color:#ffc46b66; background:#231a06e6; color:#ffd79a; }
-/* 缺料 + 开采预览同时给（试玩 1016 摩擦 2）：两行，缺料红、开采绿，谁都不顶掉谁。
-   只有两行时改为纵向排列并允许换行；单行提示保持 nowrap 的旧行为。 */
-.build-placement-hint--stacked { display:flex; flex-direction:column; gap:2px; white-space:normal; }
+.build-placement-hint--mining-mixed {
+  border-color:rgba(242, 184, 87, 0.56);
+  border-left-color:var(--amber);
+  background:rgba(36, 24, 6, 0.92);
+  color:#ffd79a;
+}
+.build-placement-hint__veins,
+.build-placement-hint__badge {
+  display:inline-flex;
+  align-items:center;
+  padding:1px 5px;
+  border-radius:var(--radius-xs);
+  background:rgba(94, 230, 168, 0.2);
+  color:#98ffd0;
+  font-family:var(--font-mono);
+  font-weight:700;
+  font-size:.7rem;
+}
+.build-placement-hint--mining-mixed .build-placement-hint__veins {
+  background:rgba(242, 184, 87, 0.22);
+  color:#ffe2a8;
+}
+.build-placement-hint--belt .build-placement-hint__badge {
+  background:rgba(56, 226, 208, 0.2);
+  color:#9efcf2;
+}
+.build-placement-hint--chain .build-placement-hint__badge {
+  background:rgba(242, 184, 87, 0.22);
+  color:#ffe4a8;
+}
+.build-placement-hint--sorter .build-placement-hint__badge {
+  background:rgba(98, 182, 255, 0.2);
+  color:#b6deff;
+}
+.build-placement-hint__name {
+  font-weight:600;
+  color:var(--text);
+}
+.build-placement-hint__sep {
+  opacity:.48;
+}
+.build-placement-hint__meta {
+  color:var(--text-muted);
+}
+.build-placement-hint__cost {
+  color:#cbe6ff;
+  font-family:var(--font-mono);
+  font-size:.69rem;
+}
+.build-placement-hint__kbd-tip {
+  color:var(--accent);
+  font-size:.69rem;
+}
+/* 缺料 + 开采预览同时给（试玩 1016 摩擦 2）：两行，缺料红、开采绿，谁都不顶掉谁。 */
+.build-placement-hint--stacked {
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:2px;
+  white-space:normal;
+}
 .build-placement-hint__mining { color:#b6f0c2; font-size:.7rem; }
 .build-placement-hint__mining.is-mixed { color:#ffd79a; }
 
@@ -2377,4 +2566,507 @@ body:has([data-planet-minimap]) {
 
 .mecha-operator__readonly {
   margin: 4px 0 0;
+}
+
+/* ---------- DSP 建造栏增强：名称、可建数量角标、紧凑锁定卡、吸管/拆除胶囊、快捷条 ---------- */
+.planet-build-card-slot {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.planet-build-bar__locked-sep {
+  width: 1px;
+  align-self: stretch;
+  margin: 6px 2px;
+  background: linear-gradient(180deg, transparent, var(--line-3), transparent);
+  flex: 0 0 auto;
+}
+
+.planet-build-card--locked {
+  width: 48px;
+  min-width: 48px;
+  height: 60px;
+  border-color: rgba(132, 182, 218, 0.14);
+  background: rgba(10, 17, 29, 0.56);
+}
+
+.planet-build-card__name {
+  display: block;
+  width: 100%;
+  padding: 0 3px 1px;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--text);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.planet-build-card__count {
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(94, 230, 168, 0.42);
+  background: rgba(5, 22, 16, 0.86);
+  color: #96f8cb;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.planet-build-card__count--short {
+  border-color: rgba(255, 92, 102, 0.56);
+  background: rgba(46, 10, 16, 0.90);
+  color: #ffb8bd;
+}
+
+.planet-build-card__pin-badge {
+  position: absolute;
+  left: 3px;
+  bottom: 2px;
+  color: var(--amber);
+  opacity: 0.92;
+  pointer-events: none;
+}
+
+.planet-build-bar__detail-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.planet-build-bar__detail-stock {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--good);
+}
+
+.planet-build-bar__detail-stock--short {
+  color: var(--danger, #ff6b6b);
+}
+
+.planet-build-bar__detail-tip {
+  margin-top: 2px;
+  padding-top: 3px;
+  border-top: 1px solid var(--line-1);
+  color: var(--text-dim);
+  font-size: 0.65rem;
+}
+
+.planet-build-bar__quick-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--line-1);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.planet-build-bar__quick-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.planet-build-bar__quick-label {
+  font-family: var(--font-display);
+  font-size: 0.58rem;
+  letter-spacing: 0.12em;
+  color: var(--text-dim);
+  padding-right: 2px;
+  white-space: nowrap;
+}
+
+.planet-build-bar__quick-chip {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-xs);
+  background: rgba(14, 24, 40, 0.72);
+  color: var(--text);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.planet-build-bar__quick-chip:hover {
+  border-color: var(--border-glow);
+  background: rgba(56, 226, 208, 0.14);
+}
+
+.planet-build-bar__quick-chip.is-active {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.planet-build-bar__quick-chip.is-pinned {
+  border-color: rgba(242, 184, 87, 0.42);
+}
+
+.planet-build-bar__quick-pin {
+  position: absolute;
+  right: 1px;
+  top: 1px;
+  color: var(--amber);
+  pointer-events: none;
+}
+
+.planet-build-bar__actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding-left: 6px;
+  border-left: 1px solid var(--line-2);
+}
+
+.planet-build-bar--compact .planet-build-bar__actions {
+  flex-direction: row;
+}
+
+.planet-build-bar__action-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: linear-gradient(180deg, rgba(20, 34, 52, 0.78), rgba(10, 18, 30, 0.88));
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+
+.planet-build-bar__action-pill:hover {
+  color: var(--text);
+  border-color: var(--border-glow);
+  background: linear-gradient(180deg, rgba(24, 46, 66, 0.90), rgba(12, 24, 38, 0.94));
+}
+
+.planet-build-bar__action-pill--demolish:hover,
+.planet-build-bar__action-pill--demolish.is-active {
+  color: #ffd0d4;
+  border-color: rgba(255, 92, 102, 0.68);
+  background: linear-gradient(180deg, rgba(84, 18, 26, 0.88), rgba(44, 10, 16, 0.94));
+  box-shadow: 0 0 12px rgba(255, 92, 102, 0.24);
+}
+
+.planet-build-bar__action-kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 3px;
+  border: 1px solid rgba(154, 198, 232, 0.22);
+  background: rgba(4, 8, 15, 0.82);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  line-height: 1;
+  color: var(--text-dim);
+}
+
+.planet-build-bar__action-pill--demolish.is-active .planet-build-bar__action-kbd {
+  border-color: rgba(255, 130, 138, 0.56);
+  color: #ffd0d4;
+}
+
+.planet-build-bar__footer--demolish {
+  border-top: 1px solid rgba(255, 92, 102, 0.28);
+  padding-top: 4px;
+}
+
+.planet-build-bar--compact {
+  padding: 4px 7px;
+  gap: 3px;
+}
+
+.planet-build-bar--compact .planet-build-bar__action-label {
+  display: none;
+}
+
+/* ---------- 屏幕投影建造反馈浮字（FloatingBuildFeedback） ---------- */
+.floating-build-feedback {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.floating-build-feedback__item {
+  position: absolute;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-glow);
+  background: rgba(6, 16, 26, 0.88);
+  box-shadow: var(--shadow-hud);
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transform: translate(-50%, 0);
+  animation: sw-float-feedback 950ms var(--ease) forwards;
+}
+
+.floating-build-feedback__item--build {
+  border-color: rgba(94, 230, 168, 0.56);
+  color: #a4ffd6;
+}
+
+.floating-build-feedback__item--cost {
+  border-color: rgba(242, 184, 87, 0.48);
+  color: #ffe2a8;
+}
+
+.floating-build-feedback__item--pipette {
+  border-color: rgba(56, 226, 208, 0.58);
+  color: #a6fff4;
+}
+
+.floating-build-feedback__item--demolish {
+  border-color: rgba(255, 92, 102, 0.56);
+  background: rgba(42, 10, 16, 0.90);
+  color: #ffc6cb;
+}
+
+.floating-build-feedback__item--error {
+  border-color: rgba(255, 92, 102, 0.68);
+  background: rgba(54, 10, 16, 0.92);
+  color: #ffadb4;
+}
+
+.floating-build-feedback__sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+@keyframes sw-float-feedback {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 4px) scale(0.92);
+  }
+  16% {
+    opacity: 1;
+    transform: translate(-50%, -8px) scale(1.02);
+  }
+  72% {
+    opacity: 0.96;
+    transform: translate(-50%, -26px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -42px) scale(0.96);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .floating-build-feedback__item {
+    animation-duration: 1ms;
+  }
+}
+
+/* ---------- 黑曜石玻璃快捷键速查模态框（HotkeyCheatsheetModal） ---------- */
+.hotkey-modal__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 42%, rgba(8, 16, 28, 0.72), rgba(2, 5, 11, 0.86));
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.hotkey-modal {
+  width: min(760px, 94vw);
+  max-height: min(84vh, 680px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-strong);
+  border-top: 2px solid var(--accent);
+  background:
+    linear-gradient(180deg, rgba(16, 28, 46, 0.94), rgba(6, 12, 22, 0.97));
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.hotkey-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line-2);
+  background: rgba(10, 18, 32, 0.65);
+}
+
+.hotkey-modal__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hotkey-modal__icon {
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.hotkey-modal__header h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text);
+}
+
+.hotkey-modal__subtitle {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.hotkey-modal__close {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: rgba(16, 28, 44, 0.72);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.hotkey-modal__close:hover {
+  color: var(--text);
+  border-color: var(--border-glow);
+  background: rgba(56, 226, 208, 0.14);
+}
+
+.hotkey-modal__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  padding: 16px 18px;
+  overflow-y: auto;
+}
+
+@media (max-width: 680px) {
+  .hotkey-modal__grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hotkey-modal__group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line-2);
+  background: rgba(9, 17, 30, 0.72);
+}
+
+.hotkey-modal__group-title {
+  margin: 0;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--line-1);
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--accent);
+}
+
+.hotkey-modal__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hotkey-modal__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.hotkey-modal__desc {
+  color: var(--text);
+  min-width: 0;
+}
+
+.hotkey-modal__keys {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.hotkey-modal__kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(154, 198, 232, 0.30);
+  border-bottom-width: 2px;
+  background: linear-gradient(180deg, rgba(24, 38, 58, 0.95), rgba(11, 19, 32, 0.98));
+  box-shadow: inset 0 1px 0 rgba(220, 244, 255, 0.12);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: #d8f2ff;
+  white-space: nowrap;
+}
+
+.hotkey-modal__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 10px 18px;
+  border-top: 1px solid var(--line-1);
+  background: rgba(6, 11, 20, 0.72);
+  font-size: 11px;
+  color: var(--text-muted);
 }

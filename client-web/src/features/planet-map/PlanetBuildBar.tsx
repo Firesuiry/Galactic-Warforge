@@ -1,23 +1,23 @@
 /**
- * DSP 式快捷建造栏（§3.2）。
+ * DSP 式快捷建造栏（AAA 工业 HUD 升级版）。
  *
- * 结构（自下而上）：
- * 1. 图标格一行（52px 方格：只有图标 + 左上角快捷键数字）；
- * 2. 选中建筑后才出现的状态行（放置提示 / 缺料 / 方向 / 配方）。
- * 分类页签与状态行都**不参与栏宽**：页签行浮在栏上方（绝对定位、随内容滚动），
- * 状态行只在建造模式出现，因此栏体始终收缩到图标格的实际宽度（不再是一个 640px 空框）。
- *
- * 名称/造价/缺料只走悬停浮层（`planet-build-detail`）与 aria-label：
- * 格子里写被截断的名称在 52px 下毫无可读性（§3.2 复核）。
+ * 设计要点：
+ * 1. 全目录收敛为 8 组人体工学 DSP 分类（F1–F8 / Alt+1–9 切换），永不静默截断第 10–12 类；
+ * 2. 数字键 1–9 直接选取当前分类内第 1–9 号已解锁建筑卡（与卡片左上角 1–9 角标完全一致，
+ *    并尊重已绑定的 RTS 编队键优先级）；
+ * 3. R / Shift+R 严格忽略 ctrl/meta/alt 与 repeat（杜绝 Ctrl+R 浏览器刷新泄漏）；
+ * 4. 每张已解锁卡直接展示简洁中文名 + 可建数量角标（×12 / 缺料）+ 紧凑造价；
+ *    未解锁卡以紧凑暗化芯片排在分组末尾（分隔线隔开），不再占据 83% 栏宽；
+ * 5. 内置吸管（Q）、拆除（X）、快捷键速查（?）操作胶囊与最近使用/钉选快捷条。
  *
  * 兼容既有测试契约：`data-testid="planet-build-bar"` / `planet-build-detail` /
- * `planet-build-shortage`、`.planet-build-card[data-building-id]`（可点选语义）、
+ * `planet-build-shortage` / `planet-build-elevation`、`.planet-build-card[data-building-id]`、
  * `.planet-build-bar__hint`、`.planet-build-bar__scroller`、`.planet-build-bar__categories`、
  * `planet-build-card--unaffordable`、`planet-build-card--locked`、`planet-build-card--active`。
  */
 
-import { ChevronDown, Eye, EyeOff, Lock, Minimize2 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, Eye, EyeOff, HelpCircle, Lock, Minimize2, Pin, Pipette, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import type { CatalogView, StateSummary } from '@shared/types';
@@ -46,19 +46,131 @@ import { useSessionSnapshot } from '@/hooks/use-session';
 import { selectMyMecha } from '@/features/mecha/model';
 import { translateBuildingCategory, translateBuildingType } from '@/i18n/translate';
 
-interface PlanetBuildBarProps {
+export interface PlanetBuildBarProps {
   catalog?: CatalogView;
   planet: PlanetRenderView;
   summary?: StateSummary;
   dimensional?: boolean;
   /** 收起态把手被点开时的回调（窄屏下同时收起抽屉，避免抢同一块底部空间）。 */
   onExpand?: () => void;
+  /** 吸管按钮（Q）点击回调（Wave 2 接入 scene-wiring）。 */
+  onPipetteTrigger?: () => void;
+  /** 建筑旋转时的音效回调（未传入时回退 sfx.uiClick()）。 */
+  onRotateSound?: () => void;
+  /** 选中单位且未处于建造/拆除模式时自动收紧底部建造栏，避免与选中条纵向堆叠。 */
+  compactWhenUnitSelected?: boolean;
 }
 
-/** 分类页签的数字键上限（1–9）。 */
-const MAX_CATEGORY_KEYS = 9;
 /** 未分类建筑归入的兜底页签 id。 */
 const UNCATEGORIZED = '__uncategorized';
+
+/**
+ * 8 组 DSP 人体工学分类映射（F1–F8），把服务端 12+ 细分类归并到直观的工业页签，
+ * 且永不截断任何未知/扩展分类。
+ */
+const DSP_CATEGORY_BUCKETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  rawCategories: readonly string[];
+}> = [
+  { id: 'power', label: '电力', rawCategories: ['power', 'power_grid'] },
+  { id: 'collect', label: '采集', rawCategories: ['collect'] },
+  { id: 'transport', label: '运输', rawCategories: ['transport', 'logistics'] },
+  { id: 'storage', label: '仓储', rawCategories: ['storage', 'logistics_hub'] },
+  { id: 'production', label: '生产', rawCategories: ['production'] },
+  { id: 'chemical', label: '化工', rawCategories: ['refining', 'chemical'] },
+  { id: 'research', label: '研究', rawCategories: ['research', 'dyson', 'space'] },
+  { id: 'combat', label: '军事', rawCategories: ['combat', 'command_signal'] },
+];
+
+const RAW_TO_DSP_BUCKET = new Map<string, { id: string; label: string; order: number }>(
+  DSP_CATEGORY_BUCKETS.flatMap((bucket, order) =>
+    bucket.rawCategories.map((raw) => [raw, { id: bucket.id, label: bucket.label, order }] as const),
+  ),
+);
+
+/** 无物流进出方向端口的辐射/基础设施类建筑（不在提示行里误报「物流方向」）。 */
+const NON_DIRECTIONAL_BUILDING_IDS = new Set([
+  'wind_turbine',
+  'solar_panel',
+  'thermal_power_plant',
+  'geothermal_power_station',
+  'mini_fusion_power_plant',
+  'energy_exchanger',
+  'accumulator',
+  'accumulator_full',
+  'ray_receiver',
+  'artificial_star',
+  'tesla_tower',
+  'wireless_power_tower',
+  'satellite_substation',
+  'planetary_shield_generator',
+  'signal_tower',
+  'jammer_tower',
+  'em_rail_ejector',
+  'vertical_launching_silo',
+  'foundation',
+  'gauss_turret',
+  'missile_turret',
+  'implosion_cannon',
+  'laser_turret',
+  'plasma_turret',
+  'sr_plasma_turret',
+  'anti_air_turret',
+  'artillery_turret',
+  'battlefield_analysis_base',
+  'supply_station',
+]);
+
+/** 判断建筑是否具有物流端口 / 进出料方向（风机、电塔、炮塔等无进出料方向）。 */
+export function hasDirectionalLogistics(
+  entry: Pick<BuildCatalogEntryView, 'id' | 'category' | 'requires_resource_node'> | undefined,
+  buildingType: string,
+): boolean {
+  if (!buildingType || NON_DIRECTIONAL_BUILDING_IDS.has(buildingType)) {
+    return false;
+  }
+  if (isConveyorBeltBuilding(buildingType) || isSorterBuilding({ type: buildingType })) {
+    return true;
+  }
+  if (entry?.requires_resource_node) {
+    return true;
+  }
+  const cat = entry?.category ?? '';
+  if (
+    cat === 'transport'
+    || cat === 'logistics'
+    || cat === 'collect'
+    || cat === 'production'
+    || cat === 'refining'
+    || cat === 'chemical'
+    || cat === 'storage'
+    || cat === 'logistics_hub'
+  ) {
+    return true;
+  }
+  return /belt|sorter|splitter|piler|monitor|coater|miner|mining|smelter|assembler|assembling|refinery|chemical|fractionator|collider|depot|tank|station/.test(
+    buildingType,
+  );
+}
+
+/** 按当前背包估算最多可连续建造的数量；零造价建筑返回 null。 */
+export function computeBuildableCount(
+  items: ReturnType<typeof compareBuildItems>,
+): number | null {
+  const required = items.filter((item) => item.quantity > 0);
+  if (required.length === 0) {
+    return null;
+  }
+  let maxBuildable = Infinity;
+  for (const item of required) {
+    const count = Math.floor(item.owned / item.quantity);
+    if (count < maxBuildable) {
+      maxBuildable = count;
+    }
+  }
+  return Number.isFinite(maxBuildable) ? maxBuildable : null;
+}
 
 /** 卡片 aria-label 里的一行造价：只列物品（第 16 轮契约去掉资金维度）。 */
 function formatCost(entry: BuildCatalogEntryView, itemName: (itemId: string) => string) {
@@ -83,41 +195,77 @@ function entryLocked(entry: BuildCatalogEntryView) {
   return entry.visibility === 'locked' || entry.visibility === 'debugOnly';
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  return Boolean(
+    el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable),
+  );
+}
+
+export interface BuildCategoryGroup {
+  id: string;
+  label: string;
+  entries: BuildCatalogEntryView[];
+}
+
 /**
- * 分类页签（有序、去重）；空分类归到「其他」。
- * 同一分类里**已解锁建筑排在前**、未解锁的灰化卡排在后面（试玩 1016 U6），
- * 组内其余顺序沿用目录排序（推荐位 → 普通），保证每次渲染一致。
+ * DSP 人体工学分类分组：
+ * - 将服务端 12+ 细分类归并进 8 组经典工业页签（电力/采集/运输/仓储/生产/化工/研究/军事）；
+ * - 任何额外/未知分类自动追加在后，绝不静默丢弃；
+ * - 组内已解锁建筑排在前、未解锁灰化卡排在后。
  */
-function groupByCategory(entries: BuildCatalogEntryView[]): { id: string; label: string; entries: BuildCatalogEntryView[] }[] {
-  const groups: { id: string; label: string; entries: BuildCatalogEntryView[] }[] = [];
-  const index = new Map<string, number>();
+export function groupByCategory(entries: BuildCatalogEntryView[]): BuildCategoryGroup[] {
+  const bucketMap = new Map<string, { id: string; label: string; order: number; entries: BuildCatalogEntryView[] }>();
+  let extraOrder = DSP_CATEGORY_BUCKETS.length;
+
   for (const entry of entries) {
-    const id = entry.category || UNCATEGORIZED;
-    const existing = index.get(id);
-    if (existing === undefined) {
-      index.set(id, groups.length);
-      groups.push({
-        id,
-        label: id === UNCATEGORIZED ? '其他' : translateBuildingCategory(id),
-        entries: [entry],
-      });
+    const rawId = entry.category || UNCATEGORIZED;
+    const mapped = RAW_TO_DSP_BUCKET.get(rawId);
+    const id = mapped ? mapped.id : rawId;
+    const existing = bucketMap.get(id);
+    if (existing) {
+      existing.entries.push(entry);
     } else {
-      groups[existing].entries.push(entry);
+      const label = mapped
+        ? mapped.label
+        : (id === UNCATEGORIZED ? '其他' : translateBuildingCategory(id));
+      const order = mapped ? mapped.order : extraOrder++;
+      bucketMap.set(id, { id, label, order, entries: [entry] });
     }
   }
-  for (const group of groups) {
-    const unlocked = group.entries.filter((entry) => !entryLocked(entry));
-    const locked = group.entries.filter(entryLocked);
-    group.entries = [...unlocked, ...locked];
-  }
+
+  const groups = [...bucketMap.values()]
+    .sort((left, right) => left.order - right.order)
+    .map(({ id, label, entries: bucketEntries }) => {
+      const unlocked = bucketEntries.filter((entry) => !entryLocked(entry));
+      const locked = bucketEntries.filter(entryLocked);
+      return { id, label, entries: [...unlocked, ...locked] };
+    });
+
   return groups;
 }
 
-export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, onExpand }: PlanetBuildBarProps) {
+export function PlanetBuildBar({
+  catalog,
+  planet,
+  summary,
+  dimensional = false,
+  onExpand,
+  onPipetteTrigger,
+  onRotateSound,
+  compactWhenUnitSelected = false,
+}: PlanetBuildBarProps) {
   const session = useSessionSnapshot();
   const interactionMode = usePlanetViewStore((state) => state.interactionMode);
   const setInteractionMode = usePlanetViewStore((state) => state.setInteractionMode);
   const exitInteractionMode = usePlanetViewStore((state) => state.exitInteractionMode);
+  const toggleDemolishMode = usePlanetViewStore((state) => state.toggleDemolishMode);
+  const toggleHotkeyHelp = usePlanetViewStore((state) => state.toggleHotkeyHelp);
+  const recentBuildings = usePlanetViewStore((state) => state.recentBuildings);
+  const pinnedBuildings = usePlanetViewStore((state) => state.pinnedBuildings);
+  const togglePinBuilding = usePlanetViewStore((state) => state.togglePinBuilding);
+  const selectedUnitsCount = usePlanetViewStore((state) => state.selectedUnits.length);
+
   const [showLocked, setShowLocked] = useState(false);
   const docked = usePlanetViewStore((state) => state.buildBarDocked);
   const setBuildBarDocked = usePlanetViewStore((state) => state.setBuildBarDocked);
@@ -127,21 +275,10 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   // 当前分类页签（'auto' = 跟随选中建筑；玩家点页签后固定）。
   const [activeCategory, setActiveCategory] = useState<string | 'auto'>('auto');
-  /**
-   * 未解锁卡被点（试玩 1016 U6）：不进建造模式，只在状态行写「需研究：X」，
-   * 并给一个「去科技树」入口（只做路由跳转，不改任何游戏状态）。
-   */
   const [lockedNotice, setLockedNotice] = useState<string | null>(null);
   const navigate = useNavigate();
-  // 新建筑尚无预渲染缩略图：加载失败则退回图标
   const [missingModels, setMissingModels] = useState<ReadonlySet<string>>(new Set());
-  /**
-   * 点了缺料的建造卡时记下它（试玩 1016 摩擦 1）：卡片可点但不进建造模式，
-   * 底部状态行改为列出这件建筑缺什么。切到别的卡/进入建造模式即清空；
-   * 背包补齐（不再缺任何物品）或卡片随分类切走后也会自动收起，避免清单过期。
-   */
   const [shortageNotice, setShortageNotice] = useState<string | null>(null);
-  /** 未绑定机甲时点建造卡：状态行给「去接管」，不进建造模式。 */
   const [unboundNotice, setUnboundNotice] = useState(false);
 
   const workflow = useMemo(() => deriveBuildWorkflowView({
@@ -153,6 +290,7 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
 
   const activeBuildingType = interactionMode.kind === 'build' ? interactionMode.buildingType : null;
   const buildMode = interactionMode.kind === 'build';
+  const demolishMode = interactionMode.kind === 'demolish';
   const beltMode = buildMode && isConveyorBeltBuilding(activeBuildingType ?? '');
   const buildElevation = interactionMode.kind === 'build' ? (interactionMode.elevation ?? 0) : 0;
   const sorterMode = buildMode && isSorterBuilding({ type: activeBuildingType ?? '' });
@@ -169,27 +307,39 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     return listBuildingRecipes(catalog, activeBuildingType, completedTechIds);
   }, [buildMode, activeBuildingType, catalog, completedTechIds]);
 
-  const cycleBeltDirection = () => {
-    const mode = usePlanetViewStore.getState().interactionMode;
-    if (mode.kind !== 'build') {
-      return;
+  const playRotateCue = useCallback(() => {
+    if (onRotateSound) {
+      onRotateSound();
+    } else {
+      sfx.uiClick();
     }
-    if (isConveyorBeltBuilding(mode.buildingType)) setInteractionMode({ ...mode, direction: nextBeltDirection(mode.direction) });
-    else setInteractionMode({ ...mode, rotation: ((mode.rotation ?? 0) + 90) % 360 as 0 | 90 | 180 | 270 });
-  };
+  }, [onRotateSound]);
 
-  /**
-   * 朝向复位（试玩 1016 U-1）：R 在 5 档（传送带）/ 4 档（分拣器等）里循环，
-   * 误点一次就得再点 3–4 次才能回到默认。Shift+R / 「重置朝向」按钮直接回到默认朝向。
-   */
-  const resetDirection = () => {
+  const cycleBeltDirection = useCallback(() => {
     const mode = usePlanetViewStore.getState().interactionMode;
     if (mode.kind !== 'build') {
       return;
     }
-    if (isConveyorBeltBuilding(mode.buildingType)) setInteractionMode({ ...mode, direction: initialBuildDirection(mode.buildingType) });
-    else setInteractionMode({ ...mode, rotation: 0 });
-  };
+    if (isConveyorBeltBuilding(mode.buildingType)) {
+      setInteractionMode({ ...mode, direction: nextBeltDirection(mode.direction) });
+    } else {
+      setInteractionMode({ ...mode, rotation: ((mode.rotation ?? 0) + 90) % 360 as 0 | 90 | 180 | 270 });
+    }
+    playRotateCue();
+  }, [playRotateCue, setInteractionMode]);
+
+  const resetDirection = useCallback(() => {
+    const mode = usePlanetViewStore.getState().interactionMode;
+    if (mode.kind !== 'build') {
+      return;
+    }
+    if (isConveyorBeltBuilding(mode.buildingType)) {
+      setInteractionMode({ ...mode, direction: initialBuildDirection(mode.buildingType) });
+    } else {
+      setInteractionMode({ ...mode, rotation: 0 });
+    }
+    playRotateCue();
+  }, [playRotateCue, setInteractionMode]);
 
   const selectBuildRecipe = (recipeId: string) => {
     const mode = usePlanetViewStore.getState().interactionMode;
@@ -204,23 +354,21 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     usePlanetViewStore.getState().adjustBuildElevation(delta);
   };
 
-  // R 键循环传送带方向（输入控件聚焦时不抢按键）。
+  // R / Shift+R 旋转建筑朝向：严格忽略 ctrl/meta/alt 与 event.repeat（修复 Ctrl+R 浏览器刷新误触）。
   useEffect(() => {
     if (!buildMode) {
       return undefined;
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        target
-        && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
-      ) {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      if (isEditableTarget(event.target)) {
         return;
       }
       if (event.key === 'r' || event.key === 'R') {
-        // Shift+R = 朝向复位（试玩 1016 U-1）：不参与 5 档循环，直接回默认朝向。
+        event.preventDefault();
         if (event.shiftKey) {
-          event.preventDefault();
           resetDirection();
           return;
         }
@@ -229,11 +377,9 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buildMode, setInteractionMode]);
+  }, [buildMode, cycleBeltDirection, resetDirection]);
 
-  // 背包读「我的机甲」档案（契约 §7.3）；未绑定时没有可扣料的背包——那是「未绑定机甲」，
-  // 不是「所有造价都缺」（建造由机甲执行，服务端会回 EXECUTOR_UNAVAILABLE）。
+  // 背包读「我的机甲」档案（契约 §7.3）。
   const myMecha = selectMyMecha(summary, session.playerId, planet.planet_id);
   const inventory = myMecha?.inventory;
   const mechaUnbound = !myMecha;
@@ -251,12 +397,6 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     );
   }, [activeBuildingType, catalog, inventory, mechaUnbound]);
 
-  /**
-   * 分类页签里列出的建筑（试玩 1016 U6）：未解锁建筑**按分类**默认可见，
-   * 以灰化卡 + 「需研究：科技名」出现，排在本分类已解锁建筑之后。
-   * 旧实现整类隐藏，`1 电力` 只有风机一张卡，玩家看不出这一类还有哪些可研究解锁。
-   * 「显示调试建筑」开关只再放出 debugOnly（无科技声明、正常玩法拿不到的建筑）。
-   */
   const visibleEntries = useMemo(() => [
     ...workflow.catalog.recommended,
     ...workflow.catalog.unlocked,
@@ -265,8 +405,6 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
   ], [workflow.catalog, showLocked]);
   const groups = useMemo(() => groupByCategory(visibleEntries), [visibleEntries]);
 
-  // 缺料清单只在「仍然缺料」时成立：背包补齐 / 卡片不可见 / 进入建造模式都自动收起，
-  // 否则清单会停在旧数字上（试玩 1016 复核）。
   const shortageEntry = shortageNotice
     ? visibleEntries.find((entry) => entry.id === shortageNotice)
     : undefined;
@@ -288,9 +426,6 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     }
   }, [shortageNotice, buildMode, shortageEntry, shortageMissing.length]);
 
-  // 未解锁提示行（试玩 1017 K4b）：切分类或进入建造模式就收起。旧实现只在
-  // lockedNoticeEntry 失效时才隐藏，切走再切回来提示还挂在底部，像一条常驻状态。
-  // 用 ref 记住上一次的分类（'auto' 也算一次切换）：首次挂载不算切换。
   const previousCategoryRef = useRef<string | null>(null);
   useEffect(() => {
     if (previousCategoryRef.current === null) {
@@ -309,54 +444,139 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     }
   }, [buildMode]);
 
-  // 数字键 1–9 切分类（输入控件聚焦时不抢按键）。
-  //
-  // 与 RTS 编队键（Ctrl+数字记录、数字选取）共用同一批键位：数字键的归属按
-  // 「有没有绑过编队」判定——该数字已绑非空编队时交给编队选取（usePlanetRtsHotkeys），
-  // 未绑定时才切建造分类。同一次按键只产生一个效果。
+  // 选中建筑所在分类优先展示。
+  const activeGroup = activeBuildingType
+    ? groups.find((group) => group.entries.some((entry) => entry.id === activeBuildingType))
+    : undefined;
+  const currentGroupId = groups.length > 0
+    ? (activeCategory === 'auto'
+      ? (activeGroup?.id ?? groups[0].id)
+      : (groups.some((group) => group.id === activeCategory) ? activeCategory : groups[0].id))
+    : '';
+  const currentGroup = groups.find((group) => group.id === currentGroupId) ?? groups[0];
+
+  const activateCard = useCallback((entry: BuildCatalogEntryView) => {
+    sfx.uiClick();
+    const locked = entryLocked(entry);
+    if (locked) {
+      setLockedNotice(entry.id);
+      setShortageNotice(null);
+      return;
+    }
+    setLockedNotice(null);
+    if (mechaUnbound) {
+      setShortageNotice(null);
+      setUnboundNotice(true);
+      if (usePlanetViewStore.getState().interactionMode.kind === 'build') {
+        exitInteractionMode();
+      }
+      return;
+    }
+    const items = compareBuildItems(entry, inventory);
+    const unaffordable = items.some((item) => item.short);
+    if (unaffordable) {
+      setShortageNotice(entry.id);
+      if (usePlanetViewStore.getState().interactionMode.kind === 'build') {
+        exitInteractionMode();
+      }
+      return;
+    }
+    setShortageNotice(null);
+    const currentMode = usePlanetViewStore.getState().interactionMode;
+    if (currentMode.kind === 'build' && currentMode.buildingType === entry.id) {
+      exitInteractionMode();
+    } else {
+      usePlanetViewStore.getState().beginBuild({
+        kind: 'build',
+        buildingType: entry.id,
+        direction: initialBuildDirection(entry.id),
+      });
+    }
+  }, [exitInteractionMode, inventory, mechaUnbound]);
+
+  // DSP 快捷键：
+  // - F1–F8 / Alt+1–9 切换建造分类页签；
+  // - 1–9 直接选取当前分类内第 1–9 号已解锁建筑卡（与卡片角标一致；若该数字已绑 RTS 编队则让给编队）。
   useEffect(() => {
-    if (docked) {
+    if (docked || groups.length === 0 || !currentGroup) {
       return undefined;
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.ctrlKey || event.metaKey || event.altKey) {
+      if (event.repeat || isEditableTarget(event.target)) {
         return;
       }
-      const target = event.target as HTMLElement | null;
-      if (
-        target
-        && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
-      ) {
+
+      // F1–F8 切换分类
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+        const fnMatch = /^F([1-8])$/.exec(event.key);
+        if (fnMatch) {
+          const group = groups[Number(fnMatch[1]) - 1];
+          if (group) {
+            event.preventDefault();
+            setActiveCategory(group.id);
+            sfx.uiClick();
+          }
+          return;
+        }
+      }
+
+      // Alt+1..9 切换分类
+      if (event.altKey && !event.ctrlKey && !event.metaKey && /^[1-9]$/.test(event.key)) {
+        const group = groups[Number(event.key) - 1];
+        if (group) {
+          event.preventDefault();
+          setActiveCategory(group.id);
+          sfx.uiClick();
+        }
         return;
       }
-      if (!/^[1-9]$/.test(event.key)) {
-        return;
-      }
-      const index = Number(event.key);
-      if ((usePlanetViewStore.getState().controlGroups[index]?.length ?? 0) > 0) {
-        return;
-      }
-      const group = groups[index - 1];
-      if (group) {
-        setActiveCategory(group.id);
+
+      // 纯数字键 1–9：尊重 RTS 编队优先，未绑编队时直接选当前分类第 1–9 号已解锁建筑
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
+        const index = Number(event.key);
+        if ((usePlanetViewStore.getState().controlGroups[index]?.length ?? 0) > 0) {
+          return;
+        }
+        const unlockedCards = currentGroup.entries.filter((entry) => !entryLocked(entry));
+        const targetEntry = unlockedCards[index - 1];
+        if (targetEntry) {
+          event.preventDefault();
+          activateCard(targetEntry);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [docked, groups]);
+  }, [activateCard, currentGroup, docked, groups]);
 
-  if (visibleEntries.length === 0) {
+  // 快捷访问条（钉选优先 + 最近使用，仅展示当前分类页签之外的已解锁建筑，避免与当前卡片重复）。
+  const pinnedSet = useMemo(() => new Set(pinnedBuildings), [pinnedBuildings]);
+  const currentGroupIds = useMemo(
+    () => new Set(currentGroup?.entries.map((entry) => entry.id) ?? []),
+    [currentGroup],
+  );
+  const quickEntries = useMemo(() => {
+    const unlockedById = new Map<string, BuildCatalogEntryView>();
+    for (const entry of visibleEntries) {
+      if (!entryLocked(entry)) {
+        unlockedById.set(entry.id, entry);
+      }
+    }
+    const orderedIds: string[] = [];
+    const seen = new Set<string>();
+    for (const id of [...pinnedBuildings, ...recentBuildings]) {
+      if (!seen.has(id) && !currentGroupIds.has(id) && unlockedById.has(id)) {
+        seen.add(id);
+        orderedIds.push(id);
+        if (orderedIds.length >= 6) break;
+      }
+    }
+    return orderedIds.map((id) => unlockedById.get(id)!);
+  }, [currentGroupIds, pinnedBuildings, recentBuildings, visibleEntries]);
+
+  if (visibleEntries.length === 0 || !currentGroup) {
     return null;
   }
-
-  // 选中建筑所在分类优先展示：点「显示调试建筑」或点选卡片后总能看见它。
-  const activeGroup = activeBuildingType
-    ? groups.find((group) => group.entries.some((entry) => entry.id === activeBuildingType))
-    : undefined;
-  const currentGroupId = activeCategory === 'auto'
-    ? (activeGroup?.id ?? groups[0].id)
-    : (groups.some((group) => group.id === activeCategory) ? activeCategory : groups[0].id);
-  const currentGroup = groups.find((group) => group.id === currentGroupId) ?? groups[0];
 
   // 收起态：只留一行把手。
   if (docked) {
@@ -367,7 +587,7 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
           onClick={() => {
             setBuildBarDocked(false);
             onExpand?.();
-            sfx.uiPanelOpen();
+            sfx.uiClick();
           }}
           type="button"
         >
@@ -377,7 +597,9 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     );
   }
 
-  // 未解锁卡的提示行：卡片随分类切走/科技补齐后自动收起，避免停在过期文案上。
+  const compactActive = Boolean(compactWhenUnitSelected && selectedUnitsCount > 0 && !buildMode && !demolishMode);
+  const showCategoryTabs = categoriesOpen && !compactActive;
+
   const lockedNoticeEntry = lockedNotice
     ? visibleEntries.find((entry) => entry.id === lockedNotice && entryLocked(entry))
     : undefined;
@@ -385,55 +607,110 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
     ? formatUnlockCondition(catalog, lockedNoticeEntry, completedTechIds)
     : '';
 
+  const activeEntry = activeBuildingType
+    ? visibleEntries.find((entry) => entry.id === activeBuildingType)
+    : undefined;
+  const activeDirectional = activeBuildingType
+    ? hasDirectionalLogistics(activeEntry, activeBuildingType)
+    : false;
+
   const detailEntry = visibleEntries.find((entry) => entry.id === (hoveredId ?? activeBuildingType));
   const detail = detailEntry ? (() => {
-    const locked = detailEntry.visibility === 'locked' || detailEntry.visibility === 'debugOnly';
+    const locked = entryLocked(detailEntry);
     const unlockCondition = locked ? formatUnlockCondition(catalog, detailEntry, completedTechIds) : '';
-    // 悬停提示明确列出缺什么（§4 契约：「悬停提示缺什么」），与服务端拒绝文案同口径。
+    const detailItems = compareBuildItems(detailEntry, inventory);
+    const detailBuildable = !locked && !mechaUnbound ? computeBuildableCount(detailItems) : null;
     const detailShortage = describeBuildShortage(detailEntry, inventory, (itemId) => getItemDisplayName(catalog, itemId));
     return (
       <div className="planet-build-bar__detail" role="tooltip" data-testid="planet-build-detail">
-        <strong>{translateBuildingType(detailEntry.id, detailEntry.name)}</strong>
+        <div className="planet-build-bar__detail-title">
+          <strong>{translateBuildingType(detailEntry.id, detailEntry.name)}</strong>
+          {detailBuildable !== null ? (
+            <span className={`planet-build-bar__detail-stock${detailBuildable === 0 ? ' planet-build-bar__detail-stock--short' : ''}`}>
+              {detailBuildable > 0 ? `可建 ×${detailBuildable}` : '缺料'}
+            </span>
+          ) : null}
+        </div>
         {locked ? <span className="is-short">未解锁{unlockCondition ? `：需要科技 ${unlockCondition}` : ''}</span> : null}
         {mechaUnbound ? (
           <span className="is-short">{MECHA_UNBOUND_REASON}</span>
         ) : (
           <>
-        <span className="planet-build-bar__detail-head">背包有 / 需要</span>
-        {compareBuildItems(detailEntry, inventory).map((item) => (
-          <span key={item.item_id} className={item.short ? 'is-short' : ''}>
-            <Icon iconKey={item.item_id} size={12} /> {getItemDisplayName(catalog, item.item_id)} {item.owned} / {item.quantity}
-          </span>
-        ))}
-        {detailShortage ? <span className="is-short">缺：{detailShortage}</span> : null}
+            <span className="planet-build-bar__detail-head">背包有 / 需要</span>
+            {detailItems.map((item) => (
+              <span key={item.item_id} className={item.short ? 'is-short' : ''}>
+                <Icon iconKey={item.item_id} size={12} /> {getItemDisplayName(catalog, item.item_id)} {item.owned} / {item.quantity}
+              </span>
+            ))}
+            {detailShortage ? <span className="is-short">缺：{detailShortage}</span> : null}
+            {!locked ? (
+              <span className="planet-build-bar__detail-tip">右键卡片钉选到快捷条</span>
+            ) : null}
           </>
         )}
       </div>
     );
   })() : null;
 
+  const firstLockedIndex = currentGroup.entries.findIndex(entryLocked);
+
   return (
     <div
-      className={`planet-build-bar${categoriesOpen ? ' planet-build-bar--categories-open' : ''}`}
+      className={`planet-build-bar${showCategoryTabs ? ' planet-build-bar--categories-open' : ''}${compactActive ? ' planet-build-bar--compact' : ''}`}
       data-testid="planet-build-bar"
     >
       {detail}
-      {categoriesOpen ? (
+      {showCategoryTabs ? (
         <div className="planet-build-bar__categories" role="tablist" aria-label="建造分类">
-          {groups.slice(0, MAX_CATEGORY_KEYS).map((group, index) => (
-            <button
-              aria-selected={group.id === currentGroup.id}
-              className={`planet-build-bar__category${group.id === currentGroup.id ? ' planet-build-bar__category--active' : ''}`}
-              key={group.id}
-              onClick={() => setActiveCategory(group.id)}
-              role="tab"
-              title={`${group.label} · 快捷键 ${index + 1}`}
-              type="button"
-            >
-              <span className="planet-build-bar__category-key">{index + 1}</span>
-              {group.label}
-            </button>
-          ))}
+          {groups.map((group, index) => {
+            const keyLabel = index < 8 ? `F${index + 1}` : `A${index + 1}`;
+            const tipShortcut = index < 8 ? `F${index + 1} / Alt+${index + 1}` : (index < 9 ? `Alt+${index + 1}` : '点击切换');
+            return (
+              <button
+                aria-selected={group.id === currentGroup.id}
+                className={`planet-build-bar__category${group.id === currentGroup.id ? ' planet-build-bar__category--active' : ''}`}
+                key={group.id}
+                onClick={() => setActiveCategory(group.id)}
+                role="tab"
+                title={`${group.label} · 快捷键 ${tipShortcut}`}
+                type="button"
+              >
+                <span className="planet-build-bar__category-key">{keyLabel}</span>
+                {group.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+      {quickEntries.length > 0 && !compactActive ? (
+        <div className="planet-build-bar__quick-strip" data-testid="planet-build-quick-strip" role="group" aria-label="常用与钉选建筑">
+          <span className="planet-build-bar__quick-label">快捷</span>
+          {quickEntries.map((entry) => {
+            const active = entry.id === activeBuildingType;
+            const pinned = pinnedSet.has(entry.id);
+            const name = translateBuildingType(entry.id, entry.name);
+            return (
+              <button
+                key={entry.id}
+                aria-label={`${pinned ? '已钉选 ' : ''}${name}（右键切换钉选）`}
+                className={`planet-build-bar__quick-chip${active ? ' is-active' : ''}${pinned ? ' is-pinned' : ''}`}
+                data-quick-building-id={entry.id}
+                onClick={() => activateCard(entry)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  togglePinBuilding(entry.id);
+                  sfx.uiClick();
+                }}
+                onMouseEnter={() => setHoveredId(entry.id)}
+                onMouseLeave={() => setHoveredId((id) => (id === entry.id ? null : id))}
+                title={`${name} · 点击建造 / 右键${pinned ? '取消钉选' : '钉选'}`}
+                type="button"
+              >
+                <Icon iconKey={entry.icon_key || entry.id} color={entry.color} size={15} />
+                {pinned ? <Pin aria-hidden="true" className="planet-build-bar__quick-pin" size={8} strokeWidth={2.4} /> : null}
+              </button>
+            );
+          })}
         </div>
       ) : null}
       <div className="planet-build-bar__row">
@@ -444,100 +721,145 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
             const name = translateBuildingType(entry.id, entry.name);
             const cost = formatCost(entry, (itemId) => getItemDisplayName(catalog, itemId));
             const items = compareBuildItems(entry, inventory);
+            const buildableCount = !locked && !mechaUnbound ? computeBuildableCount(items) : null;
             const unaffordable = !locked && !mechaUnbound && items.some((item) => item.short);
             const unlockCondition = locked ? formatUnlockCondition(catalog, entry, completedTechIds) : '';
             const itemText = items.map((item) => `${getItemDisplayName(catalog, item.item_id)} ${item.owned}/${item.quantity}${item.short ? '（不足）' : ''}`).join('、');
             const title = `${name}${cost ? ` · ${cost}` : ''}${mechaUnbound ? ` · ${MECHA_UNBOUND_REASON}` : ''}${itemText ? ` · 物品（背包有/需要）：${itemText}` : ''}${locked ? ` · 未解锁${unlockCondition ? ` · 需研究：${unlockCondition}` : ''}（点击查看解锁条件）` : ''}`;
+            const showLockedSep = firstLockedIndex > 0 && index === firstLockedIndex;
+            const pinned = pinnedSet.has(entry.id);
+
             return (
-              <button
-                key={entry.id}
-                className={`planet-build-card${active ? ' planet-build-card--active' : ''}${locked ? ' planet-build-card--locked' : ''}${unaffordable ? ' planet-build-card--unaffordable' : ''}`}
-                data-building-id={entry.id}
-                type="button"
-                // 未解锁卡**原生可点**（试玩 1016 U6）：点了不进建造模式，只在状态行写
-                // 「需研究：X」并给「去科技树」入口。不用 disabled——灰化卡也要能被读屏器/测试点到，
-                // 锁定语义走 data-locked + aria-label 的「未解锁 · 需要科技」。
-                data-locked={locked || undefined}
-                data-shortage={unaffordable || undefined}
-                aria-label={title}
-                onMouseEnter={() => setHoveredId(entry.id)}
-                onMouseLeave={() => setHoveredId((id) => (id === entry.id ? null : id))}
-                onFocus={() => setHoveredId(entry.id)}
-                onBlur={() => setHoveredId((id) => (id === entry.id ? null : id))}
-                onClick={() => {
-                  sfx.uiClick();
-                  if (locked) {
-                    // 不进建造模式，也不清掉玩家的建造模式：只把「需要哪项科技」摊开。
-                    setLockedNotice(entry.id);
-                    setShortageNotice(null);
-                    return;
-                  }
-                  setLockedNotice(null);
-                  if (mechaUnbound) {
-                    // 建造由机甲执行：未绑定时点卡只给原因，不进建造模式、不发请求。
-                    setShortageNotice(null);
-                    setUnboundNotice(true);
-                    if (buildMode) {
-                      exitInteractionMode();
-                    }
-                    return;
-                  }
-                  if (unaffordable) {
-                    // 不进建造模式：把「还缺什么」直接显示在建造栏底部，并清掉正在进行的建造模式，
-                    // 避免玩家以为已经进入放置状态。
-                    setShortageNotice(entry.id);
-                    if (buildMode) {
-                      exitInteractionMode();
-                    }
-                    return;
-                  }
-                  setShortageNotice(null);
-                  if (active) {
-                    exitInteractionMode();
-                  } else {
-                    // 切换建筑类型 → 目标高度归零（§3.5）；同类型重进也走这里。
-                    usePlanetViewStore.getState().beginBuild({ kind: 'build', buildingType: entry.id, direction: initialBuildDirection(entry.id) });
-                  }
-                }}
-              >
-                <span className="planet-build-card__icon">
-                  {dimensional && !missingModels.has(entry.id) ? <img className="planet-build-card__model" src={`/assets/buildings/${entry.id}.png`} alt="" loading="lazy" onError={() => setMissingModels((prev) => new Set(prev).add(entry.id))} /> : <Icon iconKey={entry.icon_key || entry.id} color={entry.color} size={26} />}
-                  {locked ? (
-                    // 小锁角标贴在卡右上角（试玩 1017 K4-01）：旧版 11px 锁压在图中央，把建筑图整个盖住。
-                    <Lock aria-hidden="true" className="planet-build-card__lock" size={9} strokeWidth={2.5} />
-                  ) : null}
-                  {unaffordable ? <span aria-hidden="true" className="planet-build-card__shortage-dot" /> : null}
-                  {/* 数字键角标贴在图标左上角（DSP 口径）：只有已解锁建筑参与数字键选卡。 */}
-                  {!locked && index < 9 ? <span aria-hidden="true" className="planet-build-card__hotkey">{index + 1}</span> : null}
-                </span>
-                {/* 未解锁：造价条位置改写成解锁条件（试玩 1016 U6），卡内直接可读，不必悬停。
-                    试玩 1017 K4-01：52px 卡里科技名一行放不下，改为最多两行小字。
-                    标签「需研究：」重复 4 张卡很占宽，改成只写科技名、前面挂一把小锁；
-                    完整名称同时写进 title（原生 tooltip）——截断时仍能读到全名。 */}
-                {locked ? (
-                  <span
-                    className="planet-build-card__unlock"
-                    title={unlockCondition ? `需研究：${unlockCondition}` : '需研究'}
-                    aria-hidden="true"
-                  >
-                    {unlockCondition ? <Lock className="planet-build-card__unlock-lock" size={8} strokeWidth={2.5} /> : null}
-                    {unlockCondition || '需研究'}
-                  </span>
-                ) : items.length > 0 ? (
-                  <span aria-hidden="true" className="planet-build-card__cost">
-                    {items.map((item) => (
-                      <span key={item.item_id} className={`planet-build-card__cost-item${item.short ? ' is-short' : ''}`}>
-                        <Icon iconKey={item.item_id} size={9} />
-                        {item.owned}/{item.quantity}
+              <div className="planet-build-card-slot" key={entry.id}>
+                {showLockedSep ? <span aria-hidden="true" className="planet-build-bar__locked-sep" /> : null}
+                <button
+                  className={`planet-build-card${active ? ' planet-build-card--active' : ''}${locked ? ' planet-build-card--locked' : ''}${unaffordable ? ' planet-build-card--unaffordable' : ''}`}
+                  data-building-id={entry.id}
+                  type="button"
+                  data-locked={locked || undefined}
+                  data-shortage={unaffordable || undefined}
+                  aria-label={title}
+                  onMouseEnter={() => setHoveredId(entry.id)}
+                  onMouseLeave={() => setHoveredId((id) => (id === entry.id ? null : id))}
+                  onFocus={() => setHoveredId(entry.id)}
+                  onBlur={() => setHoveredId((id) => (id === entry.id ? null : id))}
+                  onContextMenu={(event) => {
+                    if (locked) return;
+                    event.preventDefault();
+                    togglePinBuilding(entry.id);
+                    sfx.uiClick();
+                  }}
+                  onClick={() => activateCard(entry)}
+                >
+                  <span className="planet-build-card__icon">
+                    {dimensional && !missingModels.has(entry.id) ? (
+                      <img
+                        className="planet-build-card__model"
+                        src={`/assets/buildings/${entry.id}.png`}
+                        alt=""
+                        loading="lazy"
+                        onError={() => setMissingModels((prev) => new Set(prev).add(entry.id))}
+                      />
+                    ) : (
+                      <Icon iconKey={entry.icon_key || entry.id} color={entry.color} size={locked ? 20 : 26} />
+                    )}
+                    {locked ? (
+                      <Lock aria-hidden="true" className="planet-build-card__lock" size={9} strokeWidth={2.5} />
+                    ) : null}
+                    {unaffordable ? <span aria-hidden="true" className="planet-build-card__shortage-dot" /> : null}
+                    {!locked && index < 9 ? (
+                      <span aria-hidden="true" className="planet-build-card__hotkey">{index + 1}</span>
+                    ) : null}
+                    {!locked && pinned ? (
+                      <Pin aria-hidden="true" className="planet-build-card__pin-badge" size={9} strokeWidth={2.4} />
+                    ) : null}
+                    {!locked && !mechaUnbound && buildableCount !== null ? (
+                      <span
+                        aria-hidden="true"
+                        className={`planet-build-card__count${buildableCount === 0 ? ' planet-build-card__count--short' : ''}`}
+                      >
+                        {buildableCount > 0 ? `×${buildableCount > 99 ? '99+' : buildableCount}` : '缺料'}
                       </span>
-                    ))}
+                    ) : null}
                   </span>
-                ) : null}
-              </button>
+                  {!locked ? (
+                    <span aria-hidden="true" className="planet-build-card__name">
+                      {name}
+                    </span>
+                  ) : null}
+                  {locked ? (
+                    <span
+                      className="planet-build-card__unlock"
+                      title={unlockCondition ? `需研究：${unlockCondition}` : '需研究'}
+                      aria-hidden="true"
+                    >
+                      {unlockCondition ? <Lock className="planet-build-card__unlock-lock" size={8} strokeWidth={2.5} /> : null}
+                      {unlockCondition || '需研究'}
+                    </span>
+                  ) : items.length > 0 ? (
+                    <span aria-hidden="true" className="planet-build-card__cost">
+                      {items.map((item) => (
+                        <span key={item.item_id} className={`planet-build-card__cost-item${item.short ? ' is-short' : ''}`}>
+                          <Icon iconKey={item.item_id} size={9} />
+                          {item.owned}/{item.quantity}
+                        </span>
+                      ))}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
             );
           })}
         </div>
+
+        <div className="planet-build-bar__actions" role="group" aria-label="快捷工具">
+          <button
+            aria-label="吸管吸取 (Q)"
+            className="planet-build-bar__action-pill"
+            data-testid="planet-build-pipette"
+            onClick={() => {
+              sfx.uiClick();
+              onPipetteTrigger?.();
+            }}
+            title="吸取鼠标或选中建筑的类型与朝向 (Q)"
+            type="button"
+          >
+            <Pipette aria-hidden="true" size={13} strokeWidth={2} />
+            <span className="planet-build-bar__action-label">吸取</span>
+            <kbd className="planet-build-bar__action-kbd">Q</kbd>
+          </button>
+          <button
+            aria-label="拆除模式 (X)"
+            aria-pressed={demolishMode}
+            className={`planet-build-bar__action-pill planet-build-bar__action-pill--demolish${demolishMode ? ' is-active' : ''}`}
+            data-testid="planet-build-demolish"
+            onClick={() => {
+              sfx.uiClick();
+              toggleDemolishMode();
+            }}
+            title="切换拆除模式：点击或框选批量拆除己方建筑 (X)"
+            type="button"
+          >
+            <Trash2 aria-hidden="true" size={13} strokeWidth={2} />
+            <span className="planet-build-bar__action-label">拆除</span>
+            <kbd className="planet-build-bar__action-kbd">X</kbd>
+          </button>
+        </div>
+
         <div className="planet-build-bar__tools">
+          <button
+            aria-label="快捷键速查 (?)"
+            className="planet-build-bar__tool"
+            data-testid="planet-build-hotkeys-btn"
+            onClick={() => {
+              sfx.uiClick();
+              toggleHotkeyHelp();
+            }}
+            title="打开操作快捷键速查表 (?)"
+            type="button"
+          >
+            <HelpCircle aria-hidden="true" size={14} strokeWidth={2} />
+          </button>
           <button
             aria-expanded={categoriesOpen}
             aria-label={categoriesOpen ? '收起分类页签' : '展开分类页签'}
@@ -548,7 +870,6 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
           >
             <ChevronDown aria-hidden="true" className={categoriesOpen ? 'is-open' : ''} size={14} strokeWidth={2} />
           </button>
-          {/* 未解锁建筑现在按分类常驻（灰化卡 + 需研究），这个开关只再放出 debugOnly 建筑。 */}
           <button
             aria-expanded={showLocked}
             aria-label={showLocked ? '隐藏调试建筑' : '显示调试建筑'}
@@ -573,9 +894,30 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
           </button>
         </div>
       </div>
-      {/* 未解锁卡被点（试玩 1016 U6）：不进建造模式，状态行写「需研究：科技名」，
-          并给一条去科技树的路由入口（纯跳转，不发命令）。 */}
-      {!buildMode && lockedNoticeEntry ? (
+
+      {/* 拆除模式状态行 */}
+      {demolishMode ? (
+        <div className="planet-build-bar__footer planet-build-bar__footer--demolish" data-testid="planet-build-demolish-bar">
+          <div className="planet-build-bar__status">
+            <span className="planet-build-bar__shortage" role="status">
+              拆除模式：点击己方建筑或框选批量拆除 · 右键 / Esc / X 退出
+            </span>
+            <button
+              className="planet-build-bar__control"
+              onClick={() => {
+                sfx.uiClick();
+                exitInteractionMode();
+              }}
+              type="button"
+            >
+              退出拆除
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 未解锁卡被点：状态行写「需研究：科技名」并给去科技树入口。 */}
+      {!buildMode && !demolishMode && lockedNoticeEntry ? (
         <div className="planet-build-bar__footer" data-testid="planet-build-locked">
           <div className="planet-build-bar__status">
             <span className="planet-build-bar__locked" role="status">
@@ -600,8 +942,8 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
           </div>
         </div>
       ) : null}
-      {/* 底部提示行只在**选中了建筑**时显示（放置/缺料/方向/配方）；
-          未选中的「选择建筑类型后在地图上点击放置」是常驻噪音，已删（§3.2 复核）。 */}
+
+      {/* 建造模式状态行 */}
       {buildMode ? (
         <div className="planet-build-bar__footer">
           <div className="planet-build-bar__status">
@@ -612,10 +954,12 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
             ) : (
               <span className="planet-build-bar__hint">
                 {sorterMode
-                  ? `放置 ${translateBuildingType(activeBuildingType ?? '')}：R 旋转（ghost 上的绿色箭头 = 取货端 → 放货端），移动鼠标预览，点击放置，右键/Esc 退出`
+                  ? `放置 ${translateBuildingType(activeBuildingType ?? '', activeEntry?.name)}：拖拽连接源→目标，或 R 旋转（蓝色进料 → 琥珀出料），右键/Esc 退出`
                   : beltMode
-                    ? `放置 ${translateBuildingType(activeBuildingType ?? '')}：移动鼠标预览，按住左键拖拽连续铺带；PageUp/PageDown 调整目标高度（0–${MAX_BELT_ELEVATION} 层，拖拽中改高度后续格子自动起坡/落坡），右键/Esc 退出`
-                    : `放置 ${translateBuildingType(activeBuildingType ?? '')}：移动鼠标预览（ghost 上的箭头 = 物流方向），点击放置，右键/Esc 退出`}
+                    ? `放置 ${translateBuildingType(activeBuildingType ?? '', activeEntry?.name)}：按住左键拖拽铺带 · Tab 切换拐角 · PageUp/PageDown 调整目标高度（0–${MAX_BELT_ELEVATION} 层），右键/Esc 退出`
+                    : activeDirectional
+                      ? `放置 ${translateBuildingType(activeBuildingType ?? '', activeEntry?.name)}：移动鼠标预览（蓝色进料 → 琥珀出料 · R 旋转），Shift 拖拽连建，右键/Esc 退出`
+                      : `放置 ${translateBuildingType(activeBuildingType ?? '', activeEntry?.name)}：移动鼠标预览，点击放置，Shift 拖拽连建，右键/Esc 退出`}
               </span>
             )}
             <button
@@ -625,8 +969,6 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
               onClick={cycleBeltDirection}
               data-testid="planet-build-direction"
             >
-              {/* 方位口径统一（试玩 1016 U3）：传送带与分拣器都写中文方位，不再一套显角度一套显方位。
-                  分拣器写「朝向 东（从西取 → 往东放）」：朝向 = 放货端（正面），与机械臂/箭头一致。 */}
               {beltMode
                 ? `方向：${DIRECTION_LABELS[buildDirection]}`
                 : (() => {
@@ -636,7 +978,6 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
                       : `朝向：${DIRECTION_NAMES[facing]}`;
                   })()} · R 旋转
             </button>
-            {/* 误点 R 把带子铺反后不必再循环 3–4 次（试玩 1016 U-1）：一键回到默认朝向。 */}
             <button
               className="planet-build-bar__control"
               type="button"
@@ -647,8 +988,6 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
               重置朝向
             </button>
             {beltMode ? (
-              // 第 19 轮 §3.5：传送带目标高度。PageUp/PageDown 与 ▲▼ 同一动作；
-              // 拖拽中途改高度，后续格子按每格 ±1 自动起坡/落坡。
               <span className="planet-build-bar__elevation" data-testid="planet-build-elevation">
                 <span className="planet-build-bar__elevation-label">高度 {buildElevation}</span>
                 <button
@@ -689,8 +1028,9 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
           </div>
         </div>
       ) : null}
-      {/* 未绑定机甲：点建造卡后给原因（不发命令）；已绑定时自动收起。 */}
-      {!buildMode && unboundNotice && mechaUnbound ? (
+
+      {/* 未绑定机甲：点建造卡后给原因。 */}
+      {!buildMode && !demolishMode && unboundNotice && mechaUnbound ? (
         <div className="planet-build-bar__footer" data-testid="planet-build-unbound">
           <div className="planet-build-bar__status">
             <span className="planet-build-bar__shortage" role="status">
@@ -706,8 +1046,9 @@ export function PlanetBuildBar({ catalog, planet, summary, dimensional = false, 
           </div>
         </div>
       ) : null}
-      {/* 缺料卡被点：不进建造模式，只把「还缺什么」摊开（试玩 1016 摩擦 1）。 */}
-      {shortageNotice && shortageEntry && shortageMissing.length > 0 ? (
+
+      {/* 缺料卡被点：不进建造模式，只把「还缺什么」摊开。 */}
+      {!demolishMode && shortageNotice && shortageEntry && shortageMissing.length > 0 ? (
         <div className="planet-build-bar__footer" data-testid="planet-build-card-shortage">
           <div className="planet-build-bar__status">
             <span className="planet-build-bar__shortage" role="alert">

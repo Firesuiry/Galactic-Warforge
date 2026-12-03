@@ -61,10 +61,10 @@
   padding: 3px 7px;
 }
 
-/* 底部 3D 建造底座：精密黑曜石玻璃坞 + 硬件槽位卡片 */
+/* 底部 3D 建造底座：精密黑曜石玻璃坞 + DSP 硬件槽位卡片 */
 .planet-map-shell--3d .planet-build-bar {
   background:
-    linear-gradient(180deg, rgba(14, 24, 38, 0.84), rgba(6, 12, 22, 0.88));
+    linear-gradient(180deg, rgba(14, 24, 38, 0.86), rgba(6, 12, 22, 0.90));
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--border-strong);
@@ -73,18 +73,45 @@
 }
 
 .planet-map-shell--3d .planet-build-card {
-  width: 84px;
-  min-width: 84px;
+  width: 78px;
+  min-width: 78px;
   height: 76px;
   padding: 0;
   border-radius: var(--radius-sm);
   background:
-    radial-gradient(ellipse 85% 65% at 50% 24%, rgba(120, 190, 232, 0.12), transparent 72%),
-    linear-gradient(180deg, rgba(20, 34, 52, 0.78), rgba(9, 16, 28, 0.90));
+    radial-gradient(ellipse 85% 65% at 50% 22%, rgba(120, 190, 232, 0.12), transparent 72%),
+    linear-gradient(180deg, rgba(20, 34, 52, 0.78), rgba(9, 16, 28, 0.92));
   border-color: var(--border);
   box-shadow:
     inset 0 1px 0 rgba(214, 240, 255, 0.09),
     0 2px 6px rgba(0, 0, 0, 0.34);
+}
+
+/* 3D 未解锁卡：紧凑低对比芯片，不抢占已解锁建造槽位的视觉与横向空间 */
+.planet-map-shell--3d .planet-build-card--locked {
+  width: 54px;
+  min-width: 54px;
+  height: 68px;
+  background:
+    linear-gradient(180deg, rgba(13, 21, 34, 0.62), rgba(7, 12, 22, 0.76));
+  border-color: rgba(132, 182, 218, 0.14);
+}
+
+.planet-map-shell--3d .planet-build-bar--compact .planet-build-card {
+  width: 68px;
+  min-width: 68px;
+  height: 54px;
+}
+
+.planet-map-shell--3d .planet-build-bar--compact .planet-build-card--locked {
+  width: 46px;
+  min-width: 46px;
+  height: 54px;
+}
+
+.planet-map-shell--3d .planet-build-bar--compact .planet-build-card__cost,
+.planet-map-shell--3d .planet-build-bar--compact .planet-build-card__unlock {
+  display: none;
 }
 
 .planet-map-shell--3d .planet-build-card:hover:not(:disabled) {
@@ -112,33 +139,47 @@
 
 .planet-map-shell--3d .planet-build-card__icon {
   width: 100%;
-  height: 58px;
+  height: 40px;
   background: none;
   box-shadow: none;
   border: 0;
 }
 
-.planet-map-shell--3d .planet-build-card .planet-build-card__icon svg {
-  width: 44px;
-  height: 44px;
+.planet-map-shell--3d .planet-build-card--locked .planet-build-card__icon {
+  height: 36px;
 }
 
-/* 小锁角标必须保持 10px，不被上方 44px 规则波及 */
+.planet-map-shell--3d .planet-build-card .planet-build-card__icon svg {
+  width: 30px;
+  height: 30px;
+}
+
+.planet-map-shell--3d .planet-build-card--locked .planet-build-card__icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+/* 小锁与钉选角标必须保持小尺寸，不被上方图标放大规则波及 */
 .planet-map-shell--3d .planet-build-card .planet-build-card__icon .planet-build-card__lock {
   width: 10px;
   height: 10px;
 }
 
+.planet-map-shell--3d .planet-build-card .planet-build-card__icon .planet-build-card__pin-badge {
+  width: 9px;
+  height: 9px;
+}
+
 .planet-map-shell--3d .planet-build-card__hotkey {
-  left: 4px;
-  top: 4px;
+  left: 3px;
+  top: 3px;
   padding: 1px 4px;
   border-radius: var(--radius-xs);
   border: 1px solid rgba(154, 198, 232, 0.22);
-  background: rgba(5, 10, 18, 0.80);
-  font-size: 10px;
+  background: rgba(5, 10, 18, 0.84);
+  font-size: 9.5px;
   color: var(--text-muted);
-  opacity: 0.95;
+  opacity: 0.96;
 }
 
 .planet-map-shell--3d .planet-build-card--active .planet-build-card__hotkey {
@@ -147,17 +188,22 @@
 }
 
 .planet-build-card__model {
-  width: 78px;
-  height: 68px;
+  width: 44px;
+  height: 38px;
   display: block;
   object-fit: contain;
   pointer-events: none;
-  filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.62));
+  filter: drop-shadow(0 3px 5px rgba(0, 0, 0, 0.62));
   transition: transform var(--dur-fast) var(--ease);
 }
 
+.planet-build-card--locked .planet-build-card__model {
+  width: 32px;
+  height: 30px;
+}
+
 .planet-map-shell--3d .planet-build-card:hover:not(:disabled) .planet-build-card__model {
-  transform: scale(1.04);
+  transform: scale(1.06);
 }
 
 .planet-map-shell--3d .planet-build-group__label {
@@ -363,7 +409,7 @@
   z-index: 6;
 }
 
-/* 悬停浮动遥测提示：通透磨砂玻璃 + 阵营左侧色条 */
+/* 悬停浮动遥测提示：通透磨砂玻璃 + 阵营左侧色条 + DSP 遥测芯片 */
 .planet-hover-tip {
   position: absolute;
   left: 0;
@@ -372,10 +418,10 @@
   pointer-events: none;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 96px;
-  max-width: 240px;
-  padding: 6px 10px;
+  gap: 4px;
+  min-width: 112px;
+  max-width: 276px;
+  padding: 7px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   border-left: 2.5px solid var(--accent);
@@ -386,6 +432,13 @@
   font-size: 11px;
   line-height: 1.35;
   color: var(--text);
+}
+
+.planet-hover-tip__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   white-space: nowrap;
 }
 
@@ -418,6 +471,77 @@
 .planet-hover-tip__owner--enemy { color: var(--amber); }
 .planet-hover-tip__owner--fog_neutral { color: #c4b5f2; }
 .planet-hover-tip__owner--fog_hostile { color: var(--danger); }
+
+.planet-hover-tip__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 1px;
+}
+
+.planet-hover-tip__chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-2);
+  background: rgba(16, 28, 44, 0.72);
+  font-size: 10px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.planet-hover-tip__chip--ore {
+  border-color: rgba(94, 230, 168, 0.38);
+  background: rgba(12, 42, 30, 0.65);
+  color: #b9f8d8;
+}
+
+.planet-hover-tip__chip--recipe {
+  border-color: rgba(56, 226, 208, 0.36);
+  background: rgba(10, 38, 44, 0.65);
+  color: #b8f6ef;
+}
+
+.planet-hover-tip__chip--power {
+  border-color: rgba(242, 184, 87, 0.36);
+  background: rgba(44, 32, 12, 0.64);
+  color: #ffe2a8;
+}
+
+.planet-hover-tip__chip--power-warn {
+  border-color: rgba(255, 92, 102, 0.48);
+  background: rgba(52, 14, 18, 0.72);
+  color: #ffc2c6;
+}
+
+.planet-hover-tip__chip--storage {
+  border-color: rgba(148, 206, 240, 0.28);
+  color: #c8def2;
+}
+
+.planet-hover-tip__hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 3px;
+  border-top: 1px solid var(--line-1);
+}
+
+.planet-hover-tip__hint {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(154, 198, 232, 0.18);
+  background: rgba(6, 12, 22, 0.85);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 
 /* 未解锁卡（3D 卡 84×76，两行科技名更宽裕；小锁贴右上角） */
 .planet-map-shell--3d .planet-build-card__unlock {

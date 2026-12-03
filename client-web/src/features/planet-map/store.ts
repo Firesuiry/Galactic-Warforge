@@ -18,6 +18,7 @@ export type UnitOrderMode = 'attack_move' | 'patrol' | 'guard';
  * 地图交互模式：决定地图点击的语义。
  * - inspect：默认，点选查看详情；有单位选中时右键=情境指令（点地移动/点敌攻击）
  * - build：建造模式，悬停显示幽灵 footprint，点击直接下达建造命令
+ * - demolish：拆除模式（X），点击或框选批量拆除己方建筑
  * - move：为当前选中单位（store.selectedUnits）选择移动目标点
  * - attack：为当前选中单位选择攻击目标
  * - unit_order：为当前选中单位选择 attack_move/patrol/guard 的目标点/目标实体
@@ -39,6 +40,7 @@ export type PlanetInteractionMode =
      */
     elevation?: number;
   }
+  | { kind: 'demolish' }
   | { kind: 'move' }
   | { kind: 'attack' }
   | { kind: 'unit_order'; order: UnitOrderMode }
@@ -47,6 +49,7 @@ export type PlanetInteractionMode =
   | { kind: 'theater_zone'; theaterId: string; zoneType: WarTheaterZoneType };
 
 export const INSPECT_MODE: PlanetInteractionMode = { kind: 'inspect' };
+export const DEMOLISH_MODE: PlanetInteractionMode = { kind: 'demolish' };
 
 /**
  * 3D 行星页的总览请求口径（R20-D：2D 缩放档退役后只剩这一档）。
@@ -131,6 +134,10 @@ export const CONTROL_GROUP_COUNT = 9;
  * 也不能像以前那样由「抽屉打开」单向下压后永久留在收起态。
  */
 const BUILD_BAR_DOCKED_KEY = 'siliconworld-build-bar-docked';
+const RECENT_BUILDINGS_KEY = 'siliconworld-recent-buildings';
+const PINNED_BUILDINGS_KEY = 'siliconworld-pinned-buildings';
+export const MAX_RECENT_BUILDINGS = 6;
+export const MAX_PINNED_BUILDINGS = 6;
 
 function readDockedPreference(): boolean {
   try {
@@ -143,6 +150,35 @@ function readDockedPreference(): boolean {
 function writeDockedPreference(docked: boolean): void {
   try {
     window.localStorage.setItem(BUILD_BAR_DOCKED_KEY, docked ? '1' : '0');
+  } catch {
+    // 隐私模式等场景下忽略持久化失败
+  }
+}
+
+function readBuildingListPreference(key: string, maxItems: number): string[] {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim() && !seen.has(item)) {
+        seen.add(item);
+        result.push(item);
+        if (result.length >= maxItems) break;
+      }
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+function writeBuildingListPreference(key: string, items: readonly string[]): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(items));
   } catch {
     // 隐私模式等场景下忽略持久化失败
   }
@@ -183,6 +219,14 @@ interface PlanetViewState {
   buildBarDocked: boolean;
   /** 桌面端是否展开分类页签（DSP 式快捷栏：收起只留一行图标格）。 */
   buildBarCategoriesOpen: boolean;
+  /** 传送带拖拽 L 型拐角方向翻转（Tab 切换）。 */
+  beltCornerFlip: boolean;
+  /** 最近建造的建筑类型（最多 6 项，localStorage 持久化）。 */
+  recentBuildings: string[];
+  /** 玩家钉选的常用建筑类型（最多 6 项，localStorage 持久化）。 */
+  pinnedBuildings: string[];
+  /** 快捷键速查模态框开关（? 键切换）。 */
+  hotkeyHelpOpen: boolean;
   /**
    * 个人制造（手搓）下拉框选中的配方 id。
    *
@@ -226,6 +270,22 @@ interface PlanetViewActions {
   adjustBuildElevation: (delta: number) => void;
   /** 退出当前交互模式回到 inspect（Esc/右键）。 */
   exitInteractionMode: () => void;
+  /** 进入拆除模式（X）。 */
+  enterDemolishMode: () => void;
+  /** 切换拆除模式（已在拆除模式时退出回到 inspect）。 */
+  toggleDemolishMode: () => void;
+  /** 翻转传送带 L 型拐角方向（Tab）。 */
+  toggleBeltCornerFlip: () => void;
+  /** 显式设置传送带 L 型拐角方向。 */
+  setBeltCornerFlip: (flipped: boolean) => void;
+  /** 记录最近使用的建筑类型（置顶去重、最多 6 项，持久化到 localStorage）。 */
+  recordRecentBuilding: (buildingId: string) => void;
+  /** 钉选 / 取消钉选快捷栏建筑（最多 6 项，持久化到 localStorage）。 */
+  togglePinBuilding: (buildingId: string) => void;
+  /** 显式设置快捷键速查表开关。 */
+  setHotkeyHelpOpen: (open: boolean) => void;
+  /** 切换快捷键速查表开关（?）。 */
+  toggleHotkeyHelp: () => void;
   setSceneWindow: (sceneWindow: PlanetSceneWindow) => void;
   setLayers: (layers: Partial<PlanetLayerState>) => void;
   setSseStatus: (status: SseStatus) => void;
@@ -280,9 +340,12 @@ function createDefaultSceneWindow(): PlanetSceneWindow {
  * 初始加载时的偏好快照）。
  */
 function resetKeepingPreferences(planetId: string): PlanetViewState {
+  const current = usePlanetViewStore.getState();
   return {
     ...createInitialState(planetId),
-    buildBarDocked: usePlanetViewStore.getState().buildBarDocked,
+    buildBarDocked: current.buildBarDocked,
+    recentBuildings: current.recentBuildings,
+    pinnedBuildings: current.pinnedBuildings,
   };
 }
 
@@ -307,6 +370,10 @@ function createInitialState(planetId = ''): PlanetViewState {
     debugMode: false,
     buildBarDocked: readDockedPreference(),
     buildBarCategoriesOpen: true,
+    beltCornerFlip: false,
+    recentBuildings: readBuildingListPreference(RECENT_BUILDINGS_KEY, MAX_RECENT_BUILDINGS),
+    pinnedBuildings: readBuildingListPreference(PINNED_BUILDINGS_KEY, MAX_PINNED_BUILDINGS),
+    hotkeyHelpOpen: false,
     craftRecipeId: '',
     focusRequest: null,
     homeTile: null,
@@ -383,8 +450,20 @@ export const usePlanetViewStore = create<PlanetViewStore>()((set) => ({
     set({ interactionMode });
   },
   beginBuild: (mode) => {
-    // 切换建筑类型 → 高度归零：缺省字段即 0（不写 elevation:0，保持旧模式对象形状）。
-    set({ interactionMode: { ...mode, elevation: undefined } });
+    // 切换建筑类型 → 高度归零：缺省字段即 0（不写 elevation:0，保持旧模式对象形状），同时记入最近使用。
+    set((state) => {
+      const id = mode.buildingType.trim();
+      const nextRecent = id
+        ? [id, ...state.recentBuildings.filter((item) => item !== id)].slice(0, MAX_RECENT_BUILDINGS)
+        : state.recentBuildings;
+      if (nextRecent !== state.recentBuildings) {
+        writeBuildingListPreference(RECENT_BUILDINGS_KEY, nextRecent);
+      }
+      return {
+        interactionMode: { ...mode, elevation: undefined },
+        recentBuildings: nextRecent,
+      };
+    });
   },
   adjustBuildElevation: (delta) => {
     set((state) => {
@@ -397,6 +476,47 @@ export const usePlanetViewStore = create<PlanetViewStore>()((set) => ({
   },
   exitInteractionMode: () => {
     set({ interactionMode: INSPECT_MODE });
+  },
+  enterDemolishMode: () => {
+    set({ interactionMode: DEMOLISH_MODE });
+  },
+  toggleDemolishMode: () => {
+    set((state) => ({
+      interactionMode: state.interactionMode.kind === 'demolish' ? INSPECT_MODE : DEMOLISH_MODE,
+    }));
+  },
+  toggleBeltCornerFlip: () => {
+    set((state) => ({ beltCornerFlip: !state.beltCornerFlip }));
+  },
+  setBeltCornerFlip: (beltCornerFlip) => {
+    set({ beltCornerFlip });
+  },
+  recordRecentBuilding: (buildingId) => {
+    const id = buildingId.trim();
+    if (!id) return;
+    set((state) => {
+      const next = [id, ...state.recentBuildings.filter((item) => item !== id)].slice(0, MAX_RECENT_BUILDINGS);
+      writeBuildingListPreference(RECENT_BUILDINGS_KEY, next);
+      return { recentBuildings: next };
+    });
+  },
+  togglePinBuilding: (buildingId) => {
+    const id = buildingId.trim();
+    if (!id) return;
+    set((state) => {
+      const exists = state.pinnedBuildings.includes(id);
+      const next = exists
+        ? state.pinnedBuildings.filter((item) => item !== id)
+        : [id, ...state.pinnedBuildings].slice(0, MAX_PINNED_BUILDINGS);
+      writeBuildingListPreference(PINNED_BUILDINGS_KEY, next);
+      return { pinnedBuildings: next };
+    });
+  },
+  setHotkeyHelpOpen: (hotkeyHelpOpen) => {
+    set({ hotkeyHelpOpen });
+  },
+  toggleHotkeyHelp: () => {
+    set((state) => ({ hotkeyHelpOpen: !state.hotkeyHelpOpen }));
   },
   setSceneWindow: (sceneWindow) => {
     set((state) => (
@@ -479,38 +599,51 @@ export const usePlanetViewStore = create<PlanetViewStore>()((set) => ({
 }));
 
 export function resetPlanetViewStore() {
+  const current = usePlanetViewStore.getState();
   usePlanetViewStore.setState({
-    // 收起态是持久化偏好：测试里 reset 不该把它拉回默认（与 resetForPlanet 同口径）。
+    // 测试重置清零内存态偏好，避免跨用例污染（与 buildBarDocked 同口径）。
     ...createInitialState(),
     buildBarDocked: false,
-    resetForPlanet: usePlanetViewStore.getState().resetForPlanet,
-    toggleLayer: usePlanetViewStore.getState().toggleLayer,
-    setHoveredTile: usePlanetViewStore.getState().setHoveredTile,
-    setBuildBarDocked: usePlanetViewStore.getState().setBuildBarDocked,
-    setBuildBarCategoriesOpen: usePlanetViewStore.getState().setBuildBarCategoriesOpen,
-    setCraftRecipeId: usePlanetViewStore.getState().setCraftRecipeId,
-    setSelected: usePlanetViewStore.getState().setSelected,
-    setSelectedUnits: usePlanetViewStore.getState().setSelectedUnits,
-    setSelectedSquads: usePlanetViewStore.getState().setSelectedSquads,
-    setControlGroup: usePlanetViewStore.getState().setControlGroup,
-    recordIncomingWave: usePlanetViewStore.getState().recordIncomingWave,
-    setInteractionMode: usePlanetViewStore.getState().setInteractionMode,
-    beginBuild: usePlanetViewStore.getState().beginBuild,
-    adjustBuildElevation: usePlanetViewStore.getState().adjustBuildElevation,
-    exitInteractionMode: usePlanetViewStore.getState().exitInteractionMode,
-    setSceneWindow: usePlanetViewStore.getState().setSceneWindow,
-    setLayers: usePlanetViewStore.getState().setLayers,
-    setSseStatus: usePlanetViewStore.getState().setSseStatus,
-    setLastEventId: usePlanetViewStore.getState().setLastEventId,
-    markFullSync: usePlanetViewStore.getState().markFullSync,
-    hydrateRecentEvents: usePlanetViewStore.getState().hydrateRecentEvents,
-    appendRecentEvent: usePlanetViewStore.getState().appendRecentEvent,
-    hydrateRecentAlerts: usePlanetViewStore.getState().hydrateRecentAlerts,
-    appendRecentAlert: usePlanetViewStore.getState().appendRecentAlert,
-    toggleDebugOpen: usePlanetViewStore.getState().toggleDebugOpen,
-    toggleDebugMode: usePlanetViewStore.getState().toggleDebugMode,
-    requestFocus: usePlanetViewStore.getState().requestFocus,
-    consumeFocusRequest: usePlanetViewStore.getState().consumeFocusRequest,
-    setHomeTile: usePlanetViewStore.getState().setHomeTile,
+    beltCornerFlip: false,
+    recentBuildings: [],
+    pinnedBuildings: [],
+    hotkeyHelpOpen: false,
+    resetForPlanet: current.resetForPlanet,
+    toggleLayer: current.toggleLayer,
+    setHoveredTile: current.setHoveredTile,
+    setBuildBarDocked: current.setBuildBarDocked,
+    setBuildBarCategoriesOpen: current.setBuildBarCategoriesOpen,
+    setCraftRecipeId: current.setCraftRecipeId,
+    setSelected: current.setSelected,
+    setSelectedUnits: current.setSelectedUnits,
+    setSelectedSquads: current.setSelectedSquads,
+    setControlGroup: current.setControlGroup,
+    recordIncomingWave: current.recordIncomingWave,
+    setInteractionMode: current.setInteractionMode,
+    beginBuild: current.beginBuild,
+    adjustBuildElevation: current.adjustBuildElevation,
+    exitInteractionMode: current.exitInteractionMode,
+    enterDemolishMode: current.enterDemolishMode,
+    toggleDemolishMode: current.toggleDemolishMode,
+    toggleBeltCornerFlip: current.toggleBeltCornerFlip,
+    setBeltCornerFlip: current.setBeltCornerFlip,
+    recordRecentBuilding: current.recordRecentBuilding,
+    togglePinBuilding: current.togglePinBuilding,
+    setHotkeyHelpOpen: current.setHotkeyHelpOpen,
+    toggleHotkeyHelp: current.toggleHotkeyHelp,
+    setSceneWindow: current.setSceneWindow,
+    setLayers: current.setLayers,
+    setSseStatus: current.setSseStatus,
+    setLastEventId: current.setLastEventId,
+    markFullSync: current.markFullSync,
+    hydrateRecentEvents: current.hydrateRecentEvents,
+    appendRecentEvent: current.appendRecentEvent,
+    hydrateRecentAlerts: current.hydrateRecentAlerts,
+    appendRecentAlert: current.appendRecentAlert,
+    toggleDebugOpen: current.toggleDebugOpen,
+    toggleDebugMode: current.toggleDebugMode,
+    requestFocus: current.requestFocus,
+    consumeFocusRequest: current.consumeFocusRequest,
+    setHomeTile: current.setHomeTile,
   });
 }

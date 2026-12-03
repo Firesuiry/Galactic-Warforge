@@ -217,4 +217,87 @@ describe('PlanetMinimap 右键下令', () => {
     expect(reticle).toHaveAttribute('aria-hidden', 'true');
     expect(document.querySelector('.planet-minimap__footer')).not.toBeNull();
   });
+
+  it('左键按住拖拽在小地图上平滑漫游并调用 onScrubTile，不误触发尾随 click', () => {
+    const onScrubTile = vi.fn();
+    render(<PlanetMinimap fog={makePlanet()} onScrubTile={onScrubTile} planet={makePlanet()} />);
+    const canvas = screen.getByLabelText('行星缩略地图') as HTMLCanvasElement;
+    stubCanvasRect(canvas);
+    const layout = computeLayout(96, 64);
+
+    act(() => {
+      canvas.dispatchEvent(new MouseEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        clientX: layout.offsetX + 10.5 * layout.scale,
+        clientY: layout.offsetY + 10.5 * layout.scale,
+      }));
+    });
+    expect(canvas.className).toContain('planet-minimap__canvas--scrubbing');
+
+    act(() => {
+      canvas.dispatchEvent(new MouseEvent('pointermove', {
+        bubbles: true,
+        clientX: layout.offsetX + 25.5 * layout.scale,
+        clientY: layout.offsetY + 18.5 * layout.scale,
+      }));
+      canvas.dispatchEvent(new MouseEvent('pointermove', {
+        bubbles: true,
+        clientX: layout.offsetX + 40.5 * layout.scale,
+        clientY: layout.offsetY + 30.5 * layout.scale,
+      }));
+      canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    });
+    // 拖拽释放后的 click 应被吞掉，避免重复触发 requestFocus
+    fireEvent.click(canvas, {
+      clientX: layout.offsetX + 40.5 * layout.scale,
+      clientY: layout.offsetY + 30.5 * layout.scale,
+    });
+
+    expect(canvas.className).not.toContain('planet-minimap__canvas--scrubbing');
+    expect(onScrubTile).toHaveBeenCalledTimes(2);
+    expect(onScrubTile).toHaveBeenNthCalledWith(1, { x: 25, y: 18 });
+    expect(onScrubTile).toHaveBeenNthCalledWith(2, { x: 40, y: 30 });
+    expect(usePlanetViewStore.getState().focusRequest).toBeNull();
+  });
+
+  it('传入 cameraLookAt 与 cameraFovRadius 时展示实时坐标并绘制确定性相机准星与视野椭圆', async () => {
+    const { drawCameraReticle } = await import('@/features/planet-map/PlanetMinimap');
+    const ellipse = vi.fn();
+    const arc = vi.fn();
+    const stroke = vi.fn();
+    const fill = vi.fn();
+    const fakeCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      clip: vi.fn(),
+      ellipse,
+      arc,
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke,
+      fill,
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+    } as unknown as CanvasRenderingContext2D;
+
+    const layout = computeLayout(96, 64);
+    drawCameraReticle(fakeCtx, layout, { x: 48, y: 32 }, 18);
+    expect(ellipse).toHaveBeenCalledTimes(1);
+    expect(arc).toHaveBeenCalledTimes(1);
+    expect(stroke).toHaveBeenCalled();
+
+    render(
+      <PlanetMinimap
+        cameraFovRadius={18}
+        cameraLookAt={{ x: 48, y: 32 }}
+        fog={makePlanet()}
+        planet={makePlanet()}
+      />,
+    );
+    expect(screen.getByText('48, 32')).toBeInTheDocument();
+  });
 });

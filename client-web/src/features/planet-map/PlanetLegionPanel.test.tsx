@@ -72,6 +72,26 @@ describe('PlanetLegionPanel', () => {
     await user.click(screen.getByRole('button', { name: '解散' }));
     expect(mockClient.cmdDissolveSquad).toHaveBeenCalledWith('sq-1', 'pl');
   });
+
+  it('支持在标题栏折叠与展开军团列表，并在折叠时保留缺弹角标', async () => {
+    const user = userEvent.setup();
+    render(<PlanetLegionPanel planetId="pl" squads={[legion]} units={units} />);
+
+    const panel = screen.getByTestId('planet-legion-panel');
+    const toggle = screen.getByTestId('planet-legion-toggle');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: /先锋/ })).toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panel.className).toContain('planet-legion-panel--collapsed');
+    expect(screen.queryByRole('button', { name: /先锋/ })).not.toBeInTheDocument();
+    expect(panel).toHaveTextContent('缺弹 1');
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: /先锋/ })).toBeInTheDocument();
+  });
 });
 
 describe('PlanetLegionLayer', () => {

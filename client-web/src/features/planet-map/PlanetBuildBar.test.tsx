@@ -152,7 +152,7 @@ describe('PlanetBuildBar', () => {
    * 测试统一走这个 helper，避免把「页签」当成实现细节写进每条断言。
    */
   async function openCategory(user: ReturnType<typeof userEvent.setup>, label: string) {
-    await user.click(screen.getByRole('tab', { name: new RegExp(`^\\d+\\s*${label}$`) }));
+    await user.click(screen.getByRole('tab', { name: new RegExp(`^(?:F|A)?\\d+\\s*${label}$`) }));
   }
 
   it('选中买不起的卡片时，建造栏立即给出缺料提示（试玩 1014 层 01 P2）', async () => {
@@ -521,9 +521,9 @@ describe('PlanetBuildBar', () => {
       buildingType: 'sorter_mk1',
       direction: 'auto',
     });
-    // 提示行给出朝向语义（第 18 轮：ghost 上是半透明机体 + 一条「取货端 → 放货端」绿色细箭头），
-    // 而不是传送带的「箭头 = 物流方向」。
-    expect(screen.getByText(/绿色箭头 = 取货端 → 放货端/)).toBeInTheDocument();
+    // 提示行给出朝向语义（无英文 ghost，清晰标注蓝色进料 → 琥珀出料与拖拽连接）。
+    expect(screen.getByText(/蓝色进料 → 琥珀出料/)).toBeInTheDocument();
+    expect(screen.queryByText(/ghost/i)).not.toBeInTheDocument();
 
     // 默认朝向（rotation=0 → 北）就写中文方位 + 取/放端，不显示角度（试玩 1016 U3）。
     expect(screen.getByTestId('planet-build-direction')).toHaveTextContent('朝向 北（从南取 → 往北放）');
@@ -643,7 +643,7 @@ describe('PlanetBuildBar 传送带目标高度（§3.5）', () => {
 
   async function enterBeltBuild(user: ReturnType<typeof userEvent.setup>) {
     renderBuildBar(<PlanetBuildBar catalog={catalog} summary={summary} planet={makePlanet()} />);
-    await user.click(screen.getByRole('tab', { name: /^\d+\s*运输$/ }));
+    await user.click(screen.getByRole('tab', { name: /^(?:F|A)?\d+\s*运输$/ }));
     await user.click(screen.getByRole('button', { name: /传送带 Mk.I/ }));
   }
 
@@ -657,7 +657,7 @@ describe('PlanetBuildBar 传送带目标高度（§3.5）', () => {
     expect(screen.getByText(/PageUp\/PageDown 调整目标高度/)).toBeInTheDocument();
 
     // 切到非传送带：高度控件消失（先切回电力分类，当前分类只渲染自己的卡片）
-    await user.click(screen.getByRole('tab', { name: /^\d+\s*电力$/ }));
+    await user.click(screen.getByRole('tab', { name: /^(?:F|A)?\d+\s*电力$/ }));
     await user.click(screen.getByRole('button', { name: /风力发电机/ }));
     expect(screen.queryByTestId('planet-build-elevation')).not.toBeInTheDocument();
   });
@@ -742,5 +742,171 @@ describe('PlanetBuildBar 未绑定机甲（审查 #7 / #14）', () => {
     const detail = screen.getByTestId('planet-build-detail');
     expect(detail).toHaveTextContent('未绑定机甲：先在行星上接管一台');
     expect(detail).not.toHaveTextContent('背包有 / 需要');
+  });
+});
+
+describe('PlanetBuildBar DSP 体验升级（分类不截断 / 1-9选卡 / Ctrl+R防漏 / 名称与库存角标 / Q/X工具）', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    resetPlanetViewStore();
+    useSessionStore.getState().setSession({
+      serverUrl: 'http://localhost:5173',
+      playerId: 'p1',
+      playerKey: 'key_player_1',
+    });
+  });
+
+  it('归并 12+ 服务端分类到 DSP 8 组且绝不截断自定义第 10–12 分类', () => {
+    const twelveCats = [
+      'power', 'power_grid', 'collect', 'transport', 'storage', 'production',
+      'refining', 'chemical', 'research', 'logistics_hub', 'dyson', 'command_signal',
+      'custom_cat_a', 'custom_cat_b',
+    ];
+    const bigCatalog: CatalogView = {
+      items: [],
+      buildings: twelveCats.map((cat, idx) => ({
+        id: `b_${cat}`,
+        name: `建筑 ${idx + 1}`,
+        category: cat,
+        footprint: { width: 1, height: 1 },
+        build_cost: { items: [] },
+        buildable: true,
+        unlock_tech: ['tech-basic-power'],
+        icon_key: 'wind_turbine',
+        color: '#39e6d0',
+      })) as never,
+    };
+    renderBuildBar(<PlanetBuildBar catalog={bigCatalog} summary={summary} planet={makePlanet()} />);
+
+    const tabs = screen.getAllByRole('tab');
+    // 8 组 DSP 分类 + 2 个自定义分类 = 10 个页签，无任何分类被 slice(0, 9) 丢弃
+    expect(tabs.length).toBe(10);
+    expect(tabs[0]).toHaveTextContent('F1');
+    expect(tabs[0]).toHaveTextContent('电力');
+    expect(tabs[7]).toHaveTextContent('F8');
+    expect(tabs[7]).toHaveTextContent('军事');
+    expect(tabs.some((tab) => tab.textContent?.includes('custom_cat_b'))).toBe(true);
+  });
+
+  it('F1–F8 / Alt+数字切分类，数字键 1–9 直接选取当前分类内卡片并尊重 RTS 编队优先级', () => {
+    renderBuildBar(<PlanetBuildBar catalog={catalog} summary={summary} planet={makePlanet()} />);
+
+    // 初始在电力分类，按 F2 切到运输分类（catalog 中顺序：power -> transport -> production -> research）
+    fireEvent.keyDown(window, { key: 'F2' });
+    expect(screen.getByRole('button', { name: /传送带 Mk.I/ })).toBeInTheDocument();
+
+    // 按 2 直接选取第 2 张卡（分拣器 Mk.I）
+    fireEvent.keyDown(window, { key: '2' });
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({
+      kind: 'build',
+      buildingType: 'sorter_mk1',
+    });
+
+    // 若数字 1 已绑定非空 RTS 编队，按 1 不抢走编队（不会切到传送带）
+    usePlanetViewStore.getState().setControlGroup(1, ['u-1']);
+    fireEvent.keyDown(window, { key: '1' });
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({
+      kind: 'build',
+      buildingType: 'sorter_mk1',
+    });
+
+    // Alt+1 切回电力分类
+    fireEvent.keyDown(window, { key: '1', altKey: true });
+    expect(screen.getByRole('button', { name: /风力发电机/ })).toBeInTheDocument();
+  });
+
+  it('R 键严格忽略 ctrl/meta/alt 与 repeat（不拦截 Ctrl+R），并触发 onRotateSound', async () => {
+    const user = userEvent.setup();
+    const onRotateSound = vi.fn();
+    renderBuildBar(
+      <PlanetBuildBar
+        catalog={catalog}
+        onRotateSound={onRotateSound}
+        planet={makePlanet()}
+        summary={summary}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /风力发电机/ }));
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ kind: 'build' });
+
+    // Ctrl+R / Meta+R / Alt+R / repeat 均不得旋转
+    fireEvent.keyDown(window, { key: 'r', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'r', metaKey: true });
+    fireEvent.keyDown(window, { key: 'r', altKey: true });
+    fireEvent.keyDown(window, { key: 'r', repeat: true });
+    expect(onRotateSound).not.toHaveBeenCalled();
+    const beforeMode = usePlanetViewStore.getState().interactionMode;
+    expect(beforeMode.kind).toBe('build');
+    expect(beforeMode.kind === 'build' ? beforeMode.rotation : -1).toBeUndefined();
+
+    // 纯 R 键正常旋转并触发 onRotateSound
+    fireEvent.keyDown(window, { key: 'r' });
+    expect(onRotateSound).toHaveBeenCalledTimes(1);
+    expect(usePlanetViewStore.getState().interactionMode).toMatchObject({ rotation: 90 });
+  });
+
+  it('卡片直接展示简洁中文名与可建数量角标，且非物流建筑不显示物流方向与 ghost 文案', async () => {
+    const user = userEvent.setup();
+    renderBuildBar(<PlanetBuildBar catalog={catalog} summary={summary} planet={makePlanet()} />);
+
+    // 背包 iron_ingot=20, gear=10，风力发电机需 6 铁块 + 1 齿轮 → 可建 ×3
+    const windCard = screen.getByRole('button', { name: /风力发电机/ });
+    expect(windCard.querySelector('.planet-build-card__name')?.textContent).toBe('风力发电机');
+    expect(windCard.querySelector('.planet-build-card__count')?.textContent).toBe('×3');
+
+    await user.click(windCard);
+    const hint = document.querySelector('.planet-build-bar__hint');
+    expect(hint?.textContent).toContain('放置 风力发电机');
+    expect(hint?.textContent).not.toContain('ghost');
+    expect(hint?.textContent).not.toContain('物流方向');
+    expect(hint?.textContent).not.toContain('蓝色进料');
+  });
+
+  it('吸管 Q / 拆除 X / 快捷键 ? 工具按钮与常用快捷条工作正常', async () => {
+    const user = userEvent.setup();
+    const onPipetteTrigger = vi.fn();
+    renderBuildBar(
+      <PlanetBuildBar
+        catalog={catalog}
+        onPipetteTrigger={onPipetteTrigger}
+        planet={makePlanet()}
+        summary={summary}
+      />,
+    );
+
+    // 初始无最近使用记录，快捷条不渲染（?freeze=1 保持极简）
+    expect(screen.queryByTestId('planet-build-quick-strip')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('planet-build-pipette'));
+    expect(onPipetteTrigger).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByTestId('planet-build-demolish'));
+    expect(usePlanetViewStore.getState().interactionMode).toEqual({ kind: 'demolish' });
+    expect(screen.getByTestId('planet-build-demolish-bar')).toHaveTextContent('拆除模式');
+
+    await user.click(screen.getByTestId('planet-build-hotkeys-btn'));
+    expect(usePlanetViewStore.getState().hotkeyHelpOpen).toBe(true);
+
+    // 进入建造并切换到其他分类后，最近使用的建筑自动出现在跨分类快捷条
+    await user.click(screen.getByRole('button', { name: /风力发电机/ }));
+    fireEvent.keyDown(window, { key: 'F2' });
+    expect(screen.getByTestId('planet-build-quick-strip')).toBeInTheDocument();
+    expect(document.querySelector('[data-quick-building-id="wind_turbine"]')).not.toBeNull();
+  });
+
+  it('compactWhenUnitSelected 在选中单位且空闲时收紧建造栏并隐藏分类行', () => {
+    usePlanetViewStore.getState().setSelectedUnits(['u-1']);
+    const { container } = renderBuildBar(
+      <PlanetBuildBar
+        catalog={catalog}
+        compactWhenUnitSelected
+        planet={makePlanet()}
+        summary={summary}
+      />,
+    );
+    const bar = container.querySelector('.planet-build-bar')!;
+    expect(bar.className).toContain('planet-build-bar--compact');
+    expect(bar.querySelector('.planet-build-bar__categories')).toBeNull();
   });
 });

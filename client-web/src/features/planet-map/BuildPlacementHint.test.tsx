@@ -248,3 +248,121 @@ describe('BuildPlacementHint 采集建筑「将开采哪一种矿」（第 16 �
     expect(mining.className).toContain('build-placement-hint--mining-mixed');
   });
 });
+
+describe('BuildPlacementHint DSP 光标胶囊升级（边缘钳制 / 矿脉计数 / 传送带 / 连建 / 分拣器 / 拆除）', () => {
+  const dspCatalog = {
+    buildings: [
+      { id: 'wind_turbine', name: '风力涡轮机', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 6 }] } },
+      { id: 'mining_machine', name: '采矿机', buildable: true, requires_resource_node: true, coverage_radius: 1, footprint: { width: 3, height: 3 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 4 }] } },
+      { id: 'conveyor_belt_mk1', name: '传送带 Mk.I', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 2 }] } },
+      { id: 'sorter_mk1', name: '分拣器 Mk.I', buildable: true, footprint: { width: 1, height: 1 }, build_cost: { items: [{ item_id: 'iron_ingot', quantity: 1 }] } },
+    ],
+    items: [
+      { id: 'iron_ingot', name: '铁块' },
+      { id: 'iron_ore', name: '铁矿' },
+    ],
+  } as never;
+
+  beforeEach(() => {
+    resetPlanetViewStore();
+  });
+
+  it('矿机合法落点醒目展示 +N 矿脉计数', () => {
+    usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'mining_machine', direction: 'auto' });
+    const planet = makePlanet();
+    planet.resources = [
+      { id: 'r1', planet_id: 'planet-1-1', kind: 'iron_ore', behavior: 'finite', position: { x: 6, y: 7, z: 0 }, remaining: 100 },
+      { id: 'r2', planet_id: 'planet-1-1', kind: 'iron_ore', behavior: 'finite', position: { x: 7, y: 7, z: 0 }, remaining: 100 },
+      { id: 'r3', planet_id: 'planet-1-1', kind: 'iron_ore', behavior: 'finite', position: { x: 7, y: 6, z: 0 }, remaining: 100 },
+    ] as never;
+    render(<BuildPlacementHint catalog={dspCatalog} planet={planet} playerId="p1" />);
+    pointAt({ x: 5, y: 6 });
+
+    const hint = screen.getByTestId('build-mining-hint');
+    expect(hint).toHaveTextContent('+3 矿脉');
+    expect(hint).toHaveTextContent('将开采：铁矿');
+  });
+
+  it('传送带拖拽展示段数、总耗材与 Tab 切换拐角', () => {
+    usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'conveyor_belt_mk1', direction: 'east' });
+    render(
+      <BuildPlacementHint
+        beltSegmentCount={8}
+        catalog={dspCatalog}
+        cornerFlipHint="先横后竖"
+        planet={makePlanet()}
+        playerId="p1"
+      />,
+    );
+    pointAt({ x: 5, y: 6 });
+
+    const hint = screen.getByTestId('build-belt-hint');
+    expect(hint).toHaveTextContent('8 格');
+    expect(hint).toHaveTextContent('铁块 ×16');
+    expect(hint).toHaveTextContent('Tab 切换拐角（先横后竖）');
+  });
+
+  it('Shift 连建展示连建数量与总耗材', () => {
+    usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'wind_turbine', direction: 'auto' });
+    render(<BuildPlacementHint catalog={dspCatalog} chainCount={5} planet={makePlanet()} playerId="p1" />);
+    pointAt({ x: 5, y: 6 });
+
+    const hint = screen.getByTestId('build-chain-hint');
+    expect(hint).toHaveTextContent('连建 ×5');
+    expect(hint).toHaveTextContent('铁块 ×30');
+  });
+
+  it('分拣器展示拖拽连接与速度档位', () => {
+    usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'sorter_mk1', direction: 'auto', rotation: 90 });
+    render(<BuildPlacementHint catalog={dspCatalog} planet={makePlanet()} playerId="p1" />);
+    pointAt({ x: 5, y: 6 });
+
+    const hint = screen.getByTestId('build-sorter-hint');
+    expect(hint).toHaveTextContent('分拣器 · 拖拽连接 源→目标');
+    expect(hint).toHaveTextContent('Mk.I · 1.5/s');
+    expect(hint).toHaveTextContent('西→东');
+  });
+
+  it('拆除模式自动识别悬停己方建筑并显示批量拆除提示', () => {
+    usePlanetViewStore.getState().enterDemolishMode();
+    const planet = makePlanet();
+    planet.buildings = {
+      'b-1': {
+        id: 'b-1',
+        type: 'wind_turbine',
+        owner_id: 'p1',
+        position: { x: 5, y: 6, z: 0 },
+        hp: 100,
+        max_hp: 100,
+        runtime: { params: { footprint: { width: 1, height: 1 } } },
+      } as never,
+    };
+    render(<BuildPlacementHint catalog={dspCatalog} planet={planet} playerId="p1" />);
+    pointAt({ x: 5, y: 6 });
+
+    const hint = screen.getByTestId('build-demolish-hint');
+    expect(hint).toHaveTextContent('拆除：风力涡轮机 · 点击或框选批量拆除');
+  });
+
+  it('普通合法建筑展示简洁光标操作胶囊并在贴近右/下视口边缘时自动翻转钳制', () => {
+    usePlanetViewStore.getState().setInteractionMode({ kind: 'build', buildingType: 'wind_turbine', direction: 'auto' });
+    render(<BuildPlacementHint catalog={dspCatalog} planet={makePlanet()} playerId="p1" />);
+    act(() => {
+      usePlanetViewStore.getState().setHoveredTile({ x: 5, y: 6 });
+      window.dispatchEvent(new MouseEvent('pointermove', {
+        bubbles: true,
+        clientX: window.innerWidth - 10,
+        clientY: window.innerHeight - 10,
+      }));
+    });
+
+    const pill = screen.getByTestId('build-cursor-pill');
+    expect(pill).toHaveTextContent('风力涡轮机');
+    expect(pill).toHaveTextContent('R 旋转 · Shift 连建');
+    expect(pill).toHaveTextContent('铁块 ×6');
+    const left = parseInt(pill.style.left, 10);
+    const top = parseInt(pill.style.top, 10);
+    expect(left).toBeLessThan(window.innerWidth - 10);
+    expect(top).toBeLessThan(window.innerHeight - 10);
+  });
+});
