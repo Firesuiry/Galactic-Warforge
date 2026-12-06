@@ -1,3 +1,8 @@
 node_modules/
 out/
 dist/
+
+# Generated broadcast footage & TTS wav caches (re-generated from tmp/)
+public/footage/
+public/audio/broadcast/
+public/audio/cast/

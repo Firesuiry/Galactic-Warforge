@@ -79,3 +79,7 @@ develop_tools/sketchfab/node_modules/
 
 # Sketchfab 规整报告（可重跑）
 develop_tools/sketchfab/normalize-report.json
+
+# Runtime PID & local Claude plans
+server/server.pid
+.claude/plans/
