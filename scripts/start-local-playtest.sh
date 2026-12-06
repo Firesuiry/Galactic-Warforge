@@ -6,10 +6,23 @@ RUN_DIR="$ROOT_DIR/.run/local-playtest"
 SERVER_DIR="$ROOT_DIR/server"
 WEB_DIR="$ROOT_DIR/client-web"
 GATEWAY_DIR="$ROOT_DIR/agent-gateway"
-GO_BIN_DIR="/mnt/wsl/data/home/firesuiry/sdk/go1.25.0/bin"
-SERVER_CONFIG_TEMPLATE="$SERVER_DIR/config-dev.yaml"
+# Go 工具链目录：显式 GO_BIN_DIR 优先，否则在常见安装位置里找第一个可用的（本机 /home/firesuiry/sdk/go1.25.0/bin）。
+if [[ -z "${GO_BIN_DIR:-}" ]]; then
+  for candidate in /home/firesuiry/sdk/go1.25.0/bin /usr/local/go/bin /mnt/wsl/data/home/firesuiry/sdk/go1.25.0/bin; do
+    if [[ -x "$candidate/go" ]]; then GO_BIN_DIR="$candidate"; break; fi
+  done
+fi
+if [[ -z "${GO_BIN_DIR:-}" || ! -x "$GO_BIN_DIR/go" ]]; then
+  echo "找不到 Go 工具链：请设置 GO_BIN_DIR=/path/to/go/bin" >&2
+  exit 2
+fi
+# 默认开「大银河」预设（多恒星多行星，见 docs/guide/大银河预设.md）：
+# 换回默认小世界：SERVER_CONFIG_TEMPLATE=server/config-dev.yaml MAP_CONFIG=map.yaml \
+#   SERVER_DATA_DIR=.run/local-playtest/server-data bash scripts/start-local-playtest.sh start
+SERVER_CONFIG_TEMPLATE="${SERVER_CONFIG_TEMPLATE:-$SERVER_DIR/config-galaxy.yaml}"
 SERVER_CONFIG_RUNTIME="$RUN_DIR/server-config.yaml"
-SERVER_DATA_DIR="$RUN_DIR/server-data"
+SERVER_DATA_DIR="${SERVER_DATA_DIR:-$RUN_DIR/server-data-galaxy}"
+MAP_CONFIG="${MAP_CONFIG:-map-galaxy.yaml}"
 
 SERVER_PORT="${SERVER_PORT:-5677}"
 GATEWAY_PORT="${GATEWAY_PORT:-18180}"
@@ -125,7 +138,7 @@ cleanup_ports() {
 
 prepare_server_config() {
   mkdir -p "$SERVER_DATA_DIR"
-  sed -e "s|data_dir: \"data-dev\"|data_dir: \"$SERVER_DATA_DIR\"|" \
+  sed -E -e "s|^  data_dir: .*|  data_dir: \"$SERVER_DATA_DIR\"|" \
       -e "s|^  port: 18080|  port: $SERVER_PORT|" \
       "$SERVER_CONFIG_TEMPLATE" >"$SERVER_CONFIG_RUNTIME"
 }
@@ -137,7 +150,7 @@ start_server() {
   (
     cd "$SERVER_DIR"
     # 直接 exec 编译产物，保证 server.pid 指向真实监听进程（go run 会 fork 出孤儿二进制）
-    nohup bash -c "echo \$\$ > '$RUN_DIR/server.pid'; exec '$RUN_DIR/server-bin' -config '$SERVER_CONFIG_RUNTIME' -map-config map.yaml" \
+    nohup bash -c "echo \$\$ > '$RUN_DIR/server.pid'; exec '$RUN_DIR/server-bin' -config '$SERVER_CONFIG_RUNTIME' -map-config '$MAP_CONFIG'" \
       >"$RUN_DIR/server.log" 2>&1 </dev/null &
   )
   wait_for_http "http://127.0.0.1:$SERVER_PORT/health" "服务端" '"tick"'
@@ -173,9 +186,8 @@ print_summary() {
   agent-gateway: http://127.0.0.1:$GATEWAY_PORT
   web:           http://127.0.0.1:$WEB_PORT/login
 
-试玩账号:
+试玩账号（大银河预设只有 p1；其它预设见 config）:
   p1 / key_player_1
-  p2 / key_player_2
 
 日志目录:
   $RUN_DIR

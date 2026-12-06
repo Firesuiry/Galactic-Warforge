@@ -1,0 +1,121 @@
+# PvP 对战预设（docs/guide/PvP对战要求.md）：两名人类玩家分别出生在
+# 两个恒星系的一颗行星上（map-pvp.yaml：2 星系 × 2 行星），打满一局淘汰制。
+#
+# 定位 = 中局开局：解锁到「驱逐舰」档的全套工业/军工科技 + 中期物资包，
+# 让玩家把精力放在大规模产线、星际物流与舰队/军团对抗上，而不是手搓开局。
+#
+# 启动：
+#   cd server && go run ./cmd/server -config config-pvp.yaml -map-config map-pvp.yaml
+battlefield:
+  map_seed: "pvp-seed-001"
+  max_tick_rate: 10
+  victory_rule: "elimination"
+  initial_active_planet_id: "planet-1-1"
+  construction_region_concurrent_limit: 4
+  load_all_planets: true
+  discover_all: true
+  enemy_difficulty: "off"
+  # 300 分钟封顶按战损计分（正常 60–90 分钟内出胜负）。
+  time_limit_ticks: 180000
+
+players:
+  - player_id: "p1"
+    key: "key_player_1"
+    team_id: "team-1"
+    role: "commander"
+    permissions: ["*"]
+    spawn: {planet_id: "planet-1-1"}
+    bootstrap: &pvp_kit
+      items:
+        # 基建大宗料（开局 ~60 建筑 + 手搓缓冲）
+        - {item_id: iron_ingot, quantity: 600}
+        - {item_id: copper_ingot, quantity: 300}
+        - {item_id: steel, quantity: 300}
+        - {item_id: stone_brick, quantity: 120}
+        - {item_id: titanium_ingot, quantity: 200}
+        - {item_id: gear, quantity: 240}
+        - {item_id: magnetic_coil, quantity: 200}
+        - {item_id: circuit_board, quantity: 300}
+        - {item_id: motor, quantity: 160}
+        - {item_id: engine, quantity: 80}
+        # 中期军工件
+        - {item_id: processor, quantity: 160}
+        - {item_id: titanium_alloy, quantity: 160}
+        - {item_id: frame_material, quantity: 120}
+        - {item_id: microcrystalline_component, quantity: 120}
+        - {item_id: graphene, quantity: 80}
+        - {item_id: carbon_nanotube, quantity: 80}
+        - {item_id: energetic_graphite, quantity: 80}
+        - {item_id: particle_container, quantity: 80}
+        - {item_id: photon_combiner, quantity: 60}
+        - {item_id: titanium_crystal, quantity: 60}
+        - {item_id: quantum_chip, quantity: 60}
+        # 弹药/燃料/运输器
+        - {item_id: ammo_bullet, quantity: 200}
+        - {item_id: shell_set, quantity: 120}
+        - {item_id: ammo_missile, quantity: 120}
+        - {item_id: gravity_missile, quantity: 30}
+        - {item_id: logistics_bot, quantity: 40}
+        - {item_id: logistics_drone, quantity: 40}
+        - {item_id: logistics_vessel, quantity: 24}
+        - {item_id: hydrogen_fuel_rod, quantity: 60}
+        - {item_id: deuterium_fuel_rod, quantity: 60}
+        - {item_id: coal, quantity: 300}
+      completed_techs:
+        - electromagnetism
+        - basic_logistics_system
+        - automatic_metallurgy
+        - basic_assembling_processes
+        - planetary_logistics
+        - distribution_logistics
+        - integrated_logistics
+        - interstellar_logistics
+        - battlefield_analysis
+        - plasma_control
+        - signal_tower
+        - plasma_turret
+        - planetary_shield
+        - prototype
+        - precision_drone
+        - corvette
+        - destroyer
+        - mecha_core
+        - mecha_engine
+  - player_id: "p2"
+    key: "key_player_2"
+    team_id: "team-2"
+    role: "commander"
+    permissions: ["*"]
+    spawn: {planet_id: "planet-2-1"}
+    bootstrap: *pvp_kit
+  # 纯 admin 观察员：无出生点、无物资，只用于 /admin/advance 快进、/checkpoints 存档与
+  # 对局监视（presence 判定只看 HQ/机甲，不影响淘汰结算）。
+  - player_id: "admin"
+    key: "key_admin"
+    team_id: "spectators"
+    role: "admin"
+    permissions: ["*"]
+    # 出生据点放没人用的 planet-2-2，不占玩家主场（presence 只看它自己的 HQ）。
+    spawn: {planet_id: "planet-2-2"}
+
+server:
+  port: 18090
+  checkpoint_dir: "checkpoints-pvp"
+  event_history_limit: 2000
+  snapshot_max_events: 200
+  alert_history_limit: 1000
+  data_dir: "data-pvp"
+  auto_save_interval_seconds: 60
+  snapshot_interval_ticks: 500
+  snapshot_retention_ticks: 30000
+  snapshot_retention_count: 60
+  snapshot_max_bytes: 268435456
+  audit_retention_ticks: 0
+  production_monitor:
+    sample_interval_ticks: 5
+    max_entities_per_sample: 500
+    backlog_warn_ratio: 0.6
+    backlog_critical_ratio: 0.9
+    shortage_ratio: 0.2
+    efficiency_warn_ratio: 0.5
+    alert_cooldown_ticks: 20

@@ -112,3 +112,61 @@ func TestMultiPlanetStarterMechaBindsOnlyStarterPlanet(t *testing.T) {
 		}
 	}
 }
+
+// 大银河预设：load_all_planets + discover_all 把整片银河装进运行时并登记星图，
+// 但开局据点仍然只建在出生行星上（其它行星靠 dispatch_mecha 扩张）。
+func TestLoadAllPlanetsAndDiscoverAll(t *testing.T) {
+	cfg := &config.Config{
+		Battlefield: config.BattlefieldConfig{
+			MapSeed:         "galaxy-load-all-seed",
+			MaxTickRate:     10,
+			LoadAllPlanets:  true,
+			DiscoverAll:     true,
+			EnemyDifficulty: "off",
+		},
+		Players: []config.PlayerConfig{{PlayerID: "p1", Key: "key1"}},
+		Server:  config.ServerConfig{Port: 9999},
+	}
+	mapCfg := &mapconfig.Config{
+		Galaxy: mapconfig.GalaxyConfig{SystemCount: 2, Width: 1000, Height: 1000},
+		System: mapconfig.SystemConfig{PlanetsPerSystem: 3, GasGiantRatio: 0},
+		Planet: mapconfig.PlanetConfig{FaceSize: 24, ResourceDensity: 6},
+	}
+	maps := mapgen.Generate(mapCfg, cfg.Battlefield.MapSeed)
+	core := New(cfg, maps, queue.New(), NewEventBus(), nil)
+
+	if got, want := len(core.worlds), len(maps.PlanetOrder); got != want {
+		t.Fatalf("loaded worlds = %d, want every planet (%d)", got, want)
+	}
+	for _, planetID := range maps.PlanetOrder {
+		if core.WorldForPlanet(planetID) == nil {
+			t.Fatalf("planet %s not loaded", planetID)
+		}
+	}
+
+	starterPlanetID := core.ActivePlanetID()
+	worlds := core.Worlds()
+	for planetID, ws := range worlds {
+		player := ws.Players["p1"]
+		if player == nil {
+			t.Fatalf("%s: player p1 missing", planetID)
+		}
+		if !core.discovery.IsGalaxyDiscovered("p1", maps.PrimaryGalaxyID) {
+			t.Fatalf("discover_all must register the galaxy")
+		}
+		if !core.discovery.IsPlanetDiscovered("p1", planetID) {
+			t.Fatalf("discover_all must register planet %s", planetID)
+		}
+		if planetID == starterPlanetID {
+			continue
+		}
+		if mechaOnPlanet(ws, "p1", planetID) != nil {
+			t.Fatalf("%s: non-starter planet got a starter mecha", planetID)
+		}
+		for _, building := range ws.Buildings {
+			if building != nil && building.OwnerID == "p1" {
+				t.Fatalf("%s: non-starter planet got a starter base", planetID)
+			}
+		}
+	}
+}

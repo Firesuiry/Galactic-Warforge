@@ -1,0 +1,44 @@
+# PvP 对战地图（docs/guide/PvP对战要求.md）：2 个恒星系，每系 1 恒星 2 行星；
+# 两名玩家分别出生在两个星系的一颗行星上（player.spawn.planet_id 指定）。
+# 行星放大：face_size 384 → 每面 384×384 cell（世界 1152×768，是遭遇战 288 的 1.33 倍、
+# 官方 war 144 的 2.67 倍）。
+galaxy:
+  system_count: 2
+  width: 1000
+  height: 1000
+system:
+  planets_per_system: 2
+  gas_giant_ratio: 0
+  max_moons: 2
+planet:
+  face_size: 384
+  resource_density: 9
+  terrain:
+    water_ratio: 0.12
+    lava_ratio: 0.04
+    blocked_ratio: 0.08
+  environment:
+    wind:
+      min: 0.6
+      max: 1.4
+    light:
+      min: 0.6
+      max: 1.5
+    day_length_hours:
+      min: 12
+      max: 48
+    tidal_lock_chance: 0.1
+  resources:
+    rare_chance: 0.08
+    cluster_min: 3
+    cluster_max: 8
+    cluster_radius: 3
+    vein_amount_min: 80000
+    vein_amount_max: 200000
+    vein_yield_min: 2
+    vein_yield_max: 6
+    oil_yield_min: 3
+    oil_yield_max: 8
+    oil_min_yield: 1
+    oil_decay_per_tick: 1
+    renewable_regen_per_tick: 2

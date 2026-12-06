@@ -70,6 +70,9 @@ const (
 	CmdBuildDysonFrame           CommandType = "build_dyson_frame"
 	CmdBuildDysonShell           CommandType = "build_dyson_shell"
 	CmdDemolishDyson             CommandType = "demolish_dyson"
+	// CmdAdminGrantItems 管理员兜底命令：把物品直接放进目标玩家机甲的背包
+	// （绕过背包格数上限）。PvP/试玩救场用——常规对局不走它。
+	CmdAdminGrantItems           CommandType = "admin_grant_items"
 )
 
 // CommandTarget specifies what the command targets

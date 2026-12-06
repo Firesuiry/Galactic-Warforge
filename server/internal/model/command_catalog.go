@@ -466,6 +466,11 @@ var commandSpecs = []CommandStructureSpec{
 		Type:                  CmdDemolishDyson,
 		RequiredPayloadFields: []string{"system_id", "component_type", "component_id"},
 	},
+	{
+		Type:                  CmdAdminGrantItems,
+		RequiredPayloadFields: []string{"player_id", "items"},
+		Constraints:           []string{"管理员兜底：把 items（[{item_id, quantity}]）直接放进目标玩家机甲背包，绕过背包上限；仅 role=admin 可执行（执行器内校验）。PvP/试玩救场通道。"},
+	},
 }
 
 var commandSpecByType = func() map[CommandType]CommandStructureSpec {

@@ -304,6 +304,86 @@ func (gc *GameCore) execAdminGrantItems(ws *model.WorldState, playerID, _ string
 		res.Message = "items 不能为空"
 		return res, nil
 	}
+	granted := make([]model.ItemAmount, 0, len(p.Items))
+	for _, it := range p.Items {
+		if it.ItemID == "" || it.Quantity <= 0 {
+			continue
+		}
+		if _, ok := model.Item(it.ItemID); !ok {
+			continue
+		}
+		granted = append(granted, model.ItemAmount{ItemID: it.ItemID, Quantity: it.Quantity})
+	}
+	if len(granted) == 0 {
+		res.Code = model.CodeValidationFailed
+		res.Message = "items 里没有有效的 {item_id, quantity}"
+		return res, nil
+	}
+	if p.BuildingID != "" {
+		b := ws.Buildings[p.BuildingID]
+		if b == nil {
+			res.Code = model.CodeEntityNotFound
+			res.Message = fmt.Sprintf("未找到建筑 %s", p.BuildingID)
+			return res, nil
+		}
+		if b.OwnerID != p.PlayerID {
+			res.Code = model.CodeNotOwner
+			res.Message = fmt.Sprintf("建筑 %s 不属于玩家 %s", p.BuildingID, p.PlayerID)
+			return res, nil
+		}
+		if b.Storage == nil {
+			res.Code = model.CodeValidationFailed
+			res.Message = "目标建筑没有存储"
+			return res, nil
+		}
+		inv := b.Storage.EnsureInventory()
+		if inv == nil {
+			res.Code = model.CodeValidationFailed
+			res.Message = "目标建筑没有存储"
+			return res, nil
+		}
+		inv.AddItems(granted, 0)
+		res.Status = model.StatusExecuted
+		res.Code = model.CodeOK
+		res.Message = fmt.Sprintf("已向 %s 的建筑 %s 发放 %d 种物品", p.PlayerID, b.ID, len(granted))
+		return res, []*model.GameEvent{{
+			EventType:       model.EvtEntityUpdated,
+			VisibilityScope: p.PlayerID,
+			Payload: map[string]any{
+				"entity_type": "building",
+				"entity_id":   b.ID,
+				"admin_grant": granted,
+			},
+		}}
+	}
+	if p.HubID != "" {
+		industry := target.EnsureWarIndustry()
+		// 需要实际建筑存在且属于该玩家；部署枢纽类型不限——按建筑 ID 直接注入，
+		// 不在客户端图层做能力校验（admin 救场通道）。
+		b := ws.Buildings[p.HubID]
+		if b == nil || b.OwnerID != p.PlayerID {
+			res.Code = model.CodeEntityNotFound
+			res.Message = fmt.Sprintf("未找到玩家 %s 的枢纽建筑 %s", p.PlayerID, p.HubID)
+			return res, nil
+		}
+		hub := ensureWarDeploymentHubState(industry, p.HubID, 0)
+		for _, it := range granted {
+			hub.ReadyPayloads[it.ItemID] += it.Quantity
+		}
+		hub.UpdatedTick = ws.Tick
+		res.Status = model.StatusExecuted
+		res.Code = model.CodeOK
+		res.Message = fmt.Sprintf("已向 %s 的枢纽 %s 注入 %d 种 payload", p.PlayerID, p.HubID, len(granted))
+		return res, []*model.GameEvent{{
+			EventType:       model.EvtEntityUpdated,
+			VisibilityScope: p.PlayerID,
+			Payload: map[string]any{
+				"entity_type": "war_deployment_hub",
+				"entity_id":   p.HubID,
+				"admin_grant": granted,
+			},
+		}}
+	}
 	var record *model.MechaRecord
 	if p.MechaID != "" {
 		record = target.MechaByUnitID(p.MechaID)
@@ -331,18 +411,6 @@ func (gc *GameCore) execAdminGrantItems(ws *model.WorldState, playerID, _ string
 	if record == nil {
 		res.Code = model.CodeEntityNotFound
 		res.Message = fmt.Sprintf("玩家 %s 没有机甲档案", p.PlayerID)
-		return res, nil
-	}
-	granted := make([]model.ItemAmount, 0, len(p.Items))
-	for _, it := range p.Items {
-		if it.ItemID == "" || it.Quantity <= 0 {
-			continue
-		}
-		granted = append(granted, model.ItemAmount{ItemID: it.ItemID, Quantity: it.Quantity})
-	}
-	if len(granted) == 0 {
-		res.Code = model.CodeValidationFailed
-		res.Message = "items 里没有有效的 {item_id, quantity}"
 		return res, nil
 	}
 	record.AddItems(granted, 0)

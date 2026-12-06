@@ -59,18 +59,29 @@ func newPlanetWorld(maps *mapmodel.Universe, planetID string, players map[string
 	return ws
 }
 
-// seedPlayerOutposts 只在出生星球（starterPlanetID，即 battlefield
-// .initial_active_planet_id 指向的行星）给每个玩家建基站、造一台开局机甲并发放
-// bootstrap（契约 §1）。其它已加载行星什么都不建：新行星要靠 dispatch_mecha
-// 把机甲投送过去才站得住脚（投送过去的机甲本身就是据点）。
-func seedPlayerOutposts(ws *model.WorldState, planet *mapmodel.Planet, players []config.PlayerConfig, starterPlanetID string) {
+// seedPlayerOutposts 给落在本行星（positions 里有坐标的玩家）的每个玩家建基站、
+// 造一台开局机甲并发放 bootstrap（契约 §1）。其它玩家什么都不建：新行星要靠
+// dispatch_mecha 把机甲投送过去才站得住脚（投送过去的机甲本身就是据点）。
+// positions 由 worldSpawnPositions 预计算：显式 spawn.x/y 钉死落点，
+// 其余沿用行星 spawn_points/自动散布。
+func seedPlayerOutposts(ws *model.WorldState, planet *mapmodel.Planet, players []config.PlayerConfig, positions map[string]model.Position) {
 	if ws == nil || len(players) == 0 {
 		return
 	}
-	if starterPlanetID == "" || ws.PlanetID != starterPlanetID {
+	var members []config.PlayerConfig
+	var basePositions []model.Position
+	for i := range players {
+		pos, ok := positions[players[i].PlayerID]
+		if !ok {
+			continue
+		}
+		members = append(members, players[i])
+		basePositions = append(basePositions, pos)
+	}
+	players = members
+	if len(players) == 0 {
 		return
 	}
-	basePositions := spawnPositionsFor(ws, planet, players)
 	for i := range basePositions {
 		flattenSpawnArea(ws, planet, basePositions[i], spawnAreaRadius)
 		basePositions[i] = findNearestBuildable(ws, basePositions[i])
@@ -191,6 +202,54 @@ func spawnPositionsFor(ws *model.WorldState, planet *mapmodel.Planet, players []
 		positions[i] = relocateSpawnNearResources(ws, positions[i], mineDist)
 	}
 	return positions
+}
+
+// worldSpawnPositions 计算本世界上每名成员的出生落点。
+// 成员 = 该玩家 spawn.planet_id（缺省 starterPlanetID）等于本行星的人；
+// spawn.x/y 同时给出时钉死落点（须可站），否则沿用行星 spawn_points/自动散布。
+func worldSpawnPositions(cfg *config.Config, ws *model.WorldState, planet *mapmodel.Planet, starterPlanetID string) (map[string]model.Position, error) {
+	var members []config.PlayerConfig
+	var explicit []model.Position
+	for i := range cfg.Players {
+		p := cfg.Players[i]
+		home := p.Spawn.PlanetID
+		if home == "" {
+			home = starterPlanetID
+		}
+		if home != ws.PlanetID {
+			continue
+		}
+		if (p.Spawn.X == nil) != (p.Spawn.Y == nil) {
+			return nil, fmt.Errorf("玩家 %s 的 spawn 坐标不完整：x/y 必须同时给出", p.PlayerID)
+		}
+		members = append(members, p)
+		if p.Spawn.X != nil {
+			explicit = append(explicit, model.Position{X: *p.Spawn.X, Y: *p.Spawn.Y})
+		} else {
+			explicit = append(explicit, model.Position{X: -1, Y: -1})
+		}
+	}
+	if len(members) == 0 {
+		return nil, nil
+	}
+	auto := spawnPositionsFor(ws, planet, members)
+	positions := make(map[string]model.Position, len(members))
+	next := 0
+	for i, p := range members {
+		pos := explicit[i]
+		if pos.X < 0 {
+			if len(auto) > 0 {
+				pos = auto[next%len(auto)]
+				next++
+			} else {
+				pos = model.Position{X: ws.MapWidth / 2, Y: ws.MapHeight / 2}
+			}
+		} else if !ws.InBounds(pos.X, pos.Y) {
+			return nil, fmt.Errorf("玩家 %s 的 spawn 坐标 (%d,%d) 越界 %dx%d", p.PlayerID, pos.X, pos.Y, ws.MapWidth, ws.MapHeight)
+		}
+		positions[p.PlayerID] = pos
+	}
+	return positions, nil
 }
 
 // spawnMineDistance is the max surface graph distance allowed between a spawn and
@@ -420,6 +479,12 @@ func bootstrapInitialRuntimeRegistry(cfg *config.Config, maps *mapmodel.Universe
 		}
 		planetIDs = append(planetIDs, preset.PlanetID)
 	}
+	// 大银河预设：整片银河的行星全部装进运行时（地图与地形本来就在 mapgen 里
+	// 为每颗行星生成，这里只是多建一份可结算/可查询的 WorldState）。出生据点仍然
+	// 只建在出生行星上，其它行星是空的，靠 dispatch_mecha 投送机甲过去站住脚。
+	if cfg.Battlefield.LoadAllPlanets {
+		planetIDs = append(planetIDs, maps.PlanetOrder...)
+	}
 	for _, planetID := range planetIDs {
 		if _, exists := worlds[planetID]; exists {
 			continue
@@ -430,7 +495,11 @@ func bootstrapInitialRuntimeRegistry(cfg *config.Config, maps *mapmodel.Universe
 		}
 		ws.ShareEntityIDs(entityIDs)
 		planet, _ := maps.Planet(planetID)
-		seedPlayerOutposts(ws, planet, cfg.Players, activePlanetID)
+		spawnPositions, err := worldSpawnPositions(cfg, ws, planet, activePlanetID)
+		if err != nil {
+			return PlanetRuntimeRegistry{}, err
+		}
+		seedPlayerOutposts(ws, planet, cfg.Players, spawnPositions)
 		// bootstrap 还会注入开局矿簇并整地，基线必须在这之后重建一次，
 		// 否则读档会把 bootstrap 注入的矿当成「相对基线的差异」丢掉。
 		ws.SetResourceBaseline()
@@ -441,9 +510,19 @@ func bootstrapInitialRuntimeRegistry(cfg *config.Config, maps *mapmodel.Universe
 	}
 	seedWarIndustryAnchors(worlds)
 
-	for _, ps := range players {
-		// F4：新玩家的初始焦点 = 其出生行星（即全局默认活动行星）。
+	for _, pc := range cfg.Players {
+		ps := players[pc.PlayerID]
+		if ps == nil {
+			continue
+		}
+		// F4：新玩家的初始焦点 = 其出生行星；spawn.planet_id 显式指定时以它为准。
 		ps.FocusPlanetID = activePlanetID
+		if pc.Spawn.PlanetID != "" {
+			if worlds[pc.Spawn.PlanetID] == nil {
+				return PlanetRuntimeRegistry{}, fmt.Errorf("玩家 %s 的出生行星 %s 未加载（检查 spawn.planet_id 与 battlefield.load_all_planets）", pc.PlayerID, pc.Spawn.PlanetID)
+			}
+			ps.FocusPlanetID = pc.Spawn.PlanetID
+		}
 	}
 
 	return PlanetRuntimeRegistry{

@@ -71,6 +71,15 @@ type ScenarioBootstrapConfig struct {
 	Systems []ScenarioBootstrapSystemConfig `yaml:"systems,omitempty"`
 }
 
+// PlayerSpawnConfig 钉死单个玩家的出生行星与落点坐标（PvP 跨行星开局用）。
+// planet_id 缺省 = 出生行星（battlefield.initial_active_planet_id）；
+// x/y 缺省 = 沿用行星 spawn_points/自动散布。
+type PlayerSpawnConfig struct {
+	PlanetID string `yaml:"planet_id,omitempty"`
+	X        *int   `yaml:"x,omitempty"`
+	Y        *int   `yaml:"y,omitempty"`
+}
+
 // PlayerConfig holds player identity, auth key, and permissions.
 type PlayerConfig struct {
 	PlayerID    string                `yaml:"player_id"`
@@ -79,6 +88,9 @@ type PlayerConfig struct {
 	Role        string                `yaml:"role"`
 	Permissions []string              `yaml:"permissions"`
 	Bootstrap   PlayerBootstrapConfig `yaml:"bootstrap"`
+	// Spawn 显式指定该玩家的出生行星/落点；缺省全体玩家出生在
+	// battlefield.initial_active_planet_id 指向的行星。
+	Spawn PlayerSpawnConfig `yaml:"spawn,omitempty"`
 	// Bot 遭遇战 AI（A1）：easy|normal|hard，空为人类玩家。
 	// bot 走与玩家相同的命令接口，确定性可重放。
 	Bot string `yaml:"bot,omitempty"`
@@ -110,6 +122,12 @@ type BattlefieldConfig struct {
 	DarkFogCalmTicks int64 `yaml:"dark_fog_calm_ticks,omitempty"`
 	// BotFirstAttackTick bot 军团首次主动进攻的最早 tick（开局发育期），缺省 0 不限。
 	BotFirstAttackTick int64 `yaml:"bot_first_attack_tick,omitempty"`
+	// LoadAllPlanets 新局把所有行星都装进运行时（缺省只装出生星 + 场景预置星）。
+	// 大银河预设用：装好之后任意行星都能直接切焦点、投送机甲、接星际物流。
+	LoadAllPlanets bool `yaml:"load_all_planets,omitempty"`
+	// DiscoverAll 新局把所有星系/行星登记进玩家星图（缺省只登记已加载行星）。
+	// 大银河预设用：不做扫描也能在星图上看到整片银河并点进任意行星。
+	DiscoverAll bool `yaml:"discover_all,omitempty"`
 }
 
 // ServerConfig holds HTTP server settings

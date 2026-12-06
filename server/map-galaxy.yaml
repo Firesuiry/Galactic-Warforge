@@ -1,0 +1,43 @@
+# 大银河预设：8 个恒星系 × 4 颗行星，DSP 式多恒星多行星世界。
+# 面尺寸压到 144（与官方 midgame/war 同口径）——32 颗行星全部装进运行时也扛得住；
+# 每个恒星系的第 2–4 颗行星可能生成气态巨行星/冰封行星（轨道越过雪线才掷骰）。
+galaxy:
+  system_count: 8
+  width: 1400
+  height: 1400
+system:
+  planets_per_system: 4
+  gas_giant_ratio: 0.35
+  max_moons: 4
+planet:
+  face_size: 144
+  resource_density: 9
+  terrain:
+    water_ratio: 0.12
+    lava_ratio: 0.04
+    blocked_ratio: 0.08
+  environment:
+    wind:
+      min: 0.6
+      max: 1.4
+    light:
+      min: 0.6
+      max: 1.5
+    day_length_hours:
+      min: 12
+      max: 48
+    tidal_lock_chance: 0.1
+  resources:
+    rare_chance: 0.08
+    cluster_min: 3
+    cluster_max: 8
+    cluster_radius: 3
+    vein_amount_min: 80
+    vein_amount_max: 200
+    vein_yield_min: 2
+    vein_yield_max: 6
+    oil_yield_min: 3
+    oil_yield_max: 8
+    oil_min_yield: 1
+    oil_decay_per_tick: 1
+    renewable_regen_per_tick: 2

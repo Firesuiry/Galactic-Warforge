@@ -96,6 +96,21 @@ cd server && go run ./cmd/server -config config-war.yaml -map-config map-war.yam
 - `map` 配置的 `spawn_points: [{x, y}]` 可钉住出生点（midgame / war 钉在 `(9,9)` 与 `(132,132)`，遭遇战钉在 `(54,144)` 与 `(231,144)`，都是 cell 坐标）；未配置时自动散布、距边缘至少 8 cell 并就近挪到矿脉旁。
   - 配了 `spawn_points` 的地图在生成末尾还会做一次**可玩性连通性保证**（`mapgen.ensurePlayableConnectivity`，试玩报告 1009 阻断 A）：出生点之间、出生点到争夺中心必须有地面通路（必要时沿最短路开一条尽量窄的走廊）；每个出生点地面路径 72 cell 内保证有铁/铜/煤/石四种开局原矿（缺则 15–24 cell 内补一小簇，簇大小取 `planet.resources.cluster_min`，既不铺满整簇也不放远到基地电塔供不上电）；小于 1800 cell 的孤立陆地会被抹掉资源并改为阻挡地形，避免单位走进去被困。通行判定与运行时一致（只有 `buildable` 地形可走，水/岩浆/blocked 均不可通行，跨面按球面邻接）。回归 `mapgen/connectivity_test.go`（100 个 seed，含 `pt1009-g2`）。
 
+### 大银河预设（`config-galaxy.yaml` + `map-galaxy.yaml`）
+
+```bash
+cd server && go run ./cmd/server -config config-galaxy.yaml -map-config map-galaxy.yaml
+```
+
+- DSP 式多恒星多行星：8 个恒星系 × 4 颗行星（共 32 颗，`face_size` 144、`resource_density` 9）；每个恒星系第 2–4 颗行星按轨道越过雪线掷骰，可能生成气态巨行星 / 冰封行星（系统页行星卡片会标 `气态巨行星` / `ice`）。
+- `battlefield.load_all_planets: true`（缺省 false）：新局把整片银河的行星全部装进运行时。默认只装出生星 + 场景预置星；打开后任意行星都能直接 `dispatch_mecha` 投送机甲、`switch_active_planet` 切焦点、两端建星际物流站互运，不需要等运行时动态加载。
+- `battlefield.discover_all: true`（缺省 false）：新局把整片银河登记进玩家星图（星系 / 恒星系 / 行星全登记）。浏览器端目前没有扫描入口（`scan_*` 只在 CLI），所以大银河预设给「已知银河」；关掉则按默认口径只登记已加载行星，其余要靠 `scan_galaxy` / `scan_system` / `scan_planet` 逐层发现。
+- 沙盒参数：`victory_rule: sandbox`、`enemy_difficulty: off`（32 颗行星同时结算时不引入黑雾战斗负载）；单玩家 `p1 role=admin`（保留 `/save`、`/checkpoints`、`/games/new`）。
+- 开局仍然只在 `planet-1-1` 建基站、造机甲、发开局物资；其它 31 颗行星是空的，靠投送机甲过去才站得住脚（第 22 轮契约不变）。地图与地形在 `mapgen` 里本来就为全部行星生成，`load_all_planets` 只是多建 32 份可结算的 `WorldState`。
+- 性能（本机实测，8×4、face 144、无黑雾）：启动即写出首档（`save.json` 约 0.2 MB，快照只存相对地图基线的差异）；10 tick/s 稳定，`/metrics` 的 `tick_p95_ms ≈ 6`；常驻内存约 0.75 GB（32 份世界网格 + 资源节点）。默认 `map.yaml` 的 `face_size 816` 不适合配多行星。
+- 新档 / 热重置同样生效：`POST /games/new` 用启动时的 `-map-config` 重新生成整片银河，`tick` 归零、出生星重新建据点。
+- `scripts/start-local-playtest.sh` 默认已切到大银河预设（数据目录 `.run/local-playtest/server-data-galaxy`）；换回普通新局：`SERVER_CONFIG_TEMPLATE=server/config-dev.yaml MAP_CONFIG=map.yaml SERVER_DATA_DIR=.run/local-playtest/server-data bash scripts/start-local-playtest.sh start`。
+
 ## 3. 命令提交 `POST /commands`
 
 请求：

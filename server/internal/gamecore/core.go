@@ -111,24 +111,37 @@ func New(cfg *config.Config, maps *mapmodel.Universe, q *queue.CommandQueue, bus
 	if core.spaceRuntime == nil {
 		core.spaceRuntime = model.NewSpaceRuntimeState()
 	}
-	for _, planetID := range core.sortedPlanetIDs() {
-		planet, _ := maps.Planet(planetID)
-		systemID := ""
-		galaxyID := ""
-		if planet != nil {
-			systemID = planet.SystemID
-			if system, ok := maps.System(planet.SystemID); ok && system != nil {
-				galaxyID = system.GalaxyID
-			}
-		}
+	if cfg.Battlefield.DiscoverAll {
+		// 大银河预设：整片银河直接登记到星图（没有浏览器端扫描入口，先给「已知银河」）。
 		for _, player := range cfg.Players {
-			if galaxyID != "" {
+			for _, galaxyID := range maps.GalaxyOrder {
 				core.discovery.DiscoverGalaxy(player.PlayerID, galaxyID)
 			}
-			if systemID != "" {
-				core.discovery.DiscoverSystem(player.PlayerID, systemID)
+			core.discovery.DiscoverSystems(player.PlayerID, maps.SystemOrder)
+			for _, planetID := range maps.PlanetOrder {
+				core.discovery.DiscoverPlanet(player.PlayerID, planetID)
 			}
-			core.discovery.DiscoverPlanet(player.PlayerID, planetID)
+		}
+	} else {
+		for _, planetID := range core.sortedPlanetIDs() {
+			planet, _ := maps.Planet(planetID)
+			systemID := ""
+			galaxyID := ""
+			if planet != nil {
+				systemID = planet.SystemID
+				if system, ok := maps.System(planet.SystemID); ok && system != nil {
+					galaxyID = system.GalaxyID
+				}
+			}
+			for _, player := range cfg.Players {
+				if galaxyID != "" {
+					core.discovery.DiscoverGalaxy(player.PlayerID, galaxyID)
+				}
+				if systemID != "" {
+					core.discovery.DiscoverSystem(player.PlayerID, systemID)
+				}
+				core.discovery.DiscoverPlanet(player.PlayerID, planetID)
+			}
 		}
 	}
 	if store != nil {

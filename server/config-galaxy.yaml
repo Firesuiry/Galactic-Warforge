@@ -1,0 +1,53 @@
+# 大银河预设（配 map-galaxy.yaml）：单沙盒玩家、整片银河已加载且已登记星图。
+# - load_all_planets: 32 颗行星全部装进运行时，任意行星都能切焦点/投送机甲/接星际物流
+# - discover_all: 整片银河直接可见（浏览器端没有扫描入口，先给「已知银河」）
+# - enemy_difficulty off: 先关黑雾，32 颗行星同时结算时不引入额外战斗负载
+# - p1 role=admin：保留 /save、/checkpoints、/games/new 等管理入口
+battlefield:
+  map_seed: "galaxy-seed-001"
+  max_tick_rate: 10
+  victory_rule: "sandbox"
+  initial_active_planet_id: "planet-1-1"
+  construction_region_concurrent_limit: 4
+  load_all_planets: true
+  discover_all: true
+  enemy_difficulty: "off"
+
+players:
+  - player_id: "p1"
+    key: "key_player_1"
+    team_id: "team-1"
+    role: "admin"
+    permissions: ["*"]
+    bootstrap:
+      items:
+        - item_id: gear
+          quantity: 32
+        - item_id: circuit_board
+          quantity: 15
+        - item_id: iron_ingot
+          quantity: 96
+        - item_id: magnetic_coil
+          quantity: 22
+        - item_id: stone_brick
+          quantity: 3
+
+server:
+  port: 18080
+  event_history_limit: 2000
+  snapshot_max_events: 200
+  alert_history_limit: 1000
+  data_dir: "data-galaxy"
+  auto_save_interval_seconds: 60
+  snapshot_interval_ticks: 5000
+  snapshot_retention_ticks: 30000
+  snapshot_retention_count: 6
+  snapshot_max_bytes: 268435456
+  production_monitor:
+    sample_interval_ticks: 5
+    max_entities_per_sample: 500
+    backlog_warn_ratio: 0.6
+    backlog_critical_ratio: 0.9
+    shortage_ratio: 0.2
+    efficiency_warn_ratio: 0.5
+    alert_cooldown_ticks: 20
