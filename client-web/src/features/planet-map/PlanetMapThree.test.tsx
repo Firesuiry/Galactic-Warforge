@@ -6,12 +6,14 @@ import { PlanetMapThree, type PlanetThreeSceneHandle } from './PlanetMapThree';
 import { bindSceneMethods } from './planet-three-status';
 import { useOptimisticActionsStore } from './optimistic-actions';
 import { resetPlanetViewStore, usePlanetViewStore } from './store';
+import { RENDER_QUALITY_STORAGE_KEY, setPlanetRenderQuality } from './three/render-quality';
 
 // 捕获场景构造时注册的点击回调，让测试能直接喂 tile（jsdom 里没有 WebGL 拾取）。
 let onClick: ((tile: { x: number; y: number }, meta: { offscreen: boolean; buildingId?: string }) => void) | undefined;
 /** 拖拽铺带：测试直接喂 pickAt 的返回值与 setBeltDragPath 的入参。 */
 let pickResult: { x: number; y: number } | null = null;
 let dragPaths: ({ tile: { x: number; y: number }; direction: string; elevation: number }[] | null)[] = [];
+let setQualityCalls: string[] = [];
 let onHover: ((tile: { x: number; y: number }) => void) | undefined;
 let onMiss: (() => void) | undefined;
 /** +/- 缩放键：记录场景收到的 zoom 倍率。 */
@@ -46,7 +48,7 @@ vi.mock('./planet-three-scene', () => ({
       onMiss = miss;
     }
     setData() {}
-    setQuality() {}
+    setQuality(quality: string) { setQualityCalls.push(quality); }
     setInteraction() {}
     focus() {}
     orbit() {}
@@ -102,6 +104,7 @@ afterEach(() => {
   onDragStateChange = undefined;
   pickResult = null;
   dragPaths = [];
+  setQualityCalls = [];
   zoomCalls = [];
   altitudeCalls = [];
   pathPreviewCalls = [];
@@ -1220,5 +1223,41 @@ describe('AAA/DSP 场景接线（批量建造、吸管、光标准星与乐观�
     fireEvent.pointerMove(surface, { buttons: 1, pointerId: 1, clientX: 140, clientY: 100 });
     expect(usePlanetViewStore.getState().hoveredTile).toEqual({ x: 12, y: 10 });
     fireEvent.pointerUp(surface, { button: 0, pointerId: 1, clientX: 140, clientY: 100 });
+  });
+});
+
+describe('PlanetMapThree 四档画质与全局同步', () => {
+  afterEach(() => {
+    cleanup();
+    window.localStorage.removeItem(RENDER_QUALITY_STORAGE_KEY);
+    delete document.documentElement.dataset.renderQuality;
+    setPlanetRenderQuality('balanced');
+  });
+
+  it('视角设置弹窗提供低配/中配/高配/极高四档，并与全局画质双向同步', () => {
+    window.localStorage.removeItem(RENDER_QUALITY_STORAGE_KEY);
+    setPlanetRenderQuality('balanced');
+    setQualityCalls = [];
+
+    const scenario = getFixtureScenario('baseline');
+    render(<PlanetMapThree catalog={scenario.catalog} planet={scenario.planets['planet-1-1']} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '视角设置' }));
+    const qualitySelect = screen.getByLabelText('画面质量') as HTMLSelectElement;
+    expect(Array.from(qualitySelect.options).map((opt) => opt.value)).toEqual(['low', 'balanced', 'high', 'ultra']);
+    expect(qualitySelect.value).toBe('balanced');
+
+    // 在视角设置下拉切到 low：写 localStorage、更新 data-render-quality 并调用 scene.setQuality
+    fireEvent.change(qualitySelect, { target: { value: 'low' } });
+    expect(window.localStorage.getItem(RENDER_QUALITY_STORAGE_KEY)).toBe('low');
+    expect(document.documentElement.dataset.renderQuality).toBe('low');
+    expect(setQualityCalls).toContain('low');
+
+    // 外部（如顶栏）切到 ultra：视角设置下拉与场景同步响应
+    act(() => {
+      setPlanetRenderQuality('ultra');
+    });
+    expect(qualitySelect.value).toBe('ultra');
+    expect(setQualityCalls[setQualityCalls.length - 1]).toBe('ultra');
   });
 });

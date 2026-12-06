@@ -1,11 +1,24 @@
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as THREE from 'three';
 
-import { BUILDING_GLTF, UNIT_GLTF, UNIT_HEIGHT, instantiateBuilding, instantiateUnit, isGlowMaterial, templateKey, unitScale } from './industrial-gltf';
+import {
+  BUILDING_GLTF,
+  UNIT_GLTF,
+  UNIT_HEIGHT,
+  __setGltfLoaderForTests,
+  ensureIndustrialGltf,
+  instantiateBuilding,
+  instantiateUnit,
+  isGltfLoaded,
+  isGlowMaterial,
+  scheduleIdleIndustrialGltf,
+  templateKey,
+  unitScale,
+} from './industrial-gltf';
 
 const MODELS = resolve(__dirname, '../../../../public/assets/models');
 
@@ -97,5 +110,83 @@ describe('industrial GLB mapping', () => {
     // 调用方（IndustrialModels.building/unit）据此回退程序化模型，不出现空建筑。
     expect(instantiateBuilding('gauss_turret', 2, 2, true)).toBeNull();
     expect(instantiateUnit('executor', 'own')).toBeNull();
+  });
+});
+
+describe('industrial GLB on-demand & idle preloading', () => {
+  afterEach(() => {
+    __setGltfLoaderForTests(null);
+    vi.useRealTimers();
+  });
+
+  function makeStubModel() {
+    const group = new THREE.Group();
+    const mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 2, 1),
+      new THREE.MeshStandardMaterial({ color: 0x8899aa }),
+    );
+    group.add(mesh);
+    return group;
+  }
+
+  it('ensureIndustrialGltf only fetches GLBs for requested mapped unit types and caches them', async () => {
+    const requestedUrls: string[] = [];
+    __setGltfLoaderForTests(async (url) => {
+      requestedUrls.push(url);
+      return makeStubModel();
+    });
+
+    expect(isGltfLoaded('unit', 'worker')).toBe(false);
+    expect(isGltfLoaded('unit', 'executor')).toBe(false);
+
+    const loadedFirst = await ensureIndustrialGltf({
+      buildings: ['assembling_machine_mk1'],
+      units: ['worker', 'logistics_bot'],
+    });
+    expect(loadedFirst).toBe(true);
+    expect(requestedUrls).toHaveLength(1);
+    expect(requestedUrls[0]).toContain('sketchfab/worker.glb');
+    expect(isGltfLoaded('unit', 'worker')).toBe(true);
+    expect(isGltfLoaded('unit', 'executor')).toBe(false);
+    expect(instantiateUnit('worker', 'own')).not.toBeNull();
+    expect(instantiateUnit('executor', 'own')).toBeNull();
+
+    // 重复请求同一类型不再触发下载
+    const loadedAgain = await ensureIndustrialGltf({ units: ['worker'] });
+    expect(loadedAgain).toBe(false);
+    expect(requestedUrls).toHaveLength(1);
+  });
+
+  it('scheduleIdleIndustrialGltf loads in low-concurrency batches and stops cleanly when cancelled', async () => {
+    vi.useFakeTimers();
+    const requestedUrls: string[] = [];
+    __setGltfLoaderForTests(async (url) => {
+      requestedUrls.push(url);
+      return makeStubModel();
+    });
+
+    const onBatchLoaded = vi.fn();
+    const cancel = scheduleIdleIndustrialGltf({
+      batchSize: 2,
+      initialDelayMs: 500,
+      batchDelayMs: 400,
+      onBatchLoaded,
+    });
+
+    // 首帧期内不抢占带宽
+    await vi.advanceTimersByTimeAsync(200);
+    expect(requestedUrls).toHaveLength(0);
+
+    // 到达延迟并进入第一批空闲调度后，只加载 batchSize 个 GLB
+    await vi.advanceTimersByTimeAsync(600);
+    expect(requestedUrls.length).toBeGreaterThan(0);
+    expect(requestedUrls.length).toBeLessThanOrEqual(2);
+    expect(onBatchLoaded).toHaveBeenCalledTimes(1);
+
+    // 取消后不再继续加载剩余批次
+    const countAfterFirstBatch = requestedUrls.length;
+    cancel();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(requestedUrls).toHaveLength(countAfterFirstBatch);
   });
 });

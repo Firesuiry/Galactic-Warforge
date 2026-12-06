@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { vi } from 'vitest';
@@ -7,6 +7,10 @@ import { vi } from 'vitest';
 import { createFixtureServerUrl } from '@/fixtures';
 import { useSessionStore } from '@/stores/session';
 import { jsonResponse } from '@/test/utils';
+import {
+  RENDER_QUALITY_STORAGE_KEY,
+  setPlanetRenderQuality,
+} from '@/features/planet-map/three/render-quality';
 import { TopNav } from '@/widgets/TopNav';
 
 function LocationProbe() {
@@ -550,5 +554,84 @@ describe('顶栏背包 chip（契约 §7.3）', () => {
     const button = await screen.findByTitle('背包库存 · 0/40 格 · 机甲 u-8（点击展开全部）');
     expect(button).toHaveTextContent('背包 0/40 格 · u-8');
     expect(button).not.toHaveTextContent('背包空');
+  });
+});
+
+describe('TopNav 画质档位切换与轮询键统一', () => {
+  beforeEach(() => {
+    window.localStorage.removeItem(RENDER_QUALITY_STORAGE_KEY);
+    delete document.documentElement.dataset.renderQuality;
+    setPlanetRenderQuality('balanced');
+  });
+
+  it('顶栏快捷按钮支持四档切换，同步 localStorage、data-render-quality 与设置弹窗状态', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/state/summary') return jsonResponse({ tick: 12, players: { p1: { player_id: 'p1', resources: { energy: 10 }, is_alive: true } } });
+      if (url.pathname === '/state/stats') return jsonResponse({ tick: 12, energy_stats: { generation: 10, consumption: 5 } });
+      return stubAlerts()(url);
+    }));
+
+    renderTopNav();
+
+    const quickBtn = screen.getByRole('button', { name: '画面质量' });
+    expect(quickBtn).toHaveClass('top-nav__quality-btn');
+    expect(quickBtn).toHaveTextContent('中配');
+
+    await user.click(quickBtn);
+    const qualityMenu = screen.getByRole('menu', { name: '画面质量选择' });
+    expect(qualityMenu).toHaveClass('top-nav__quality-pop');
+    expect(qualityMenu.querySelectorAll('.top-nav__quality-option')).toHaveLength(4);
+
+    // 切到极高
+    await user.click(screen.getByRole('button', { name: /极高/ }));
+    expect(window.localStorage.getItem(RENDER_QUALITY_STORAGE_KEY)).toBe('ultra');
+    expect(document.documentElement.dataset.renderQuality).toBe('ultra');
+    expect(quickBtn).toHaveTextContent('极高');
+
+    // 打开设置弹窗应与当前画质一致，且可在设置弹窗内切到低配
+    await user.click(screen.getByRole('button', { name: '设置' }));
+    const settingsPop = screen.getByRole('menu');
+    const lowBtn = settingsPop.querySelector('[data-quality="low"]') as HTMLButtonElement;
+    expect(lowBtn).not.toBeNull();
+    await user.click(lowBtn);
+    expect(window.localStorage.getItem(RENDER_QUALITY_STORAGE_KEY)).toBe('low');
+    expect(document.documentElement.dataset.renderQuality).toBe('low');
+    expect(quickBtn).toHaveTextContent('低配');
+  });
+
+  it('外部通过 setPlanetRenderQuality 切档时顶栏实时响应，且 summary/stats 复用统一 query key', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/state/summary') return jsonResponse({ tick: 15, players: { p1: { player_id: 'p1', resources: { energy: 20 }, is_alive: true } } });
+      if (url.pathname === '/state/stats') return jsonResponse({ tick: 15, energy_stats: { generation: 20, consumption: 5 } });
+      return stubAlerts()(url);
+    }));
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/galaxy']}>
+          <TopNav />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const quickBtn = screen.getByRole('button', { name: '画面质量' });
+    expect(quickBtn).toHaveTextContent('中配');
+
+    act(() => { setPlanetRenderQuality('high'); });
+    await waitFor(() => {
+      expect(quickBtn).toHaveTextContent('高配');
+    });
+
+    await waitFor(() => {
+      const keys = queryClient.getQueryCache().getAll().map((q) => q.queryKey[0]);
+      expect(keys).toContain('summary');
+      expect(keys).toContain('stats');
+      expect(keys).not.toContain('shell-summary');
+      expect(keys).not.toContain('shell-stats');
+    });
   });
 });

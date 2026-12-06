@@ -6,7 +6,7 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
-import { createPlanetSurface, updatePlanetSurface, updatePlanetSurfaceTime, updatePlanetSurfaceView, disposePlanetSurface, setPlanetSurfaceFog, setPlanetSurfaceAnisotropy } from './three/terrain';
+import { createPlanetSurface, updatePlanetSurface, updatePlanetSurfaceTime, updatePlanetSurfaceView, disposePlanetSurface, setPlanetSurfaceFog, setPlanetSurfaceAnisotropy, setPlanetSurfaceQuality } from './three/terrain';
 import { IndustrialModels } from './three/industrial-models';
 import { CombatEffects, specsFromCombatEvent, type CombatPoint } from './three/combat-effects';
 import { createSpace } from './three/space';
@@ -42,14 +42,14 @@ import { aoDepthBoundToReadBuffer, bindAoDepth } from './three/post/ao-depth';
 import { useDeterministicAoNoise } from './three/post/ao-noise';
 import { AoProbe, type AoStats } from './three/post/ao-probe';
 import { computeObliqueShadowFrustum } from './three/post/shadow-frustum';
-import { isSoftwareWebGLRenderer, parseRenderQuality, renderQualitySettings, type PlanetRenderQuality, type PlanetRenderSettings } from './three/render-quality';
+import { isSoftwareWebGLRenderer, readPlanetRenderQuality, renderQualitySettings, syncDocumentRenderQuality, type PlanetRenderQuality, type PlanetRenderSettings } from './three/render-quality';
 import { tileNormal, tileQuad, normalTile, tileFrame, surfaceTileSize } from './three/projection';
 import { groundViewAtAltitude } from './planet-three-status';
 import { ghostArrowGeometry, ghostArrowTransform, sorterGhostArrowGeometry } from './three/ghost-arrow';
 import { SORTER_GHOST_COLOR, SorterRigs, groundBuildingMap, type SorterTransferFlash } from './three/sorter-rig';
 import { createOreDeposit, disposeOreDeposits, preloadOreRocks, setOreDepositTime } from './three/ore-deposits';
-import { createSurfaceDressing, disposeSurfaceDressing, dressingVisibleAt, preloadDressingRocks } from './three/surface-dressing';
-import type { RockMeshAsset } from './three/terrain/rock-meshes';
+import { createSurfaceDressing, disposeSurfaceDressing, dressingVisibleAt } from './three/surface-dressing';
+import { getLoadedRockMeshes, scheduleDeferredRockMeshes, type RockMeshAsset } from './three/terrain/rock-meshes';
 import { createLocalSurface } from './three/local-surface';
 import { IndustrialActivity, type ActivitySource } from './three/industrial-activity';
 import { StaticBatches } from './three/static-batches';
@@ -295,7 +295,13 @@ export class PlanetThreeScene {
   private readonly materials = new Map<string, THREE.Material>();
   private readonly groupByLayer = new Map<string, THREE.Group>();
   private lastTime = 0;
-  private quality = parseRenderQuality(new URLSearchParams(window.location.search).get('quality'));
+  private quality = readPlanetRenderQuality();
+  private cancelIdleGltf: (() => void) | null = null;
+  private cancelDeferredRocks: (() => void) | null = null;
+  private materialsPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private rocksLoadedOrScheduled = false;
+  private readonly requestedGltfKeys = new Set<string>();
+  private reloadModelsQueued = false;
   /** C2 战斗演出：弹道/枪口/命中/飘字/护盾波纹/爆炸/残骸（挂 world 随星球旋转）。 */
   private readonly combat = new CombatEffects(this.world, () => this.tileScale());
   /**
@@ -513,7 +519,8 @@ export class PlanetThreeScene {
     /** 点击处不在星球表面（射线没打中球面）：调用侧给提示，避免「点了没反应」。 */
     private readonly onMiss?: () => void,
   ) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    syncDocumentRenderQuality(this.quality);
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
     this.softwareRenderer = isSoftwareWebGLRenderer(this.renderer.getContext());
     const quality = renderQualitySettings(this.quality, window.innerWidth, window.devicePixelRatio, this.renderer.capabilities.maxSamples, { software: this.softwareRenderer });
     this.settings = quality;
@@ -524,7 +531,8 @@ export class PlanetThreeScene {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = LIGHTING_CALIBRATION.exposure;
-    this.renderer.shadowMap.enabled = true;
+    const shadowsEnabled = quality.shadowMapSize > 0;
+    this.renderer.shadowMap.enabled = shadowsEnabled;
     // r186 起 PCFSoftShadowMap 已移除（会退化成 PCF 并打警告）；软阴影靠 PCF 的 shadowRadius。
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     // 空气透视雾 + 阴影边缘渐隐 + 程序化地表云影；scene.fog 只作 USE_FOG 编译开关。
@@ -622,7 +630,8 @@ export class PlanetThreeScene {
     this.world.add(this.powerAlertMarksGroup);
     this.world.add(this.logisticsMarks.group, this.ghostMarks, this.haulRoutes, this.sorterGhost.group, this.conveyorGhost.group);
     this.world.add(this.rangeCircles.group, this.detectionMarks.group, this.constructionBars.group);
-    this.surface = createPlanetSurface(RADIUS);
+    this.surface = createPlanetSurface(RADIUS, this.quality);
+    setPlanetSurfaceQuality(this.surface, this.quality);
     this.surface.receiveShadow = true;
     this.effectiveAnisotropy = Math.min(quality.anisotropy, Math.max(1, this.renderer.capabilities.getMaxAnisotropy()));
     setPlanetSurfaceAnisotropy(this.surface, this.effectiveAnisotropy);
@@ -634,8 +643,12 @@ export class PlanetThreeScene {
     this.scene.add(this.hemisphere);
     this.sunlight.position.set(SUN_RIG.offset[0], SUN_RIG.offset[1], RADIUS + SUN_RIG.offset[2]);
     this.sunlight.target.position.set(0, 0, RADIUS);
-    this.sunlight.castShadow = true;
-    this.sunlight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize);
+    this.sunlight.castShadow = shadowsEnabled;
+    if (shadowsEnabled) {
+      this.sunlight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize);
+    } else {
+      this.sunlight.shadow.mapSize.set(0, 0);
+    }
     this.sunlight.shadow.bias = -.00012;
     this.sunlight.shadow.normalBias = .022;
     this.sunlight.shadow.radius = quality.softShadows ? 2.4 : 1;
@@ -741,18 +754,6 @@ export class PlanetThreeScene {
     this.observer.observe(host);
     this.resize();
     this.animate(0);
-    // 现成 GLB 异步加载：加载完丢掉程序化模板缓存并重建实体，换成 GLB 模型。
-    // 首帧渲染不等它（模型可能还没下载完），期间继续用程序化模型，不会出现空建筑。
-    void IndustrialModels.preload().then(() => {
-      if (!this.destroyed) this.reloadModels();
-    }).catch((error: unknown) => console.warn('现成 3D 模型加载失败，继续使用程序化模型', error));
-    // 扫描岩石异步加载：就绪后把程序化碎石换成 Poly Haven 网格（重建装饰组）。
-    const dressingAssets = preloadDressingRocks().then((rocks) => {
-      if (this.destroyed || !rocks.length) return false;
-      this.dressingRocks = rocks;
-      this.rebuildDressing();
-      return true;
-    }).catch(() => false);
     // 传送带与分拣器在工业 PBR 贴图异步就绪后原地换材质：立刻补挂空气透视、Specular AA 与云影。
     this.conveyors.setOnMaterialsUpgraded((materials) => {
       if (this.destroyed) return;
@@ -765,21 +766,121 @@ export class PlanetThreeScene {
       this.fog.applyTo(this.sorterRigs.group);
       this.fog.applyTo(this.world);
     });
-    // 矿点也用同一批扫描岩石：就绪后清掉矿点模型缓存重建（否则 retain 认为外观没变）。
-    void preloadOreRocks(() => {
+    // 不再在挂载第 1 帧抢先并发下载全部 GLB 与扫描岩石：
+    // 1) 共享工业 PBR 表面贴图延后到首帧之后加载；
+    // 2) GLB 改为在 setData 时按场景实际出现的类型按需加载，非 low 档在空闲时段分批低并发预热剩余类型；
+    // 3) 扫描岩石在非 low 档延后/空闲分片加载，low 档保持轻量程序化岩石零额外下载与解包开销。
+    this.dressingRocks = getLoadedRockMeshes();
+    this.scheduleMaterialsPreload();
+    this.syncIdleAssetPreloads();
+  }
+
+  /** 首帧之后再启动轻量共享 PBR 贴图加载（避免阻塞挂载首帧）。 */
+  private scheduleMaterialsPreload() {
+    if (this.materialsPreloadTimer !== null) return;
+    const delayMs = this.frozen ? 0 : this.quality === 'low' ? 1200 : 180;
+    this.materialsPreloadTimer = setTimeout(() => {
+      this.materialsPreloadTimer = null;
       if (this.destroyed) return;
-      for (const [key, entry] of this.staticEntities) {
-        if (!key.startsWith('resource:')) continue;
-        this.removeModel(entry.group);
-        this.staticEntities.delete(key);
+      void IndustrialModels.preloadMaterials().then((upgraded) => {
+        if (!upgraded || this.destroyed) return;
+        this.scheduleReloadModels();
+      }).catch((error: unknown) => console.warn('工业 PBR 贴图加载失败，继续使用程序化材质', error));
+    }, delayMs);
+  }
+
+  /** 根据当前画质档位启停空闲 GLB 分批预加载与延后扫描岩石加载（low 档不主动预加载未出现模型与扫描岩石）。 */
+  private syncIdleAssetPreloads() {
+    if (this.destroyed) return;
+    if (this.quality === 'low') {
+      this.cancelIdleGltf?.();
+      this.cancelIdleGltf = null;
+      if (this.cancelDeferredRocks) {
+        this.cancelDeferredRocks();
+        this.cancelDeferredRocks = null;
       }
-      // 几何/材质缓存也是按扫描岩石之前的版本建的：一并丢掉再重建。
-      disposeOreDeposits();
-      this.buildEntities();
-      this.fog.applyTo(this.world);
+      if (!this.dressingRocks.length) {
+        (window as unknown as { __dressingAssetsReady?: Promise<boolean> }).__dressingAssetsReady = Promise.resolve(false);
+      }
+      return;
+    }
+
+    if (!this.cancelIdleGltf) {
+      this.cancelIdleGltf = IndustrialModels.scheduleIdleGltf({
+        batchSize: 2,
+        initialDelayMs: this.frozen ? 0 : 2200,
+        batchDelayMs: 900,
+        onBatchLoaded: () => {
+          if (!this.destroyed) this.scheduleReloadModels();
+        },
+      });
+    }
+
+    if (!this.rocksLoadedOrScheduled) {
+      this.rocksLoadedOrScheduled = true;
+      const immediate = this.frozen || import.meta.env.VITE_E2E === '1';
+      const task = scheduleDeferredRockMeshes({ delayMs: 900, immediate });
+      this.cancelDeferredRocks = () => {
+        task.cancel();
+        this.rocksLoadedOrScheduled = false;
+      };
+      const dressingAssets = task.promise.then((rocks) => {
+        this.cancelDeferredRocks = null;
+        if (this.destroyed || !rocks.length) return false;
+        this.dressingRocks = rocks;
+        this.rebuildDressing();
+        void preloadOreRocks(() => {
+          if (this.destroyed) return;
+          for (const [key, entry] of this.staticEntities) {
+            if (!key.startsWith('resource:')) continue;
+            this.removeModel(entry.group);
+            this.staticEntities.delete(key);
+          }
+          disposeOreDeposits();
+          this.buildEntities();
+          this.fog.applyTo(this.world);
+        });
+        return true;
+      }).catch(() => false);
+      (window as unknown as { __dressingAssetsReady?: Promise<boolean> }).__dressingAssetsReady = dressingAssets;
+    }
+  }
+
+  /** 按当前场景实际出现的单位/建筑类型按需加载对应 GLB（不拉取未出现模型）。 */
+  private ensureSceneGltfAssets(data: PlanetThreeData) {
+    const buildings: string[] = [];
+    const units: string[] = [];
+    for (const building of Object.values(data.planet.buildings ?? {})) {
+      const key = `b:${building.type}`;
+      if (this.requestedGltfKeys.has(key) || !IndustrialModels.hasGltfModel('building', building.type)) continue;
+      this.requestedGltfKeys.add(key);
+      buildings.push(building.type);
+    }
+    for (const unit of Object.values(data.planet.units ?? {})) {
+      const key = `u:${unit.type}`;
+      if (this.requestedGltfKeys.has(key) || !IndustrialModels.hasGltfModel('unit', unit.type)) continue;
+      this.requestedGltfKeys.add(key);
+      units.push(unit.type);
+    }
+    if ((data.runtime?.logistics_drones?.length || data.runtime?.logistics_ships?.length)
+      && !this.requestedGltfKeys.has('u:ship') && IndustrialModels.hasGltfModel('unit', 'ship')) {
+      this.requestedGltfKeys.add('u:ship');
+      units.push('ship');
+    }
+    if (!buildings.length && !units.length) return;
+    void IndustrialModels.ensureGltfTypes({ buildings, units }).then((loadedAny) => {
+      if (loadedAny && !this.destroyed) this.scheduleReloadModels();
+    }).catch((error: unknown) => console.warn('按需 3D 模型加载失败，继续使用程序化模型', error));
+  }
+
+  /** 合并同帧多次异步模型/贴图就绪回调，避免连续重复重建实体。 */
+  private scheduleReloadModels() {
+    if (this.reloadModelsQueued || this.destroyed) return;
+    this.reloadModelsQueued = true;
+    queueMicrotask(() => {
+      this.reloadModelsQueued = false;
+      if (!this.destroyed) this.reloadModels();
     });
-    // 测试钩子：夹具截图脚本等「装饰素材已就绪」再判定画面稳定，否则会拍到程序化碎石那一帧。
-    (window as unknown as { __dressingAssetsReady?: Promise<boolean> }).__dressingAssetsReady = dressingAssets;
   }
 
   /** 重建地表装饰（草/岩石/卵石）；岩石资源就绪与数据签名变化都走这里。 */
@@ -931,13 +1032,15 @@ export class PlanetThreeScene {
       exposure: this.renderer.toneMappingExposure,
       environmentIntensity: this.scene.environmentIntensity,
       passes: {
-        gtao: this.gtao.enabled,
+        useComposer: this.settings.useComposer,
+        shadowMap: this.renderer.shadowMap.enabled,
+        gtao: this.settings.useComposer && this.gtao.enabled,
         aoBlend: (this.gtao as unknown as { blendIntensity: number }).blendIntensity,
         // AO 深度是否指向本帧 readBuffer（审查 P1-3 的常驻断言）。
         aoDepthOnReadBuffer: aoDepthBoundToReadBuffer((this.gtao as unknown as { depthTexture?: unknown }).depthTexture, this.composer),
-        bloom: this.bloom.enabled,
-        grade: this.grade.enabled,
-        smaa: this.smaa.enabled,
+        bloom: this.settings.useComposer && this.bloom.enabled,
+        grade: this.settings.useComposer && this.grade.enabled,
+        smaa: this.settings.useComposer && this.smaa.enabled,
         flare: this.flare.enabled,
         flareDebug: this.flare.debug(),
       },
@@ -963,12 +1066,23 @@ export class PlanetThreeScene {
   setQuality(quality: PlanetRenderQuality) {
     const changed = quality !== this.quality;
     this.quality = quality;
-    // 档位变了：植被/岩石实例预算跟着变，清签名让下一次数据刷新重建装饰组。
-    if (changed) this.dressingSignature = '';
+    syncDocumentRenderQuality(this.quality);
+    if (changed) {
+      // 档位变了：植被/岩石实例预算与局部地形网格分辨率都跟着变。
+      this.dressingSignature = '';
+      this.localSurfaceKey = '';
+    }
     this.resize();
-    // 档位表（粒子上限 / 发射率 / 点光源 / 焦痕池）在 VFX 层构造时固化：
-    // 切档必须重建整层，否则 UI 里切 high→low 后这些上限都不变（审查 M2）。
-    if (changed) this.rebuildVfxLayer();
+    if (changed) {
+      // 档位表（粒子上限 / 发射率 / 点光源 / 焦痕池）在 VFX 层构造时固化：
+      // 切档必须重建整层，否则 UI 里切 high→low 后这些上限都不变（审查 M2）。
+      this.rebuildVfxLayer();
+      this.syncIdleAssetPreloads();
+      if (this.data) {
+        this.syncLocalSurface(this.data);
+        this.rebuildDressing();
+      }
+    }
   }
 
   private createVfxLayer(quality: PlanetRenderQuality): VfxLayer {
@@ -1022,32 +1136,51 @@ export class PlanetThreeScene {
     this.settings = settings;
     if (this.renderer.getPixelRatio() !== settings.pixelRatio) {
       this.renderer.setPixelRatio(settings.pixelRatio);
+    }
+    if (settings.useComposer) {
       this.composer.setPixelRatio(settings.pixelRatio);
-    }
-    for (const target of [this.composer.renderTarget1, this.composer.renderTarget2]) {
-      if (target.samples !== settings.samples) {
-        target.samples = settings.samples;
-        target.dispose();
+      for (const target of [this.composer.renderTarget1, this.composer.renderTarget2]) {
+        if (target.samples !== settings.samples) {
+          target.samples = settings.samples;
+          target.dispose();
+        }
       }
+    } else if (previous?.useComposer) {
+      // 切回 low 档直出模式时收缩离屏后处理缓冲至 1×1，释放 HalfFloat / Bloom / GTAO 显存。
+      this.composer.setPixelRatio(1);
+      this.composer.setSize(1, 1);
     }
-    if (this.sunlight.shadow.mapSize.x !== settings.shadowMapSize) {
+    const shadowsEnabled = settings.shadowMapSize > 0;
+    const shadowsChanged = this.renderer.shadowMap.enabled !== shadowsEnabled;
+    this.renderer.shadowMap.enabled = shadowsEnabled;
+    this.sunlight.castShadow = shadowsEnabled;
+    if (!shadowsEnabled) {
+      if (this.sunlight.shadow.map) {
+        this.sunlight.shadow.map.dispose();
+        this.sunlight.shadow.map = null;
+      }
+      this.sunlight.shadow.mapSize.set(0, 0);
+    } else if (this.sunlight.shadow.mapSize.x !== settings.shadowMapSize || shadowsChanged) {
       this.sunlight.shadow.map?.dispose();
       this.sunlight.shadow.map = null;
       this.sunlight.shadow.mapSize.set(settings.shadowMapSize, settings.shadowMapSize);
       this.sunlight.shadow.needsUpdate = true;
     }
+    setPlanetSurfaceQuality(this.surface, this.quality);
+    this.sky.setQuality(this.quality);
+    this.atmosphereShell.setQuality(this.quality);
     this.effectiveAnisotropy = Math.min(settings.anisotropy, Math.max(1, this.renderer.capabilities.getMaxAnisotropy()));
     setPlanetSurfaceAnisotropy(this.surface, this.effectiveAnisotropy);
     setIndustrialAnisotropy(this.effectiveAnisotropy);
     setConveyorAnisotropy(this.effectiveAnisotropy);
-    this.bloom.enabled = settings.bloom;
+    this.bloom.enabled = settings.useComposer && settings.bloom;
     this.syncAltitudeBloom();
     this.syncShadowFrustum();
-    this.renderer.shadowMap.needsUpdate = true;
+    if (shadowsEnabled) this.renderer.shadowMap.needsUpdate = true;
     this.syncAltitudeAo();
-    this.grade.enabled = settings.grade;
+    this.grade.enabled = settings.useComposer && settings.grade;
     this.grade.setChromaticAberration(settings.chromaticAberration);
-    this.smaa.enabled = settings.smaa;
+    this.smaa.enabled = settings.useComposer && settings.smaa;
     this.flare.setEnabled(settings.flare);
     this.fog.setQuality(this.quality, settings.cloudShadows);
     // 换档位时重建 IBL（环境贴图分辨率变了）。
@@ -1056,7 +1189,7 @@ export class PlanetThreeScene {
 
   /** 按相机高度自适应缩放 GTAO 半径（近景精细接触遮蔽 → 宽景宏观工厂街区接地），高空轨道（> 82）关闭。 */
   private syncAltitudeAo() {
-    if (this.settings.ao === 'off') {
+    if (!this.settings.useComposer || this.settings.ao === 'off') {
       this.gtao.enabled = false;
       return;
     }
@@ -1092,6 +1225,12 @@ export class PlanetThreeScene {
 
   /** 按当前高度/俯仰/阴影分辨率更新光源投影空间纹素对齐的斜视阴影视锥。 */
   private syncShadowFrustum() {
+    if (this.settings.shadowMapSize <= 0) {
+      this.sunlight.target.position.set(0, 0, RADIUS);
+      this.sunlight.position.set(SUN_RIG.offset[0], SUN_RIG.offset[1], RADIUS + SUN_RIG.offset[2]);
+      this.shadowDebug = { range: 0, texelWorld: 0, normalBias: 0, mapSize: 0, forwardBias: 0, radius: 0 };
+      return;
+    }
     const tilt = this.groundView ? this.tilt : 0;
     const frustum = computeObliqueShadowFrustum({
       altitude: this.altitude,
@@ -1151,13 +1290,8 @@ export class PlanetThreeScene {
     // 大行星的局部曲面与全球球面共用 surface.material（同一个 swFog uniform），
     // 这里把图层开关一起喂进去，重建局部曲面后迷雾开关同样生效。
     updatePlanetSurface(this.surface, { ...data, fogLayer: this.interaction?.layers.fog });
-    const localKey = JSON.stringify([data.planet.map_width, data.planet.map_height, 'bounds' in data.planet ? [data.planet.bounds, data.planet.surface_patches?.map(p => [p.bounds, p.height?.length ?? 0]), data.planet.height?.length ?? 0] : null]);
-    if (localKey !== this.localSurfaceKey) {
-      if (this.localSurface) { this.world.remove(this.localSurface); this.localSurface.geometry.dispose(); }
-      this.localSurface = createLocalSurface(data.planet, RADIUS, this.surface.material);
-      if (this.localSurface) this.world.add(this.localSurface);
-      this.localSurfaceKey = localKey;
-    }
+    this.syncLocalSurface(data);
+    this.ensureSceneGltfAssets(data);
     // 地形/迷雾大数组按引用比较（查询层结构共享保证未变时引用不变），避免每次实时更新都序列化整张地形。
     const dressingSignature = JSON.stringify([refId(data.planet.terrain), 'bounds' in data.planet ? [data.planet.bounds, refId(data.planet.surface_patches)] : null,
       Object.values(data.planet.buildings ?? {}).map(b => [b.position, getBuildingFootprint(b)]), refId(data.fog?.visible)]);
@@ -1171,6 +1305,16 @@ export class PlanetThreeScene {
     // 新建筑/单位/传送带货物/地表装饰/标记的材质统一接入空气透视（已接入的材质走 WeakSet 跳过）。
     this.fog.apply(this.surface.material);
     this.fog.applyTo(this.world);
+  }
+
+  /** 按当前地形窗口与画质档位同步局部高精度曲面网格（切档或窗口变更时重建）。 */
+  private syncLocalSurface(data: PlanetThreeData) {
+    const localKey = JSON.stringify([this.quality, data.planet.map_width, data.planet.map_height, 'bounds' in data.planet ? [data.planet.bounds, data.planet.surface_patches?.map(p => [p.bounds, p.height?.length ?? 0]), data.planet.height?.length ?? 0] : null]);
+    if (localKey === this.localSurfaceKey) return;
+    if (this.localSurface) { this.world.remove(this.localSurface); this.localSurface.geometry.dispose(); }
+    this.localSurface = createLocalSurface(data.planet, RADIUS, this.surface.material, this.quality);
+    if (this.localSurface) this.world.add(this.localSurface);
+    this.localSurfaceKey = localKey;
   }
 
   setInteraction(interaction: PlanetThreeInteraction) {
@@ -2801,20 +2945,35 @@ export class PlanetThreeScene {
       groundView: this.groundView,
     };
   }
+  /** 统一单帧渲染：low 档直出 `renderer.render()` 跳过全部后处理，其余档位走 EffectComposer。 */
+  private renderFrame() {
+    if (this.settings.useComposer) {
+      if (this.gtao.enabled) bindAoDepth(this.gtao, this.composer);
+      this.composer.render();
+    } else {
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
   capture() {
-    this.composer.render();
+    // preserveDrawingBuffer 已关闭：导出 PNG / toDataURL 前同步渲染一帧即可读到完整像素。
+    this.renderFrame();
     return this.renderer.domElement;
   }
   private resize = () => {
     this.updateQuality();
     const width = Math.max(this.host.clientWidth, 1), height = Math.max(this.host.clientHeight, 1);
     this.renderer.setSize(width, height, false);
-    this.composer.setSize(width, height);
-    // GTAO 按档位降采样（balanced 半分辨率）：setSize 后要重新按分辨率设置一次。
-    // 深度纹理来自 composer 目标（全分辨率），降采样时 GTAO 的 tDepth 采样仍按全分辨率 UV，
-    // 所以半分辨率只影响 AO 与降噪缓冲，深度保持全分辨率、不会错位。
-    const aoScale = this.settings.ao === 'full' ? 1 : .5;
-    this.gtao.setSize(Math.max(1, Math.round(width * this.renderer.getPixelRatio() * aoScale)), Math.max(1, Math.round(height * this.renderer.getPixelRatio() * aoScale)));
+    if (this.settings.useComposer) {
+      this.composer.setSize(width, height);
+      if (this.settings.ao !== 'off') {
+        // GTAO 按档位降采样（high 半分辨率 / ultra 全分辨率）：setSize 后要重新按分辨率设置一次。
+        // 深度纹理来自 composer 目标（全分辨率），降采样时 GTAO 的 tDepth 采样仍按全分辨率 UV，
+        // 所以半分辨率只影响 AO 与降噪缓冲，深度保持全分辨率、不会错位。
+        const aoScale = this.settings.ao === 'full' ? 1 : .5;
+        this.gtao.setSize(Math.max(1, Math.round(width * this.renderer.getPixelRatio() * aoScale)), Math.max(1, Math.round(height * this.renderer.getPixelRatio() * aoScale)));
+      }
+    }
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
   };
@@ -3173,18 +3332,23 @@ export class PlanetThreeScene {
       this.updateSunFlare();
       // 拖拽旋转后大气壳的太阳方向要跟着换算（每帧几个向量运算，壳可见时才做）。
       if (this.atmosphereShell.mesh.visible) this.syncAtmosphereSun();
-      // GTAO 的深度必须指向本帧 RenderPass 写入的那块 RT（两块 RT 的深度纹理是克隆，
-      // 绑死其中一块会在 swap 后读到全 0 → AO 全灭，审查 P1-3）。
-      if (this.gtao.enabled) bindAoDepth(this.gtao, this.composer);
       this.renderer.info.reset();
       const restoreShake = this.vfx.shake.apply(this.camera);
-      this.composer.render();
+      this.renderFrame();
       restoreShake();
     }
     this.frame = requestAnimationFrame(this.animate);
   };
   destroy() {
     this.destroyed = true;
+    if (this.materialsPreloadTimer !== null) {
+      clearTimeout(this.materialsPreloadTimer);
+      this.materialsPreloadTimer = null;
+    }
+    this.cancelIdleGltf?.();
+    this.cancelIdleGltf = null;
+    this.cancelDeferredRocks?.();
+    this.cancelDeferredRocks = null;
     cancelAnimationFrame(this.frame);
     if (this.hoverRaf) cancelAnimationFrame(this.hoverRaf);
     this.unsubscribeCommandMarkers();

@@ -150,3 +150,29 @@ describe('AAA atmosphere upgrades (grounded IBL, space sun, biome presets)', () 
     dome.dispose();
   });
 });
+
+describe('four-tier sky & atmosphere quality grading', () => {
+  it('maps low/balanced/high/ultra to SkyDome detail uniform and supports direct-render tone mapping', () => {
+    const dome = new SkyDome('low');
+    expect(dome.uniforms.detail.value).toBe(0);
+    expect(dome.mesh.material.fragmentShader).toContain('#include <tonemapping_fragment>');
+    expect(dome.mesh.material.fragmentShader).toContain('#include <colorspace_fragment>');
+
+    dome.setQuality('balanced');
+    expect(dome.uniforms.detail.value).toBe(1);
+    dome.setQuality('high');
+    expect(dome.uniforms.detail.value).toBe(2);
+    dome.setQuality('ultra');
+    expect(dome.uniforms.detail.value).toBe(3);
+    dome.dispose();
+  });
+
+  it('supports all four quality tiers on AtmosphereShell without throwing', () => {
+    const shell = new AtmosphereShell(100, new THREE.Vector3(-1, 1, 2).normalize(), 'low');
+    expect(shell.mesh.visible).toBe(true);
+    shell.setQuality('balanced');
+    shell.setQuality('high');
+    shell.setQuality('ultra');
+    shell.dispose();
+  });
+});

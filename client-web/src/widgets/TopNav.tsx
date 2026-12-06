@@ -3,11 +3,19 @@ import { useEffect, useRef, useState } from 'react';
 import type { CatalogView, ItemInventory } from '@shared/types';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bot, ChartColumn, Cpu, Flag, FlaskConical, Hourglass, Orbit, Rewind, Save, Settings, Swords, TriangleAlert, Users, Volume2, VolumeX, type LucideIcon } from 'lucide-react';
+import { Bot, ChartColumn, Cpu, Flag, FlaskConical, Hourglass, Monitor, Orbit, Rewind, Save, Settings, Swords, TriangleAlert, Users, Volume2, VolumeX, type LucideIcon } from 'lucide-react';
 import { NavLink, useNavigate } from 'react-router-dom';
 
 import { Icon } from '@/common/Icon';
 import { getMix, isMuted, setMix, setMuted, sfx, type MixBus, type MixSettings } from '@/engine/audio';
+import {
+  PLANET_RENDER_QUALITIES,
+  PLANET_RENDER_QUALITY_META,
+  readPlanetRenderQuality,
+  setPlanetRenderQuality,
+  subscribePlanetRenderQuality,
+  type PlanetRenderQuality,
+} from '@/features/planet-map/three/render-quality';
 import { isPowerAlertType } from '@/features/notifications/event-toasts';
 import { formatInventorySummary, inventoryStackRows, pickKeyItems } from '@/features/inventory-summary';
 import { mechaSlotUsage, selectMyMecha } from '@/features/mecha/model';
@@ -42,16 +50,21 @@ export function TopNav() {
   const fixtureScenario = fixtureId ? getFixtureScenario(fixtureId) : null;
   const [saveMessage, setSaveMessage] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [qualityOpen, setQualityOpen] = useState(false);
   const [creditsOpen, setCreditsOpen] = useState(false);
   const [audioMuted, setAudioMuted] = useState(() => isMuted());
   const [mix, setMixState] = useState<MixSettings>(() => getMix());
+  const [renderQuality, setRenderQualityState] = useState<PlanetRenderQuality>(() => readPlanetRenderQuality());
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const qualityRef = useRef<HTMLDivElement | null>(null);
 
+  // 与行星页/告警条共享 summary 与 stats 缓存键，消除同源重复轮询；壳层以 10s 兜底刷新。
   const summaryQuery = useQuery({
-    queryKey: ['shell-summary', session.serverUrl, session.playerId],
+    queryKey: ['summary', session.serverUrl, session.playerId],
     queryFn: () => client.fetchSummary(),
     enabled: Boolean(session.playerId),
-    refetchInterval: 5000,
+    refetchInterval: 10_000,
+    staleTime: 4_000,
   });
 
   const catalogQuery = useQuery({
@@ -62,10 +75,11 @@ export function TopNav() {
   });
 
   const statsQuery = useQuery({
-    queryKey: ['shell-stats', session.serverUrl, session.playerId],
+    queryKey: ['stats', session.serverUrl, session.playerId],
     queryFn: () => client.fetchStats(),
     enabled: Boolean(session.playerId),
-    refetchInterval: 5000,
+    refetchInterval: 10_000,
+    staleTime: 4_000,
   });
 
   // 产线告警快照：与警报条共用同一份 hook（key/limit/过滤都只有一处定义）。
@@ -81,23 +95,40 @@ export function TopNav() {
     },
   });
 
+  useEffect(() => subscribePlanetRenderQuality(setRenderQualityState), []);
+
   useEffect(() => {
     setSaveMessage('');
     setSettingsOpen(false);
+    setQualityOpen(false);
   }, [session.playerId, session.playerKey, session.serverUrl]);
 
   useEffect(() => {
-    if (!settingsOpen) {
+    if (!settingsOpen && !qualityOpen) {
       return undefined;
     }
     const onPointerDown = (event: PointerEvent) => {
-      if (!settingsRef.current?.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (settingsOpen && !settingsRef.current?.contains(target)) {
         setSettingsOpen(false);
+      }
+      if (qualityOpen && !qualityRef.current?.contains(target)) {
+        setQualityOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSettingsOpen(false);
+        setQualityOpen(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
-    return () => window.removeEventListener('pointerdown', onPointerDown);
-  }, [settingsOpen]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [settingsOpen, qualityOpen]);
 
   function handleLogout() {
     clearSession();
@@ -113,6 +144,11 @@ export function TopNav() {
   function handleMixChange(bus: MixBus, value: number) {
     setMix({ [bus]: value });
     setMixState(getMix());
+  }
+
+  function handleQualityChange(next: PlanetRenderQuality) {
+    setPlanetRenderQuality(next);
+    sfx.uiClick();
   }
 
   function handleToggleMute() {
@@ -250,6 +286,40 @@ export function TopNav() {
       </div>
 
       <div className="top-nav__actions">
+        <div className="top-nav__quality" ref={qualityRef}>
+          <button
+            className={`top-nav__quality-btn${qualityOpen ? ' top-nav__quality-btn--open' : ''}`}
+            type="button"
+            onClick={() => {
+              setQualityOpen((open) => !open);
+              setSettingsOpen(false);
+            }}
+            title={`画面质量：${PLANET_RENDER_QUALITY_META[renderQuality].label} · ${PLANET_RENDER_QUALITY_META[renderQuality].description}`}
+            aria-label="画面质量"
+            aria-expanded={qualityOpen}
+            aria-haspopup="menu"
+          >
+            <Monitor size={14} strokeWidth={2} aria-hidden="true" />
+            <span>画质</span>
+            <span className="top-nav__quality-value">{PLANET_RENDER_QUALITY_META[renderQuality].shortLabel}</span>
+          </button>
+          {qualityOpen ? (
+            <div
+              className="top-nav__quality-pop"
+              role="menu"
+              aria-label="画面质量选择"
+            >
+              <div className="top-nav__settings-section-title">画面质量</div>
+              <RenderQualitySelector
+                quality={renderQuality}
+                onChange={(next) => {
+                  handleQualityChange(next);
+                  setQualityOpen(false);
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
         <NotificationBell />
         <button
           className="top-nav__icon-btn"
@@ -285,7 +355,10 @@ export function TopNav() {
           <button
             className="top-nav__icon-btn"
             type="button"
-            onClick={() => setSettingsOpen((open) => !open)}
+            onClick={() => {
+              setSettingsOpen((open) => !open);
+              setQualityOpen(false);
+            }}
             title="设置"
             aria-label="设置"
             aria-expanded={settingsOpen}
@@ -294,6 +367,10 @@ export function TopNav() {
           </button>
           {settingsOpen ? (
             <div className="top-nav__settings-pop" role="menu">
+              <div className="top-nav__settings-section" aria-label="画面质量">
+                <div className="top-nav__settings-section-title">画面质量</div>
+                <RenderQualitySelector quality={renderQuality} onChange={handleQualityChange} />
+              </div>
               {/* 音量混音（第 23 轮）：五个滑条 + 静音开关，存 localStorage（sw.audio.mix） */}
               <div className="top-nav__settings-section" aria-label="音量">
                 <div className="top-nav__settings-section-title">音量</div>
@@ -336,6 +413,39 @@ export function TopNav() {
       </div>
       {creditsOpen ? <CreditsDialog onClose={() => setCreditsOpen(false)} /> : null}
     </header>
+  );
+}
+
+/** 四档画质分段按钮组（顶栏快捷浮层与设置弹窗共用）。 */
+export function RenderQualitySelector({ quality, onChange }: {
+  quality: PlanetRenderQuality;
+  onChange: (next: PlanetRenderQuality) => void;
+}) {
+  return (
+    <div
+      className="top-nav__quality-options"
+      role="group"
+      aria-label="画质档位"
+    >
+      {PLANET_RENDER_QUALITIES.map((tier) => {
+        const meta = PLANET_RENDER_QUALITY_META[tier];
+        const active = quality === tier;
+        return (
+          <button
+            key={tier}
+            type="button"
+            className={`top-nav__quality-option${active ? ' top-nav__quality-option--active' : ''}`}
+            data-quality={tier}
+            aria-pressed={active}
+            title={`${meta.label} · ${meta.description}`}
+            onClick={() => onChange(tier)}
+          >
+            <span className="top-nav__quality-option-title">{meta.shortLabel}</span>
+            <span className="top-nav__quality-option-desc">{meta.description}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

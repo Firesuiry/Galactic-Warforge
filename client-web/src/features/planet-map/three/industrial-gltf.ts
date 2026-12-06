@@ -532,45 +532,211 @@ export function templateKey(spec: GltfModelSpec) {
 /** 同一文件只加载一次：`plasma_turret` / `sr_plasma_turret` 共用 GLB，但模板键不同（发光色不同），
  * 文件级缓存让两者共享同一份 `loadAsync` 结果（解析后的场景仍按阵营各克隆一次）。 */
 const loadedScenes = new Map<string, Promise<THREE.Object3D>>();
+/** 模板键级别的进行中任务，防止同一类型重复触发下载或重复准备。 */
+const pendingSpecs = new Map<string, Promise<boolean>>();
+let testSceneLoader: ((url: string) => Promise<THREE.Object3D>) | null = null;
 
-async function prepareSpec(spec: GltfModelSpec, building: boolean) {
-  const key = templateKey(spec);
-  if (templates.has(key)) return;
-  let pending = loadedScenes.get(spec.file);
-  if (!pending) {
-    pending = loader.loadAsync(ROOT + spec.file).then((gltf) => gltf.scene);
-    loadedScenes.set(spec.file, pending);
-  }
-  const scene = await pending;
-  const variants = new Map<TintKey, Prepared>();
-  const keys = building ? BUILDING_FACTION_KEYS : FACTION_KEYS;
-  for (const faction of keys) {
-    // Sketchfab 素材：贴图已预处理，直接按调色板乘阵营主色（建筑走 own-building / enemy-building）。
-    if (spec.tinted === 'palette') { variants.set(faction, preparePalette(scene, faction, spec)); continue; }
-    variants.set(faction, prepare(scene, TINT[faction].body, building && faction === 'own-building'));
-  }
-  templates.set(key, variants);
+function isProceduralModelsForced(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).has('procedural-models');
 }
 
-/** 加载建筑/单位用到的全部 GLB；重复调用返回同一个 promise。
+function allGltfSpecs(): Array<{ spec: GltfModelSpec; building: boolean }> {
+  const specs = new Map<string, { spec: GltfModelSpec; building: boolean }>();
+  for (const spec of Object.values(BUILDING_GLTF)) specs.set(templateKey(spec), { spec, building: true });
+  for (const spec of Object.values(UNIT_GLTF)) specs.set(templateKey(spec), { spec, building: false });
+  return [...specs.values()];
+}
+
+async function prepareSpec(spec: GltfModelSpec, building: boolean): Promise<boolean> {
+  const key = templateKey(spec);
+  if (templates.has(key)) return false;
+  let inFlight = pendingSpecs.get(key);
+  if (!inFlight) {
+    inFlight = (async () => {
+      let pending = loadedScenes.get(spec.file);
+      if (!pending) {
+        const url = ROOT + spec.file;
+        pending = testSceneLoader
+          ? testSceneLoader(url)
+          : loader.loadAsync(url).then((gltf) => gltf.scene);
+        loadedScenes.set(spec.file, pending);
+      }
+      try {
+        const scene = await pending;
+        const variants = new Map<TintKey, Prepared>();
+        const keys = building ? BUILDING_FACTION_KEYS : FACTION_KEYS;
+        for (const faction of keys) {
+          // Sketchfab 素材：贴图已预处理，直接按调色板乘阵营主色（建筑走 own-building / enemy-building）。
+          if (spec.tinted === 'palette') { variants.set(faction, preparePalette(scene, faction, spec)); continue; }
+          variants.set(faction, prepare(scene, TINT[faction].body, building && faction === 'own-building'));
+        }
+        templates.set(key, variants);
+        return true;
+      } catch (error) {
+        loadedScenes.delete(spec.file);
+        console.warn(`[industrial-gltf] 模型 ${spec.file} 加载失败，回退程序化模型`, error);
+        return false;
+      } finally {
+        pendingSpecs.delete(key);
+      }
+    })();
+    pendingSpecs.set(key, inFlight);
+  }
+  return inFlight;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<boolean>,
+): Promise<boolean> {
+  if (!items.length) return false;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let cursor = 0;
+  let loadedAny = false;
+  const runners = Array.from({ length: limit }, async () => {
+    while (cursor < items.length) {
+      const item = items[cursor++];
+      if (await worker(item)) loadedAny = true;
+    }
+  });
+  await Promise.all(runners);
+  return loadedAny;
+}
+
+/** 该建筑/单位类型是否配置了外部 GLB 模型。 */
+export function hasGltfSpec(kind: 'building' | 'unit', type: string): boolean {
+  return Boolean(kind === 'building' ? BUILDING_GLTF[type] : UNIT_GLTF[type]);
+}
+
+/** 该建筑/单位类型的外部 GLB 模板是否已就绪。 */
+export function isGltfLoaded(kind: 'building' | 'unit', type: string): boolean {
+  const spec = kind === 'building' ? BUILDING_GLTF[type] : UNIT_GLTF[type];
+  return Boolean(spec && templates.has(templateKey(spec)));
+}
+
+/**
+ * 按当前场景实际出现的建筑/单位类型按需加载 GLB（低并发，不触发未出现模型的下载）。
+ * 返回本次是否至少新加载了 1 个模板（供场景决定是否需要刷新模型实例）。
+ */
+export function ensureIndustrialGltf(
+  types: { buildings?: Iterable<string>; units?: Iterable<string> },
+  options?: { concurrency?: number },
+): Promise<boolean> {
+  if (isProceduralModelsForced()) return Promise.resolve(false);
+  const missing = new Map<string, { spec: GltfModelSpec; building: boolean }>();
+  for (const type of types.buildings ?? []) {
+    const spec = BUILDING_GLTF[type];
+    if (!spec) continue;
+    const key = templateKey(spec);
+    if (!templates.has(key)) missing.set(key, { spec, building: true });
+  }
+  for (const type of types.units ?? []) {
+    const spec = UNIT_GLTF[type];
+    if (!spec) continue;
+    const key = templateKey(spec);
+    if (!templates.has(key)) missing.set(key, { spec, building: false });
+  }
+  if (!missing.size) return Promise.resolve(false);
+  return runWithConcurrency([...missing.values()], options?.concurrency ?? 2, ({ spec, building }) =>
+    prepareSpec(spec, building),
+  );
+}
+
+export interface IdleGltfPreloadOptions {
+  /** 每批并发加载的 GLB 数量（默认 2，避免抢占带宽与主线程解析）。 */
+  batchSize?: number;
+  /** 首次开始空闲预加载前的延迟毫秒数（默认 2000ms，避开首帧挂载高峰）。 */
+  initialDelayMs?: number;
+  /** 每批完成后的间隔毫秒数（默认 900ms）。 */
+  batchDelayMs?: number;
+  /** 每批有新模型就绪时的回调。 */
+  onBatchLoaded?: () => void;
+}
+
+/**
+ * 在浏览器空闲时段分批低并发懒加载剩余未出现的 GLB 模型；返回取消函数。
+ * `low` 档场景不应调用此函数（只按需加载当前出现类型）。
+ */
+export function scheduleIdleIndustrialGltf(options?: IdleGltfPreloadOptions): () => void {
+  if (isProceduralModelsForced()) return () => {};
+  const batchSize = Math.max(1, options?.batchSize ?? 2);
+  const initialDelayMs = Math.max(0, options?.initialDelayMs ?? 2000);
+  const batchDelayMs = Math.max(0, options?.batchDelayMs ?? 900);
+  let cancelled = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let idleId: number | null = null;
+
+  const scheduleIdle = (fn: () => void) => {
+    if (cancelled) return;
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      idleId = window.requestIdleCallback(() => {
+        idleId = null;
+        if (!cancelled) fn();
+      }, { timeout: 3000 });
+    } else {
+      timerId = setTimeout(() => {
+        timerId = null;
+        if (!cancelled) fn();
+      }, 120);
+    }
+  };
+
+  const runNextBatch = () => {
+    if (cancelled) return;
+    const remaining = allGltfSpecs().filter(({ spec }) => !templates.has(templateKey(spec)));
+    if (!remaining.length) return;
+    const batch = remaining.slice(0, batchSize);
+    void runWithConcurrency(batch, batchSize, ({ spec, building }) => prepareSpec(spec, building))
+      .then((loadedAny) => {
+        if (cancelled) return;
+        if (loadedAny) options?.onBatchLoaded?.();
+        const stillLeft = allGltfSpecs().some(({ spec }) => !templates.has(templateKey(spec)));
+        if (stillLeft) {
+          timerId = setTimeout(() => {
+            timerId = null;
+            scheduleIdle(runNextBatch);
+          }, batchDelayMs);
+        }
+      });
+  };
+
+  timerId = setTimeout(() => {
+    timerId = null;
+    scheduleIdle(runNextBatch);
+  }, initialDelayMs);
+
+  return () => {
+    cancelled = true;
+    if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+    if (idleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(idleId);
+      idleId = null;
+    }
+  };
+}
+
+/** 加载建筑/单位用到的全部 GLB（分批低并发，供画廊与全量预热场景使用）；重复调用返回同一个 promise。
  *
  * `?procedural-models` 跳过加载，用来做「程序化模型 / 现成模型」同机位对照
  * （固定机位脚本 `scripts/playtest-shots/models.mjs` 靠它拍修前图，不用切分支）。 */
 export function preloadIndustrialGltf(): Promise<void> {
-  if (!loading && new URLSearchParams(window.location.search).has('procedural-models')) loading = Promise.resolve();
+  if (!loading && isProceduralModelsForced()) loading = Promise.resolve();
   if (!loading) {
-    const specs = new Map<string, { spec: GltfModelSpec; building: boolean }>();
-    for (const spec of Object.values(BUILDING_GLTF)) specs.set(templateKey(spec), { spec, building: true });
-    for (const spec of Object.values(UNIT_GLTF)) specs.set(templateKey(spec), { spec, building: false });
-    // `allSettled`：单个 GLB 失败只影响它自己的类型（`templates` 里没有该键 → 实例化返回 null →
-    // 回退程序化模型），其余模型照常加载。29 个文件 21 MB，单文件失败的概率比 Kenney 高。
-    loading = Promise.allSettled([...specs.values()].map(({ spec, building }) => prepareSpec(spec, building)))
-      .then((results) => {
-        const failed = results.filter((result) => result.status === 'rejected');
-        if (failed.length) console.warn(`[industrial-gltf] ${failed.length} 个模型加载失败，相关类型回退程序化`, failed.map((result) => (result as PromiseRejectedResult).reason));
-      });
+    loading = runWithConcurrency(allGltfSpecs(), 3, ({ spec, building }) => prepareSpec(spec, building))
+      .then(() => undefined);
   }
   return loading;
+}
+
+/** 仅单测使用：注入 mock GLB 加载器并清理模块级缓存。 */
+export function __setGltfLoaderForTests(loaderFn: ((url: string) => Promise<THREE.Object3D>) | null): void {
+  testSceneLoader = loaderFn;
+  templates.clear();
+  loadedScenes.clear();
+  pendingSpecs.clear();
+  loading = undefined;
 }
 
 /** 模型是否已就绪（同步查询，供调用方决定要不要重建模板）。 */

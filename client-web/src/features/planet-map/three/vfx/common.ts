@@ -76,7 +76,8 @@ export interface VfxQualitySettings {
 }
 
 export const VFX_QUALITY: Record<PlanetRenderQuality, VfxQualitySettings> = {
-  low: { particleLimit: 1400, emissionScale: 0.45, dynamicLights: 0, industry: true, decals: 12, maxDrones: 14 },
-  balanced: { particleLimit: 4000, emissionScale: 0.8, dynamicLights: 2, industry: true, decals: 24, maxDrones: 28 },
-  high: { particleLimit: 8000, emissionScale: 1, dynamicLights: 4, industry: true, decals: 32, maxDrones: 48 },
+  low: { particleLimit: 600, emissionScale: 0.25, dynamicLights: 0, industry: true, decals: 6, maxDrones: 8 },
+  balanced: { particleLimit: 2400, emissionScale: 0.65, dynamicLights: 1, industry: true, decals: 16, maxDrones: 20 },
+  high: { particleLimit: 5000, emissionScale: 0.85, dynamicLights: 3, industry: true, decals: 28, maxDrones: 36 },
+  ultra: { particleLimit: 8000, emissionScale: 1, dynamicLights: 4, industry: true, decals: 36, maxDrones: 48 },
 };

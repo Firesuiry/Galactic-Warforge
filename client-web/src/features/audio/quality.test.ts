@@ -23,10 +23,12 @@ describe('readAudioQuality 画质档位', () => {
     expect(readAudioQuality()).toBe('balanced');
   });
 
-  it('localStorage 优先于缺省；非法值忽略', () => {
+  it('localStorage 优先于缺省；支持四档，非法值忽略', () => {
     localStorage.setItem(AUDIO_QUALITY_STORAGE_KEY, 'low');
     expect(readAudioQuality()).toBe('low');
     localStorage.setItem(AUDIO_QUALITY_STORAGE_KEY, 'ultra');
+    expect(readAudioQuality()).toBe('ultra');
+    localStorage.setItem(AUDIO_QUALITY_STORAGE_KEY, 'extreme');
     expect(readAudioQuality()).toBe('balanced');
   });
 
@@ -36,9 +38,10 @@ describe('readAudioQuality 画质档位', () => {
     expect(readAudioQuality()).toBe('high');
   });
 
-  it('low 档不预载配乐，balanced / high 预载', () => {
+  it('low 档不预载配乐，balanced / high / ultra 解锁后允许空闲预载', () => {
     expect(shouldPreloadMusic('low')).toBe(false);
     expect(shouldPreloadMusic('balanced')).toBe(true);
     expect(shouldPreloadMusic('high')).toBe(true);
+    expect(shouldPreloadMusic('ultra')).toBe(true);
   });
 });

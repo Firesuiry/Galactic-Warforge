@@ -13,6 +13,7 @@ import type { PlanetRenderView } from '@/features/planet-map/model';
  */
 
 const audio = vi.hoisted(() => ({
+  isUnlocked: vi.fn(() => false),
   setAmbientLayers: vi.fn(),
   setMusic: vi.fn(),
   setSpatialTrimDb: vi.fn(),
@@ -64,6 +65,7 @@ const sceneRef = (handle: AudioSceneHandle | null) => ({ current: handle });
 
 beforeEach(() => {
   vi.clearAllMocks();
+  audio.isUnlocked.mockReturnValue(false);
   resetAudioListenerForTests();
   resetBattleEntityIndexForTests();
   resetTenseWindowForTests();
@@ -97,26 +99,50 @@ describe('usePlanetAudioScene hook', () => {
     }
   });
 
-  it('low 档不预载配乐；balanced 预载三首', () => {
-    localStorage.setItem('siliconworld-planet-quality', 'low');
-    const first = renderHook(() => usePlanetAudioScene({
-      planet: planetWith('p1', 1),
-      runtime: undefined,
-      sceneRef: sceneRef(sceneHandle()),
-      playerId: 'p1',
-    }));
-    expect(audio.preloadSamples).not.toHaveBeenCalled();
-    first.unmount();
+  it('挂载未解锁时不抢先预载 3 首配乐；解锁后非 low 档空闲按需补载其余曲目，low 档始终不预载', () => {
+    vi.useFakeTimers();
+    try {
+      // 未交互解锁前：哪怕 balanced/high 也不在挂载时抢先下载解码 3 首 .ogg
+      localStorage.setItem('siliconworld-planet-quality', 'balanced');
+      const locked = renderHook(() => usePlanetAudioScene({
+        planet: planetWith('p1', 1),
+        runtime: undefined,
+        sceneRef: sceneRef(sceneHandle()),
+        playerId: 'p1',
+      }));
+      vi.advanceTimersByTime(5000);
+      expect(audio.preloadSamples).not.toHaveBeenCalled();
+      locked.unmount();
 
-    localStorage.setItem('siliconworld-planet-quality', 'balanced');
-    renderHook(() => usePlanetAudioScene({
-      planet: planetWith('p1', 1),
-      runtime: undefined,
-      sceneRef: sceneRef(sceneHandle()),
-      playerId: 'p1',
-    }));
-    expect(audio.preloadSamples).toHaveBeenCalledTimes(1);
-    expect((audio.preloadSamples.mock.calls[0][0] as string[]).length).toBe(3);
+      // low 档即使已解锁，也绝不自动预载其余配乐（只靠 setMusic 按需拉当前曲目）
+      audio.isUnlocked.mockReturnValue(true);
+      localStorage.setItem('siliconworld-planet-quality', 'low');
+      const lowHook = renderHook(() => usePlanetAudioScene({
+        planet: planetWith('p1', 1),
+        runtime: undefined,
+        sceneRef: sceneRef(sceneHandle()),
+        playerId: 'p1',
+      }));
+      vi.advanceTimersByTime(5000);
+      expect(audio.preloadSamples).not.toHaveBeenCalled();
+      lowHook.unmount();
+
+      // balanced 档在音频解锁后，经空闲延迟再温和预载除当前曲目（calm）外的其余 2 首
+      localStorage.setItem('siliconworld-planet-quality', 'balanced');
+      const unlocked = renderHook(() => usePlanetAudioScene({
+        planet: planetWith('p1', 1),
+        runtime: undefined,
+        sceneRef: sceneRef(sceneHandle()),
+        playerId: 'p1',
+      }));
+      expect(audio.preloadSamples).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(2000);
+      expect(audio.preloadSamples).toHaveBeenCalledTimes(1);
+      expect((audio.preloadSamples.mock.calls[0][0] as string[]).length).toBe(2);
+      unlocked.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('frozen（?freeze=1）：不预载、停声床与配乐', () => {

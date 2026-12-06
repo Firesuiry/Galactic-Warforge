@@ -16,7 +16,7 @@ export function createSpace(
   const sky = new SkyDome(quality);
   sky.setBiome(biome);
   sky.setSunDirection(sunDirection);
-  const shell = new AtmosphereShell(radius, sunDirection);
+  const shell = new AtmosphereShell(radius, sunDirection, quality);
   shell.setBiome(biome);
   return { sky, shell };
 }

@@ -28,7 +28,14 @@ import { useHudRailTop } from './use-hud-rail-top';
 import { describeHover } from './hover-info';
 import { usePlanetCameraKeys } from './use-planet-camera-keys';
 import type { BuildBatchItem } from './use-planet-interactions';
-import { RENDER_QUALITY_STORAGE_KEY, readPlanetRenderQuality, type PlanetRenderQuality } from './three/render-quality';
+import {
+  PLANET_RENDER_QUALITIES,
+  PLANET_RENDER_QUALITY_META,
+  readPlanetRenderQuality,
+  setPlanetRenderQuality,
+  subscribePlanetRenderQuality,
+  type PlanetRenderQuality,
+} from './three/render-quality';
 import { MAX_CAMERA_TILT } from './three/camera-motion';
 import type { DemolishTarget, PathGhostItem } from './three/vfx/build-ghost-holo';
 import { reportLocalPreflightBlock } from '@/features/planet-commands/local-preflight';
@@ -38,7 +45,6 @@ import { subscribeBattleEvents } from '@/engine/battle-events';
 import { useSessionSnapshot } from '@/hooks/use-session';
 import { exposeTestHook } from '@/test-hooks';
 
-const QUALITY_STORAGE_KEY = RENDER_QUALITY_STORAGE_KEY;
 /** 点选落空提示的停留时长（ms）：一次点击的回执，不是常驻状态。 */
 const PICK_NOTICE_TTL_MS = 2400;
 
@@ -128,6 +134,7 @@ export function PlanetMapThree(props: Props) {
   /** 最近一次读到的相机高度（R20-A ⑥）：场景就绪前为 null，状态行省略缩放档。 */
   const [cameraAltitude, setCameraAltitude] = useState<number | null>(null);
   const [quality, setQuality] = useState<PlanetRenderQuality>(readPlanetRenderQuality);
+  useEffect(() => subscribePlanetRenderQuality(setQuality), []);
   const [fogNotice, setFogNotice] = useState<TilePoint | null>(null);
   const [pickNotice, setPickNotice] = useState<PickNotice | null>(null);
   const [centerUncharted, setCenterUncharted] = useState(false);
@@ -1317,6 +1324,10 @@ export function PlanetMapThree(props: Props) {
     };
     const api: Record<string, unknown> = {
       ...bindSceneMethods(target),
+      setQuality: (next: PlanetRenderQuality) => {
+        target.setQuality(next);
+        setPlanetRenderQuality(next);
+      },
       project: (tile: TilePoint) => target.project(tile),
       tileScreenPos: pagePos,
       entityScreenPos: (id: string) => {
@@ -1626,12 +1637,11 @@ export function PlanetMapThree(props: Props) {
               <label className="planet-three__quality">画面质量
                 <select aria-label="画面质量" value={quality} onChange={event => {
                   const next = event.target.value as PlanetRenderQuality;
-                  setQuality(next);
-                  try { localStorage.setItem(QUALITY_STORAGE_KEY, next); } catch { /* Optional preference. */ }
+                  setPlanetRenderQuality(next);
                 }}>
-                  <option value="low">流畅</option>
-                  <option value="balanced">均衡</option>
-                  <option value="high">精细</option>
+                  {PLANET_RENDER_QUALITIES.map((tier) => (
+                    <option key={tier} value={tier}>{PLANET_RENDER_QUALITY_META[tier].label}</option>
+                  ))}
                 </select>
               </label>
             </div>

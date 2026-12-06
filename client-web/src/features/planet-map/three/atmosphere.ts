@@ -47,7 +47,30 @@ export interface SkyUniforms {
   iblMode: { value: number };
   /** 贴地高空云带时间（秒；`?freeze=1` 置 0）。 */
   cloudTime: { value: number };
+  /** 画质细节等级（0=low 跳过高空云/星云 FBM 与多层星场，1=balanced，2=high，3=ultra）。 */
+  detail: { value: number };
 }
+
+export const SKY_DETAIL_BY_QUALITY: Record<PlanetRenderQuality, number> = {
+  low: 0,
+  balanced: 1,
+  high: 2,
+  ultra: 3,
+};
+
+const SKY_SEGMENTS_BY_QUALITY: Record<PlanetRenderQuality, readonly [number, number]> = {
+  low: [24, 16],
+  balanced: [36, 24],
+  high: [48, 32],
+  ultra: [64, 40],
+};
+
+const SHELL_SEGMENTS_BY_QUALITY: Record<PlanetRenderQuality, readonly [number, number]> = {
+  low: [40, 28],
+  balanced: [64, 48],
+  high: [96, 64],
+  ultra: [128, 96],
+};
 
 /** 群落天空线性色预设：temperate 保持精确 ACES 反解值，ice 偏清冽极地蓝青。 */
 export const SKY_ZENITH_LINEAR = [0.0488, 0.1575, 0.3627] as const;
@@ -99,6 +122,7 @@ const SKY_FRAGMENT = /* glsl */ `
   uniform float sunDisc;
   uniform float iblMode;
   uniform float cloudTime;
+  uniform float detail;
 
   float hash13(vec3 p) {
     p = fract(p * 0.1031);
@@ -185,7 +209,7 @@ const SKY_FRAGMENT = /* glsl */ `
     sky += solarTint * (mieHalo + mieTight + goldenBelt) * haze;
 
     // 贴地高空薄云带（仅正常渲染，IBL 烘焙中用微弱天幕云纹丰富金属反射）。
-    if (atmosphere > 0.01 && aboveHorizon > 0.004) {
+    if (atmosphere > 0.01 && aboveHorizon > 0.004 && detail >= 0.5) {
       vec3 refAxis = abs(localUp.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
       vec3 east = normalize(cross(refAxis, localUp));
       vec3 north = cross(localUp, east);
@@ -222,24 +246,33 @@ const SKY_FRAGMENT = /* glsl */ `
       return;
     }
 
-    // 深空背景：3 层抗锯齿黑体星场 + 克制的倾斜银道星尘带与深海蓝星云。
-    vec3 galNormal = normalize(vec3(0.32, 0.86, 0.39));
-    float galDist = abs(dot(d, galNormal));
-    float galBand = exp(-galDist * 5.2);
-    float nebWarp = fbm3(d * 2.4 + vec3(3.1, -1.7, 5.4));
-    float nebMain = fbm3(d * 3.8 + vec3(nebWarp * 1.15));
-    float dustLane = smoothstep(0.44, 0.72, fbm3(d * 6.5 + vec3(12.3, 4.1, 8.7)));
+    // 深空背景：仅在太空/平流层或高天顶可见时采样星场与星云，贴地白天直接跳过 3 次 3D FBM。
     vec3 spaceBase = vec3(0.0022, 0.0046, 0.011);
-    vec3 nebulaTint = mix(vec3(0.008, 0.018, 0.038), vec3(0.016, 0.044, 0.064), smoothstep(0.38, 0.76, nebMain));
-    vec3 nebula = nebulaTint * galBand * smoothstep(0.28, 0.78, nebMain) * (1.0 - dustLane * 0.62);
-
-    vec3 starField =
-      starLayer(d, 68.0, 0.986, 0.24, 1.35) +
-      starLayer(d, 152.0, 0.982, 0.22, 0.68) +
-      starLayer(d, 290.0, 0.976, 0.20, 0.28 + 0.42 * galBand);
+    vec3 nebula = vec3(0.0);
+    vec3 starField = vec3(0.0);
+    float skyStarMask = smoothstep(0.22, 0.95, aboveHorizon);
+    bool needSpace = atmosphere < 0.995;
+    bool needStars = needSpace || (stars > 0.01 && skyStarMask > 0.01);
+    if (needStars) {
+      vec3 galNormal = normalize(vec3(0.32, 0.86, 0.39));
+      float galDist = abs(dot(d, galNormal));
+      float galBand = exp(-galDist * 5.2);
+      if (needSpace && detail >= 0.5) {
+        float nebWarp = fbm3(d * 2.4 + vec3(3.1, -1.7, 5.4));
+        float nebMain = fbm3(d * 3.8 + vec3(nebWarp * 1.15));
+        float dustLane = smoothstep(0.44, 0.72, fbm3(d * 6.5 + vec3(12.3, 4.1, 8.7)));
+        vec3 nebulaTint = mix(vec3(0.008, 0.018, 0.038), vec3(0.016, 0.044, 0.064), smoothstep(0.38, 0.76, nebMain));
+        nebula = nebulaTint * galBand * smoothstep(0.28, 0.78, nebMain) * (1.0 - dustLane * 0.62);
+      }
+      starField = starLayer(d, 68.0, 0.986, 0.24, 1.35);
+      if (detail >= 0.5) {
+        starField +=
+          starLayer(d, 152.0, 0.982, 0.22, 0.68) +
+          starLayer(d, 290.0, 0.976, 0.20, 0.28 + 0.42 * galBand);
+      }
+    }
 
     // 贴地高天顶隐约可见星，靠近地平线被雾霾洗掉。
-    float skyStarMask = smoothstep(0.22, 0.95, aboveHorizon);
     sky += starField * stars * 0.55 * skyStarMask;
 
     vec3 space = spaceBase + nebula + starField * (0.45 + 0.85 * stars);
@@ -254,11 +287,13 @@ const SKY_FRAGMENT = /* glsl */ `
     finalColor += discColor * (disc * 26.0 + innerCorona + outerCorona) * sunDisc * unoccluded;
 
     gl_FragColor = vec4(finalColor, 1.0);
+    // 离屏 HalfFloat RT / PMREM 烘焙时 three 自动保持线性无色调映射；low 档直出画布时自动走 ACES + sRGB。
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
 export function createSkyUniforms(quality: PlanetRenderQuality): SkyUniforms {
-  void quality;
   const preset = SKY_BIOME_PRESETS.temperate;
   return {
     sunDirection: new THREE.Vector3(-0.36, 0.5, 0.82).normalize(),
@@ -274,6 +309,7 @@ export function createSkyUniforms(quality: PlanetRenderQuality): SkyUniforms {
     sunDisc: { value: 1 },
     iblMode: { value: 0 },
     cloudTime: { value: 0 },
+    detail: { value: SKY_DETAIL_BY_QUALITY[quality] },
   };
 }
 
@@ -303,6 +339,7 @@ export class SkyDome {
         sunDisc: this.uniforms.sunDisc,
         iblMode: this.uniforms.iblMode,
         cloudTime: this.uniforms.cloudTime,
+        detail: this.uniforms.detail,
       },
       vertexShader: SKY_VERTEX,
       fragmentShader: SKY_FRAGMENT,
@@ -311,7 +348,8 @@ export class SkyDome {
       depthTest: false,
       fog: false,
     });
-    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, 48, 32), material);
+    const [segW, segH] = SKY_SEGMENTS_BY_QUALITY[quality];
+    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, segW, segH), material);
     this.mesh.name = 'atmosphere-sky';
     this.mesh.renderOrder = -1000;
     this.mesh.frustumCulled = false;
@@ -334,6 +372,11 @@ export class SkyDome {
 
   get currentBiome(): AtmosphereBiome {
     return this.biome;
+  }
+
+  /** 动态切换天空细节档位（low 跳过云/星云 FBM 与多层星场）。 */
+  setQuality(quality: PlanetRenderQuality) {
+    this.uniforms.detail.value = SKY_DETAIL_BY_QUALITY[quality];
   }
 
   /** 高空云带时间（秒；冻结时传 0）。 */
@@ -412,6 +455,8 @@ const SHELL_BIOME_COLORS: Record<AtmosphereBiome, {
 export class AtmosphereShell {
   /** 两层壳的父节点（场景只开关整组可见性）。 */
   readonly mesh: THREE.Group;
+  private readonly radius: number;
+  private quality: PlanetRenderQuality;
   private readonly rim: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>;
   private readonly veil: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>;
   /** 局部空间的太阳方向（uniform 的持有者）。 */
@@ -427,7 +472,9 @@ export class AtmosphereShell {
     veilStrength: { value: number };
   };
 
-  constructor(radius: number, sunDirection: THREE.Vector3) {
+  constructor(radius: number, sunDirection: THREE.Vector3, quality: PlanetRenderQuality = 'balanced') {
+    this.radius = radius;
+    this.quality = quality;
     this.setSunDirection(sunDirection);
     const colors = SHELL_BIOME_COLORS.temperate;
     this.shared = {
@@ -493,13 +540,15 @@ export class AtmosphereShell {
           color += nightColor * rim * 0.45;
           float alpha = rim * (0.11 + 0.86 * day + forwardMie * 0.25);
           gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.96));
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
       depthWrite: false,
       side: THREE.BackSide,
       blending: THREE.AdditiveBlending,
-      toneMapped: false,
+      toneMapped: true,
       fog: false,
     });
     const veilMaterial = new THREE.ShaderMaterial({
@@ -528,6 +577,8 @@ export class AtmosphereShell {
           float sunward = smoothstep(-0.08, 0.92, sun);
           float alpha = (0.015 + day * (0.025 + 0.30 * thickness + 0.11 * sunward)) * veilStrength;
           gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.48));
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
@@ -535,11 +586,12 @@ export class AtmosphereShell {
       depthTest: true,
       side: THREE.FrontSide,
       blending: THREE.AdditiveBlending,
-      toneMapped: false,
+      toneMapped: true,
       fog: false,
     });
-    const rimGeometry = new THREE.SphereGeometry(radius * 1.028, 128, 96);
-    const veilGeometry = new THREE.SphereGeometry(radius * 1.024, 128, 96);
+    const [segW, segH] = SHELL_SEGMENTS_BY_QUALITY[quality];
+    const rimGeometry = new THREE.SphereGeometry(radius * 1.028, segW, segH);
+    const veilGeometry = new THREE.SphereGeometry(radius * 1.024, segW, segH);
     this.rim = new THREE.Mesh(rimGeometry, rimMaterial);
     this.rim.name = 'atmosphere-shell-rim';
     this.rim.renderOrder = 10;
@@ -574,6 +626,21 @@ export class AtmosphereShell {
 
   /** 当前 shader 使用的太阳方向（星球局部空间）。 */
   get sunDirectionLocal() { return this.sunDirection; }
+
+  /** 按画质档位调整大气壳球面分段数。 */
+  setQuality(quality: PlanetRenderQuality) {
+    if (this.quality === quality) return;
+    const prev = SHELL_SEGMENTS_BY_QUALITY[this.quality];
+    const next = SHELL_SEGMENTS_BY_QUALITY[quality];
+    this.quality = quality;
+    if (prev[0] === next[0] && prev[1] === next[1]) return;
+    const oldRim = this.rim.geometry;
+    const oldVeil = this.veil.geometry;
+    this.rim.geometry = new THREE.SphereGeometry(this.radius * 1.028, next[0], next[1]);
+    this.veil.geometry = new THREE.SphereGeometry(this.radius * 1.024, next[0], next[1]);
+    oldRim.dispose();
+    oldVeil.dispose();
+  }
 
   /** 薄大气强度（全球视角 1；中空视角按高度减弱）。 */
   setVeilStrength(strength: number) {

@@ -96,7 +96,7 @@ describe('dressing boundaries (3A terrain contract)', () => {
 
 describe('实例预算上限（审查 P3）', () => {
   it.each([
-    ['low', 4000], ['balanced', 15000], ['high', 40000],
+    ['low', 1200], ['balanced', 8000], ['high', 20000], ['ultra', 40000],
   ] as const)('冰原 %s 档实例总数不超过 %i', (quality, cap) => {
     const planet = {
       planet_id: 'ice-1', kind: 'ice', map_width: 96, map_height: 64,

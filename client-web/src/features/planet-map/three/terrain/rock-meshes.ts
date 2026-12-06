@@ -70,6 +70,19 @@ export function parseRockBinary(buffer: ArrayBuffer, name: string): { positions:
 }
 
 let rockPromise: Promise<RockMeshAsset[]> | null = null;
+let loadedRockAssets: RockMeshAsset[] = [];
+
+export function hasLoadedRockMeshes(): boolean {
+  return loadedRockAssets.length > 0;
+}
+
+export function getLoadedRockMeshes(): RockMeshAsset[] {
+  return loadedRockAssets;
+}
+
+function yieldMainThread(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 /** 从 `*_packed.webp`（RG=法线XY, B=粗糙度）解包标准法线图与粗糙度图，释放岩面立体微细节。 */
 function unpackRockMaps(image: HTMLImageElement): { normalMap: THREE.Texture; roughnessMap: THREE.Texture } | null {
@@ -123,36 +136,100 @@ function loadImageOptional(url: string): Promise<HTMLImageElement | null> {
   });
 }
 
-/** 加载全部扫描岩石（只加载一次，跨场景共享）。 */
+async function loadSingleRockMesh(name: (typeof ROCK_MESH_NAMES)[number]): Promise<RockMeshAsset> {
+  const [binary, albedo, packedImage] = await Promise.all([
+    loadBinary(`${BASE}/${name}.bin`),
+    loadTexture(`${BASE}/${name}_albedo.webp`, THREE.SRGBColorSpace),
+    loadImageOptional(`${BASE}/${name}_packed.webp`),
+  ]);
+  const parsed = parseRockBinary(binary, name);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(parsed.positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(parsed.normals, 3));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(parsed.uvs, 2));
+  geometry.setIndex(new THREE.BufferAttribute(parsed.indices, 1));
+  geometry.computeBoundingSphere();
+  const unpacked = packedImage ? unpackRockMaps(packedImage) : null;
+  const material = new THREE.MeshStandardMaterial({
+    map: albedo,
+    roughness: unpacked ? 1.0 : 0.84,
+    metalness: 0.04,
+    ...(unpacked ? { normalMap: unpacked.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughnessMap: unpacked.roughnessMap } : {}),
+  });
+  material.name = `rock-${name}`;
+  return { name, geometry, material, faces: parsed.faces };
+}
+
+/** 串行分片加载扫描岩石（只加载一次，跨场景共享），每块之间让出主线程避免解包尖刺。 */
 export function preloadRockMeshes(): Promise<RockMeshAsset[]> {
   if (rockPromise) return rockPromise;
-  rockPromise = Promise.all(ROCK_MESH_NAMES.map(async (name) => {
-    const [binary, albedo, packedImage] = await Promise.all([
-      loadBinary(`${BASE}/${name}.bin`),
-      loadTexture(`${BASE}/${name}_albedo.webp`, THREE.SRGBColorSpace),
-      loadImageOptional(`${BASE}/${name}_packed.webp`),
-    ]);
-    const parsed = parseRockBinary(binary, name);
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(parsed.positions, 3));
-    geometry.setAttribute('normal', new THREE.BufferAttribute(parsed.normals, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(parsed.uvs, 2));
-    geometry.setIndex(new THREE.BufferAttribute(parsed.indices, 1));
-    geometry.computeBoundingSphere();
-    const unpacked = packedImage ? unpackRockMaps(packedImage) : null;
-    const material = new THREE.MeshStandardMaterial({
-      map: albedo,
-      roughness: unpacked ? 1.0 : 0.84,
-      metalness: 0.04,
-      ...(unpacked ? { normalMap: unpacked.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughnessMap: unpacked.roughnessMap } : {}),
-    });
-    material.name = `rock-${name}`;
-    return { name, geometry, material, faces: parsed.faces };
-  })).catch((error) => {
+  rockPromise = (async () => {
+    const assets: RockMeshAsset[] = [];
+    for (let i = 0; i < ROCK_MESH_NAMES.length; i++) {
+      if (i > 0) await yieldMainThread();
+      assets.push(await loadSingleRockMesh(ROCK_MESH_NAMES[i]));
+    }
+    loadedRockAssets = assets;
+    return assets;
+  })().catch((error) => {
     console.warn('[terrain] 扫描岩石加载失败，使用程序化碎石', error);
+    rockPromise = null;
     return [];
   });
   return rockPromise;
+}
+
+/**
+ * 延后/空闲加载扫描岩石：避开首帧渲染高峰；取消后不再触发网络下载。
+ */
+export function scheduleDeferredRockMeshes(options?: { delayMs?: number; immediate?: boolean }): {
+  promise: Promise<RockMeshAsset[]>;
+  cancel: () => void;
+} {
+  if (loadedRockAssets.length > 0) {
+    return { promise: Promise.resolve(loadedRockAssets), cancel: () => {} };
+  }
+  if (options?.immediate) {
+    return { promise: preloadRockMeshes(), cancel: () => {} };
+  }
+  let cancelled = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let idleId: number | null = null;
+  let finish: (assets: RockMeshAsset[]) => void = () => {};
+
+  const promise = new Promise<RockMeshAsset[]>((resolve) => {
+    finish = resolve;
+    const kick = () => {
+      if (cancelled) { resolve([]); return; }
+      void preloadRockMeshes().then((assets) => resolve(cancelled ? [] : assets));
+    };
+    timerId = setTimeout(() => {
+      timerId = null;
+      if (cancelled) { resolve([]); return; }
+      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(() => {
+          idleId = null;
+          kick();
+        }, { timeout: 2500 });
+      } else {
+        kick();
+      }
+    }, Math.max(0, options?.delayMs ?? 900));
+  });
+
+  return {
+    promise,
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+      if (idleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+        idleId = null;
+      }
+      finish([]);
+    },
+  };
 }
 
 export function disposeRockMeshes(assets: RockMeshAsset[]) {
@@ -163,5 +240,6 @@ export function disposeRockMeshes(assets: RockMeshAsset[]) {
     asset.material.roughnessMap?.dispose();
     asset.material.dispose();
   }
+  loadedRockAssets = [];
   rockPromise = null;
 }

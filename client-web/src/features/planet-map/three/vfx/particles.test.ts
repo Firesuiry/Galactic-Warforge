@@ -17,7 +17,7 @@ function burst(count: number, seed = 1) {
 describe('GPU 粒子系统（ParticleSystem）', () => {
   it('每帧只更新 uniform；发射只写缓冲（不逐帧 CPU 运动）', () => {
     const parent = new THREE.Group();
-    const system = new ParticleSystem(parent, VFX_QUALITY.high);
+    const system = new ParticleSystem(parent, VFX_QUALITY.ultra);
     expect(system.emit(PARTICLE_STYLES.fire, burst(10))).toBe(10);
     const before = system.counts();
     system.setTime(0.4);
@@ -39,12 +39,15 @@ describe('GPU 粒子系统（ParticleSystem）', () => {
     system.dispose();
   });
 
-  it('档位表：high > balanced > low（数量与点光源），low 不启用点光源', () => {
+  it('档位表：ultra > high > balanced > low（数量与点光源），low 不启用点光源', () => {
+    expect(VFX_QUALITY.ultra.particleLimit).toBeGreaterThan(VFX_QUALITY.high.particleLimit);
     expect(VFX_QUALITY.high.particleLimit).toBeGreaterThan(VFX_QUALITY.balanced.particleLimit);
     expect(VFX_QUALITY.balanced.particleLimit).toBeGreaterThan(VFX_QUALITY.low.particleLimit);
+    expect(VFX_QUALITY.ultra.emissionScale).toBeGreaterThan(VFX_QUALITY.high.emissionScale);
     expect(VFX_QUALITY.high.emissionScale).toBeGreaterThan(VFX_QUALITY.balanced.emissionScale);
+    expect(VFX_QUALITY.balanced.emissionScale).toBeGreaterThan(VFX_QUALITY.low.emissionScale);
     expect(VFX_QUALITY.low.dynamicLights).toBe(0);
-    expect(VFX_QUALITY.high.dynamicLights).toBeLessThanOrEqual(4);
+    expect(VFX_QUALITY.ultra.dynamicLights).toBeLessThanOrEqual(4);
   });
 
   it('冻结：发射时刻前移（画面停在爆发中段），且同一发射序列两次结果一致', () => {
@@ -125,10 +128,12 @@ describe('HDR 选择性泛光标定（与 lighting-post 共享阈值对齐）', 
     system.dispose();
   });
 
-  it('碎屑重力方向修正为正值下坠，additive 材质关闭大气雾，容量随 high/balanced 扩展', () => {
+  it('碎屑重力方向修正为正值下坠，additive 材质关闭大气雾，容量随 ultra/high/balanced/low 四档梯度扩展', () => {
     expect(PARTICLE_STYLES.debris.gravity).toBeCloseTo(5.5, 6);
-    expect(VFX_QUALITY.high.particleLimit).toBe(8000);
-    expect(VFX_QUALITY.balanced.particleLimit).toBe(4000);
+    expect(VFX_QUALITY.ultra.particleLimit).toBe(8000);
+    expect(VFX_QUALITY.high.particleLimit).toBe(5000);
+    expect(VFX_QUALITY.balanced.particleLimit).toBe(2400);
+    expect(VFX_QUALITY.low.particleLimit).toBe(600);
 
     const system = new ParticleSystem(new THREE.Group(), VFX_QUALITY.high);
     const additiveMat = (system.group.children[0] as THREE.Points).material as THREE.ShaderMaterial;

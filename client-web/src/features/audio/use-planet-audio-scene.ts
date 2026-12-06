@@ -16,6 +16,7 @@ import { useEffect, useRef } from 'react';
 import type { PlanetRuntimeView } from '@shared/types';
 
 import {
+  isUnlocked,
   noteSceneTick,
   preloadSamples,
   setAmbientLayers,
@@ -31,6 +32,7 @@ import { resolveAmbient, resolveMusic } from '@/features/audio/ambient-music';
 import { battleOwnInvolvement, buildBattleEntityIndex, getBattleEntityIndex, setBattleEntityIndex } from '@/features/audio/battle-context';
 import { globalViewTrimDb, setAudioListener, type AudioListenerSnapshot } from '@/features/audio/spatial';
 import { readAudioQuality, shouldPreloadMusic } from '@/features/audio/quality';
+import { subscribePlanetRenderQuality } from '@/features/planet-map/three/render-quality';
 
 /** 相机快照轮询间隔（与场景状态刷新的 500ms 同频）。 */
 export const AUDIO_CAMERA_POLL_MS = 500;
@@ -104,11 +106,58 @@ export function usePlanetAudioScene({ planet, runtime, sceneRef, playerId, froze
       musicRef.current = null;
       return undefined;
     }
-    const quality = readAudioQuality();
-    // high / balanced 预载配乐；low 只在进入对应状态时懒加载（见 quality.ts）。
-    if (shouldPreloadMusic(quality)) {
-      preloadSamples(Object.values(AUDIO_MANIFEST.music).map((paths) => paths[0]));
-    }
+    let preloadedSecondaryMusic = false;
+    let preloadTimer: ReturnType<typeof setTimeout> | null = null;
+    let preloadIdleId: number | null = null;
+
+    const cancelDeferredPreload = () => {
+      if (preloadTimer !== null) {
+        clearTimeout(preloadTimer);
+        preloadTimer = null;
+      }
+      if (preloadIdleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(preloadIdleId);
+        preloadIdleId = null;
+      }
+    };
+
+    // 挂载阶段绝不抢先并发下载解码全部 3 首 .ogg 配乐：
+    // 仅在用户交互解锁音频后，由 setMusic 按需拉取当前曲目；非 low 档再在空闲时温和预载其余曲目。
+    const maybeScheduleSecondaryMusicPreload = (currentMusic: string | null) => {
+      if (preloadedSecondaryMusic || preloadTimer !== null || preloadIdleId !== null) return;
+      const unlocked = typeof isUnlocked === 'function' ? isUnlocked() : false;
+      if (!unlocked) return;
+      if (!shouldPreloadMusic(readAudioQuality())) return;
+      const runPreload = () => {
+        preloadTimer = null;
+        preloadIdleId = null;
+        if (preloadedSecondaryMusic) return;
+        const stillUnlocked = typeof isUnlocked === 'function' ? isUnlocked() : false;
+        if (!stillUnlocked || !shouldPreloadMusic(readAudioQuality())) return;
+        preloadedSecondaryMusic = true;
+        const secondaryPaths = Object.entries(AUDIO_MANIFEST.music)
+          .filter(([name]) => name !== (musicRef.current ?? currentMusic))
+          .map(([, paths]) => paths[0]);
+        if (secondaryPaths.length > 0) preloadSamples(secondaryPaths);
+      };
+      preloadTimer = setTimeout(() => {
+        preloadTimer = null;
+        if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+          preloadIdleId = window.requestIdleCallback(() => runPreload(), { timeout: 3000 });
+        } else {
+          runPreload();
+        }
+      }, 1500);
+    };
+
+    const unsubscribeQuality = subscribePlanetRenderQuality((nextQuality) => {
+      if (!shouldPreloadMusic(nextQuality)) {
+        cancelDeferredPreload();
+      } else {
+        maybeScheduleSecondaryMusicPreload(musicRef.current);
+      }
+    });
+
     const apply = () => {
       noteSceneTick();
       const { planet: currentPlanet, runtime: currentRuntime, playerId: own } = latest.current;
@@ -153,11 +202,14 @@ export function usePlanetAudioScene({ planet, runtime, sceneRef, playerId, froze
       }
       // 采样加载完成后补起目标声床 / 配乐。
       tickAudioLoops();
+      maybeScheduleSecondaryMusicPreload(music);
     };
     apply();
     const timer = window.setInterval(apply, AUDIO_CAMERA_POLL_MS);
     return () => {
       window.clearInterval(timer);
+      cancelDeferredPreload();
+      unsubscribeQuality();
       setAudioListener(null);
       setSpatialTrimDb(0);
       setAmbientLayers([]);

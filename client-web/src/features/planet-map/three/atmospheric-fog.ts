@@ -379,6 +379,13 @@ export function applyAtmosphericFog(material: THREE.Material, uniforms: FogUnifo
 /**
  * 场景级雾与云影驱动。
  */
+const CLOUD_SHADOW_QUALITY_SCALE: Record<PlanetRenderQuality, number> = {
+  low: 0,
+  balanced: 0.85,
+  high: 1,
+  ultra: 1,
+};
+
 export class AtmosphericFog {
   readonly uniforms = createFogUniforms();
   /** 只为让 three 保留 fog 编译路径（实际着色由替换 chunk 完成）。 */
@@ -441,7 +448,7 @@ export class AtmosphericFog {
     }
     // 贴地轻柔斑驳（0.45）、中空至轨道清晰投影（0.85）；中远景适度加深云影底色（0.74→0.68）增强大尺度日光切块感。
     const orbitalWeight = THREE.MathUtils.smoothstep(altitude, 18, 75);
-    this.uniforms.cloudShadowStrength.value = THREE.MathUtils.lerp(0.45, 0.85, orbitalWeight);
+    this.uniforms.cloudShadowStrength.value = THREE.MathUtils.lerp(0.45, 0.85, orbitalWeight) * CLOUD_SHADOW_QUALITY_SCALE[this.quality];
     this.uniforms.cloudShadowFloor.value = THREE.MathUtils.lerp(
       0.74,
       0.68,

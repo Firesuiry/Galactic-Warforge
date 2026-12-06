@@ -10,6 +10,13 @@ import { IndustrialModels } from '../planet-map/three/industrial-models';
 import { EASING } from '../planet-map/three/camera-motion';
 import { EMISSIVE_TIERS, LIGHTING_CALIBRATION } from '../planet-map/three/palette';
 import {
+  isSoftwareWebGLRenderer,
+  readPlanetRenderQuality,
+  renderQualitySettings,
+  subscribePlanetRenderQuality,
+  type PlanetRenderQuality,
+} from '../planet-map/three/render-quality';
+import {
   displayOrbitRadius,
   dysonPoint,
   layoutPlanets,
@@ -363,15 +370,26 @@ export class SystemThreeScene {
   private readonly flyTo = new SystemCameraFlyTo();
   private readonly reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? { matches: false };
   private readonly frozen = new URLSearchParams(window.location.search).has('freeze');
+  private readonly softwareRenderer: boolean;
+  private quality: PlanetRenderQuality = readPlanetRenderQuality();
+  private readonly unsubscribeQuality: () => void;
 
   constructor(private readonly host: HTMLElement, private readonly callbacks: SystemThreeCallbacks) {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       alpha: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+    this.softwareRenderer = isSoftwareWebGLRenderer(this.renderer.getContext());
+    const initialSettings = renderQualitySettings(
+      this.quality,
+      window.innerWidth,
+      window.devicePixelRatio,
+      this.renderer.capabilities.maxSamples,
+      { software: this.softwareRenderer },
+    );
+    this.renderer.setPixelRatio(initialSettings.pixelRatio);
     this.renderer.setClearColor('#02060f');
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -397,8 +415,14 @@ export class SystemThreeScene {
       0.56,
       LIGHTING_CALIBRATION.bloomThreshold,
     );
+    this.bloom.enabled = initialSettings.bloom;
     this.composer.addPass(this.bloom);
     this.composer.addPass(this.output);
+    this.composer.setPixelRatio(initialSettings.pixelRatio);
+    this.unsubscribeQuality = subscribePlanetRenderQuality((next) => {
+      if (this.destroyed) return;
+      this.applyQuality(next);
+    });
 
     this.renderer.domElement.style.cssText = 'display:block;width:100%;height:100%;touch-action:none;outline:none;cursor:grab';
     this.renderer.domElement.setAttribute('aria-label', '3D 恒星系态势图：拖动旋转，滚轮缩放，点击行星或舰队，双击进入行星');
@@ -1533,7 +1557,23 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     if (this.hoveredTarget) this.refreshHover();
   }
 
+  private applyQuality(next: PlanetRenderQuality) {
+    this.quality = next;
+    const settings = renderQualitySettings(
+      this.quality,
+      window.innerWidth,
+      window.devicePixelRatio,
+      this.renderer.capabilities.maxSamples,
+      { software: this.softwareRenderer },
+    );
+    this.renderer.setPixelRatio(settings.pixelRatio);
+    this.composer.setPixelRatio(settings.pixelRatio);
+    this.bloom.enabled = settings.bloom;
+    this.resize();
+  }
+
   capture() {
+    // preserveDrawingBuffer 已关闭：toDataURL 前同步渲染当前帧。
     this.composer.render();
     return this.renderer.domElement;
   }
@@ -1677,6 +1717,7 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
 
   destroy() {
     this.destroyed = true;
+    this.unsubscribeQuality();
     this.flyTo.cancel();
     cancelAnimationFrame(this.frame);
     this.observer.disconnect();

@@ -24,7 +24,7 @@ import type { PlanetRenderQuality } from './render-quality';
 const UP = new THREE.Vector3(0, 1, 0);
 
 /** 每档的总实例预算（草 + 岩石 + 卵石）。 */
-export const DRESSING_BUDGET: Record<PlanetRenderQuality, number> = { low: 4000, balanced: 15000, high: 40000 };
+export const DRESSING_BUDGET: Record<PlanetRenderQuality, number> = { low: 1200, balanced: 8000, high: 20000, ultra: 40000 };
 
 function hash(x: number, y: number, salt: number) {
   let value = Math.imul(x + 173, 374761393) ^ Math.imul(y + 819, 668265263) ^ Math.imul(salt + 37, 1274126177);
@@ -235,10 +235,10 @@ export function createSurfaceDressing({ planet, fog }: PlanetSurfaceData, radius
       const asset = rockAssets[index];
       const subset = rocks.transforms.filter((_, i) => (i % rockAssets.length) === index);
       const subsetColors = rockColors.filter((_, i) => (i % rockAssets.length) === index);
-      addInstanced(subset, subsetColors, asset.geometry, asset.material, `scanned-rocks-${index}`, true, true);
+      addInstanced(subset, subsetColors, asset.geometry, asset.material, `scanned-rocks-${index}`, quality !== 'low', quality !== 'low');
     }
   } else if (rocks.transforms.length) {
-    addInstanced(rocks.transforms, rockColors, new THREE.DodecahedronGeometry(1, 0), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86, metalness: 0.04, flatShading: true }), 'weathered-stones', true, true);
+    addInstanced(rocks.transforms, rockColors, new THREE.DodecahedronGeometry(1, 0), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86, metalness: 0.04, flatShading: true }), 'weathered-stones', quality !== 'low', quality !== 'low');
   }
   if (pebbles.transforms.length) {
     // 冰原：棱角晶状碎冰（高光冷蓝）；温带：低平风化卵石。

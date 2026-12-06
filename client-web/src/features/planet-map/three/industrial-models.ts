@@ -3,7 +3,7 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { IndustrialSurfaces } from './industrial-surfaces';
 import { preloadIndustrialMaterials } from './industrial-materials';
-import { instantiateBuilding, instantiateUnit, preloadIndustrialGltf } from './industrial-gltf';
+import { ensureIndustrialGltf, hasGltfSpec, instantiateBuilding, instantiateUnit, preloadIndustrialGltf, scheduleIdleIndustrialGltf, type IdleGltfPreloadOptions } from './industrial-gltf';
 import type { UnitFaction } from '../rts-commands';
 import type { SurfaceKey } from './industrial-surfaces';
 import { EMISSIVE_TIERS } from './palette';
@@ -2272,6 +2272,25 @@ export class IndustrialModels {
 
   static preload(): Promise<void> {
     return Promise.all([preloadIndustrialGltf(), preloadIndustrialMaterials()]).then(() => undefined);
+  }
+
+  /** 仅加载共享工业 PBR 表面贴图（不抢先下载全部单位 GLB）。 */
+  static preloadMaterials(): Promise<boolean> {
+    return preloadIndustrialMaterials();
+  }
+
+  /** 按当前场景出现的建筑/单位类型按需加载对应 GLB。 */
+  static ensureGltfTypes(types: { buildings?: Iterable<string>; units?: Iterable<string> }): Promise<boolean> {
+    return ensureIndustrialGltf(types);
+  }
+
+  /** 空闲时段分批低并发懒加载其余 GLB；返回取消函数。 */
+  static scheduleIdleGltf(options?: IdleGltfPreloadOptions): () => void {
+    return scheduleIdleIndustrialGltf(options);
+  }
+
+  static hasGltfModel(kind: 'building' | 'unit', type: string): boolean {
+    return hasGltfSpec(kind, type);
   }
 
   upgradeSurfaces(): boolean {

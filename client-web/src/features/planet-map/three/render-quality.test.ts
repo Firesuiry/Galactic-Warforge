@@ -1,65 +1,196 @@
-import { describe, expect, it } from 'vitest';
-import { isSoftwareWebGLRenderer, parseRenderQuality, renderQualitySettings } from './render-quality';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  PLANET_RENDER_QUALITIES,
+  PLANET_RENDER_QUALITY_META,
+  RENDER_QUALITY_STORAGE_KEY,
+  isSoftwareWebGLRenderer,
+  nextPlanetRenderQuality,
+  parseRenderQuality,
+  readPlanetRenderQuality,
+  renderQualitySettings,
+  setPlanetRenderQuality,
+  subscribePlanetRenderQuality,
+} from './render-quality';
 
-describe('planet rendering budget', () => {
-  it('falls back to balanced for absent or invalid saved settings', () => {
+describe('planet rendering budget (4 tiers)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.history.replaceState({}, '', '/');
+    delete document.documentElement.dataset.renderQuality;
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    window.history.replaceState({}, '', '/');
+  });
+
+  it('parses all four tiers and falls back to balanced for absent or invalid values', () => {
+    expect(PLANET_RENDER_QUALITIES).toEqual(['low', 'balanced', 'high', 'ultra']);
     expect(parseRenderQuality(null)).toBe('balanced');
-    expect(parseRenderQuality('ultra')).toBe('balanced');
+    expect(parseRenderQuality('invalid')).toBe('balanced');
+    expect(parseRenderQuality('low')).toBe('low');
+    expect(parseRenderQuality('balanced')).toBe('balanced');
     expect(parseRenderQuality('high')).toBe('high');
+    expect(parseRenderQuality('ultra')).toBe('ultra');
+    expect(nextPlanetRenderQuality('low')).toBe('balanced');
+    expect(nextPlanetRenderQuality('balanced')).toBe('high');
+    expect(nextPlanetRenderQuality('high')).toBe('ultra');
+    expect(nextPlanetRenderQuality('ultra')).toBe('low');
+    expect(PLANET_RENDER_QUALITY_META.low.label).toBe('低配（流畅）');
+    expect(PLANET_RENDER_QUALITY_META.balanced.label).toBe('中配（均衡）');
+    expect(PLANET_RENDER_QUALITY_META.high.label).toBe('高配（高清）');
+    expect(PLANET_RENDER_QUALITY_META.ultra.label).toBe('极高（极致）');
   });
 
-  it('caps mobile offscreen pixel count and keeps multisample off (GTAO 需要可解析的深度)', () => {
-    const mobile = renderQualitySettings('balanced', 390, 3, 4);
-    expect(mobile).toEqual({
-      pixelRatio: 1.25, samples: 0, shadowMapSize: 1024, bloom: true,
-      ao: 'half', grade: true, flare: false, softShadows: true, envSize: 256,
-      cloudShadows: true, chromaticAberration: false, smaa: true, anisotropy: 8,
-    });
-    // 三档都走 SMAA：composer 目标不开 MSAA，抗锯齿由后处理链的 SMAA 负责。
-    expect(renderQualitySettings('balanced', 1920, 3, 4).samples).toBe(0);
-  });
-
-  it('respects hardware limits and keeps high resolution explicitly opt-in', () => {
-    expect(renderQualitySettings('high', 390, 3, 2)).toEqual({
-      pixelRatio: 2, samples: 0, shadowMapSize: 4096, bloom: true,
-      ao: 'full', grade: true, flare: true, softShadows: true, envSize: 512,
-      cloudShadows: true, chromaticAberration: true, smaa: true, anisotropy: 16,
-    });
-    expect(renderQualitySettings('high', 1920, 1, 0).samples).toBe(0);
+  it('configures low tier for direct rendering (no composer, no shadows, 1.0 DPR)', () => {
     expect(renderQualitySettings('low', 1920, 3, 4)).toEqual({
-      pixelRatio: 1, samples: 0, shadowMapSize: 1024, bloom: false,
-      ao: 'off', grade: true, flare: false, softShadows: false, envSize: 128,
-      cloudShadows: false, chromaticAberration: false, smaa: true, anisotropy: 2,
+      pixelRatio: 1,
+      samples: 0,
+      useComposer: false,
+      shadowMapSize: 0,
+      bloom: false,
+      ao: 'off',
+      grade: false,
+      flare: false,
+      softShadows: false,
+      envSize: 128,
+      cloudShadows: false,
+      chromaticAberration: false,
+      smaa: false,
+      anisotropy: 1,
     });
   });
 
-  it('low 档保留便宜但出效果的项，重负载效果按档位递进', () => {
-    for (const quality of ['low', 'balanced', 'high'] as const) {
-      const settings = renderQualitySettings(quality, 1200, 1, 4);
-      expect(settings.grade).toBe(true);
-    }
-    expect(renderQualitySettings('low', 1200, 1, 4).ao).toBe('off');
-    expect(renderQualitySettings('balanced', 1200, 1, 4).ao).toBe('half');
-    expect(renderQualitySettings('high', 1200, 1, 4).ao).toBe('full');
-    expect(renderQualitySettings('balanced', 1200, 1, 4).flare).toBe(false);
-    expect(renderQualitySettings('high', 1200, 1, 4).flare).toBe(true);
-    expect(renderQualitySettings('low', 1200, 1, 4).cloudShadows).toBe(false);
-    expect(renderQualitySettings('balanced', 1200, 1, 4).cloudShadows).toBe(true);
-    expect(renderQualitySettings('balanced', 1200, 1, 4).chromaticAberration).toBe(false);
-    expect(renderQualitySettings('high', 1200, 1, 4).chromaticAberration).toBe(true);
+  it('configures balanced tier for 1.25 DPR, 1024 hard shadows, no GTAO/SMAA', () => {
+    const expectedBalanced = {
+      pixelRatio: 1.25,
+      samples: 0,
+      useComposer: true,
+      shadowMapSize: 1024,
+      bloom: true,
+      ao: 'off' as const,
+      grade: true,
+      flare: false,
+      softShadows: false,
+      envSize: 256,
+      cloudShadows: true,
+      chromaticAberration: false,
+      smaa: false,
+      anisotropy: 4,
+    };
+    expect(renderQualitySettings('balanced', 1920, 3, 4)).toEqual(expectedBalanced);
+    expect(renderQualitySettings('balanced', 390, 3, 4)).toEqual(expectedBalanced);
   });
 
-  it('gracefully degrades balanced/low on software WebGL while still honoring explicit high', () => {
+  it('configures high and ultra tiers progressively for discrete and flagship GPUs', () => {
+    expect(renderQualitySettings('high', 1920, 3, 4)).toEqual({
+      pixelRatio: 1.5,
+      samples: 0,
+      useComposer: true,
+      shadowMapSize: 2048,
+      bloom: true,
+      ao: 'half',
+      grade: true,
+      flare: true,
+      softShadows: true,
+      envSize: 256,
+      cloudShadows: true,
+      chromaticAberration: false,
+      smaa: true,
+      anisotropy: 8,
+    });
+    expect(renderQualitySettings('ultra', 1920, 3, 4)).toEqual({
+      pixelRatio: 2,
+      samples: 0,
+      useComposer: true,
+      shadowMapSize: 4096,
+      bloom: true,
+      ao: 'full',
+      grade: true,
+      flare: true,
+      softShadows: true,
+      envSize: 512,
+      cloudShadows: true,
+      chromaticAberration: true,
+      smaa: true,
+      anisotropy: 16,
+    });
+    expect(renderQualitySettings('ultra', 1920, 1, 0).samples).toBe(0);
+  });
+
+  it('gracefully degrades balanced/low on software WebGL while honoring explicit high/ultra', () => {
+    const swLow = renderQualitySettings('low', 1920, 2, 4, { software: true });
+    expect(swLow.useComposer).toBe(false);
+    expect(swLow.shadowMapSize).toBe(0);
+
     const swBalanced = renderQualitySettings('balanced', 1920, 2, 4, { software: true });
     expect(swBalanced).toEqual({
-      pixelRatio: 1, samples: 0, shadowMapSize: 1024, bloom: false,
-      ao: 'off', grade: true, flare: false, softShadows: false, envSize: 128,
-      cloudShadows: false, chromaticAberration: false, smaa: false, anisotropy: 2,
+      pixelRatio: 1,
+      samples: 0,
+      useComposer: true,
+      shadowMapSize: 1024,
+      bloom: false,
+      ao: 'off',
+      grade: true,
+      flare: false,
+      softShadows: false,
+      envSize: 128,
+      cloudShadows: false,
+      chromaticAberration: false,
+      smaa: false,
+      anisotropy: 2,
     });
+
     const swHigh = renderQualitySettings('high', 1920, 2, 4, { software: true });
-    expect(swHigh.ao).toBe('full');
+    expect(swHigh.ao).toBe('half');
     expect(swHigh.bloom).toBe(true);
-    expect(swHigh.anisotropy).toBe(16);
+    expect(swHigh.anisotropy).toBe(8);
+
+    const swUltra = renderQualitySettings('ultra', 1920, 2, 4, { software: true });
+    expect(swUltra.ao).toBe('full');
+    expect(swUltra.shadowMapSize).toBe(4096);
+    expect(swUltra.anisotropy).toBe(16);
+  });
+
+  it('persists quality, syncs documentElement.dataset.renderQuality, and broadcasts to subscribers', () => {
+    const seen: string[] = [];
+    const unsubscribe = subscribePlanetRenderQuality((q) => seen.push(q));
+    try {
+      expect(readPlanetRenderQuality()).toBe('balanced');
+      expect(document.documentElement.dataset.renderQuality).toBe('balanced');
+
+      setPlanetRenderQuality('low');
+      expect(localStorage.getItem(RENDER_QUALITY_STORAGE_KEY)).toBe('low');
+      expect(document.documentElement.dataset.renderQuality).toBe('low');
+      expect(readPlanetRenderQuality()).toBe('low');
+
+      setPlanetRenderQuality('ultra');
+      expect(localStorage.getItem(RENDER_QUALITY_STORAGE_KEY)).toBe('ultra');
+      expect(document.documentElement.dataset.renderQuality).toBe('ultra');
+      expect(seen).toEqual(['low', 'ultra']);
+
+      // URL 带 ?quality= 时，显式切换同步更新 URL 参数使刷新后保持选择
+      window.history.replaceState({}, '', '/planet/p-1?quality=high');
+      expect(readPlanetRenderQuality()).toBe('high');
+      expect(document.documentElement.dataset.renderQuality).toBe('high');
+      setPlanetRenderQuality('low');
+      expect(new URLSearchParams(window.location.search).get('quality')).toBe('low');
+      expect(readPlanetRenderQuality()).toBe('low');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('syncs cross-tab storage events to subscribers and dataset', () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribePlanetRenderQuality(listener);
+    try {
+      window.dispatchEvent(new StorageEvent('storage', { key: RENDER_QUALITY_STORAGE_KEY, newValue: 'high' }));
+      expect(listener).toHaveBeenCalledWith('high');
+      expect(document.documentElement.dataset.renderQuality).toBe('high');
+    } finally {
+      unsubscribe();
+    }
   });
 
   it('detects SwiftShader / llvmpipe via WebGL renderer info safely', () => {
