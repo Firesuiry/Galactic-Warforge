@@ -38,8 +38,8 @@
   box-shadow:
     inset 0 -1px 0 rgba(56, 226, 208, 0.12),
     0 8px 26px rgba(0, 0, 0, 0.46);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: var(--hud-blur-lg);
+  -webkit-backdrop-filter: var(--hud-blur-lg);
 }
 
 .top-nav__brand {
@@ -405,8 +405,8 @@
   border-radius: var(--radius);
   border: 1px solid var(--border-strong);
   background: var(--popover-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: var(--hud-blur-xl);
+  -webkit-backdrop-filter: var(--hud-blur-xl);
   box-shadow: var(--shadow-popover);
   animation: starmap-card-in var(--dur) var(--ease);
 }
@@ -480,8 +480,8 @@
   border-radius: var(--radius);
   border: 1px solid var(--border-strong);
   background: var(--popover-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: var(--hud-blur-xl);
+  -webkit-backdrop-filter: var(--hud-blur-xl);
   box-shadow: var(--shadow-popover);
   animation: starmap-card-in var(--dur) var(--ease);
 }
@@ -628,8 +628,8 @@
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--popover-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: var(--hud-blur-xl);
+  -webkit-backdrop-filter: var(--hud-blur-xl);
   box-shadow: var(--shadow-popover);
 }
 
@@ -721,8 +721,8 @@
   box-shadow:
     inset 0 -1px 0 rgba(56, 226, 208, 0.10),
     0 8px 24px rgba(0, 0, 0, 0.32);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: var(--hud-blur-lg);
+  -webkit-backdrop-filter: var(--hud-blur-lg);
   pointer-events: auto;
 }
 
@@ -806,8 +806,8 @@
   border: 1px solid var(--border-strong);
   border-left-width: 3px;
   background: var(--glass-hud-strong);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: var(--hud-blur-lg);
+  -webkit-backdrop-filter: var(--hud-blur-lg);
   box-shadow: var(--shadow-hud);
   color: var(--text);
   font-size: 0.76rem;
@@ -877,8 +877,8 @@
   border-radius: var(--radius);
   border: 1px solid var(--border-strong);
   background: var(--popover-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: var(--hud-blur-xl);
+  -webkit-backdrop-filter: var(--hud-blur-xl);
   box-shadow: var(--shadow-popover);
   pointer-events: auto;
   animation: starmap-card-in var(--dur-fast) var(--ease);
@@ -1047,8 +1047,8 @@
   place-items: center;
   padding: 24px;
   background: rgba(4, 7, 13, 0.78);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: var(--hud-blur-backdrop);
+  -webkit-backdrop-filter: var(--hud-blur-backdrop);
 }
 
 .credits-dialog {
@@ -1147,4 +1147,146 @@
   color: var(--text-muted);
   font-size: 0.74rem;
   line-height: 1.4;
+}
+
+/* ============================================================
+ * 顶栏画质切换入口与四档分段选择器（与 TopNav 设置弹窗风格统一）
+ * ============================================================ */
+
+.top-nav__quality {
+  position: relative;
+}
+
+.top-nav__quality-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 31px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(18, 30, 48, 0.74), rgba(9, 16, 28, 0.82));
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(210, 238, 255, 0.08);
+  transition:
+    color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+
+.top-nav__quality-btn:hover,
+.top-nav__quality-btn--open {
+  color: var(--text);
+  border-color: var(--border-glow);
+  background: linear-gradient(180deg, rgba(26, 44, 66, 0.88), rgba(14, 24, 40, 0.90));
+  box-shadow: inset 0 1px 0 var(--specular-top-accent), 0 0 10px rgba(56, 226, 208, 0.16);
+}
+
+.top-nav__quality-value {
+  color: var(--accent);
+  font-family: var(--font-display);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.app-shell:has(.planet-map-shell) .top-nav__quality-btn {
+  height: 29px;
+  padding: 0 8px;
+  font-size: 0.72rem;
+}
+
+.top-nav__quality-pop {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 55;
+  display: grid;
+  gap: 8px;
+  min-width: 248px;
+  padding: 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--popover-bg);
+  backdrop-filter: var(--hud-blur-xl);
+  -webkit-backdrop-filter: var(--hud-blur-xl);
+  box-shadow: var(--shadow-popover);
+  animation: starmap-card-in var(--dur) var(--ease);
+}
+
+.top-nav__quality-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.top-nav__quality-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-2);
+  background: var(--surface-1);
+  color: var(--text-muted);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+
+.top-nav__quality-option:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.top-nav__quality-option--active,
+.top-nav__quality-option[aria-pressed="true"],
+.top-nav__quality-option[aria-checked="true"] {
+  color: var(--accent);
+  border-color: var(--border-glow);
+  background: linear-gradient(180deg, rgba(56, 226, 208, 0.18), rgba(56, 226, 208, 0.08));
+  box-shadow: inset 0 1px 0 var(--specular-top-accent), 0 0 10px rgba(56, 226, 208, 0.14);
+}
+
+.top-nav__quality-option-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: inherit;
+}
+
+.top-nav__quality-option-desc {
+  font-size: 0.68rem;
+  line-height: 1.3;
+  color: var(--text-dim);
+}
+
+.top-nav__quality-option--active .top-nav__quality-option-desc,
+.top-nav__quality-option[aria-pressed="true"] .top-nav__quality-option-desc,
+.top-nav__quality-option[aria-checked="true"] .top-nav__quality-option-desc {
+  color: var(--text-muted);
+}
+
+/* 低配模式：顶栏与模态遮罩关闭毛玻璃后加深基底，保持清晰可读 */
+:root[data-render-quality="low"] .top-nav {
+  background: linear-gradient(180deg, rgba(10, 18, 31, 0.97), rgba(6, 11, 20, 0.96));
+}
+
+:root[data-render-quality="low"] .app-shell:has(.planet-map-shell) .top-nav {
+  background: linear-gradient(180deg, rgba(5, 10, 18, 0.96) 0%, rgba(6, 12, 22, 0.92) 100%);
+}
+
+:root[data-render-quality="low"] .credits-backdrop {
+  background: rgba(4, 7, 13, 0.88);
 }

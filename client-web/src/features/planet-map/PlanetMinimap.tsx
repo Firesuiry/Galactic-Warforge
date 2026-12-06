@@ -1,17 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { FogMapView, PlanetOverviewView, PlanetRuntimeView, PlanetSceneView } from "@shared/types";
+import type {
+  FogMapView,
+  PlanetOverviewView,
+  PlanetRuntimeView,
+  PlanetSceneView,
+  SceneBounds,
+  SurfacePatch,
+} from "@shared/types";
 import { useShallow } from "zustand/react/shallow";
 
 import {
   getBuildingFootprint,
   getFogState,
-  getTerrainTile,
   type PlanetRenderView,
   type TilePoint,
 } from "@/features/planet-map/model";
 import { isDarkFogUnit } from "@/features/planet-map/rts-commands";
-import { INCOMING_WAVE_TTL_MS, usePlanetViewStore } from "@/features/planet-map/store";
+import { INCOMING_WAVE_TTL_MS, usePlanetViewStore, type IncomingWave } from "@/features/planet-map/store";
 import { useSessionSnapshot } from "@/hooks/use-session";
 
 import { MINI_CSS, computeLayout, miniTileAt, type MinimapLayout } from "./minimap-geometry";
@@ -54,39 +60,335 @@ export interface PlanetMinimapProps {
   onOrderBlocked?: (message: string, tile: TilePoint) => void;
 }
 
-const terrainColors: Record<string, string> = {
-  buildable: "#27344d",
-  blocked: "#0f1625",
-  water: "#225b87",
-  lava: "#9a4624",
-  unknown: "#1a2236",
-};
+const TERRAIN_UNKNOWN = 0;
+const TERRAIN_BUILDABLE = 1;
+const TERRAIN_BLOCKED = 2;
+const TERRAIN_WATER = 3;
+const TERRAIN_LAVA = 4;
+
+/** 迷雾位掩码：bit0 = explored，bit1 = visible。 */
+const FOG_EXPLORED_BIT = 1;
+const FOG_VISIBLE_BIT = 2;
 
 /** 迷雾叠加 alpha（与主地图一致：未探索近全黑，已探索未可见半暗）。 */
 const FOG_UNEXPLORED_ALPHA = 0.86;
 const FOG_EXPLORED_ALPHA = 0.42;
 
-function terrainFill(tile: string): string {
-  return terrainColors[tile] ?? terrainColors.unknown;
+/** 与原色板一一对应的 RGB 三元组（按 TERRAIN_* 索引）。 */
+const TERRAIN_RGB: readonly [number, number, number][] = [
+  [26, 34, 54],  // unknown:   #1a2236
+  [39, 52, 77],  // buildable: #27344d
+  [15, 22, 37],  // blocked:   #0f1625
+  [34, 91, 135], // water:     #225b87
+  [154, 70, 36], // lava:      #9a4624
+];
+
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+
+function packRgba32(r: number, g: number, b: number, a: number): number {
+  return IS_LITTLE_ENDIAN
+    ? ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
 }
 
-/** 把 #rrggbb 叠加一层黑色（按 alpha 混合到近黑），用于迷雾压暗地形。 */
-function darken(hex: string, alpha: number): string {
-  let h = hex;
-  if (h.startsWith("#")) {
-    h = h.slice(1);
+/** 预烘焙调色板：code = (terrainIdx << 2) | fogBits（共 5 × 4 = 20 项）。 */
+const PALETTE_RGBA = new Uint8ClampedArray(20 * 4);
+const PALETTE_U32 = new Uint32Array(20);
+for (let t = 0; t < TERRAIN_RGB.length; t += 1) {
+  const [br, bg, bb] = TERRAIN_RGB[t];
+  for (let fogBits = 0; fogBits < 4; fogBits += 1) {
+    const visible = (fogBits & FOG_VISIBLE_BIT) !== 0;
+    const explored = (fogBits & FOG_EXPLORED_BIT) !== 0;
+    const mix = visible ? 1 : 1 - (explored ? FOG_EXPLORED_ALPHA : FOG_UNEXPLORED_ALPHA);
+    const r = Math.round(br * mix);
+    const g = Math.round(bg * mix);
+    const b = Math.round(bb * mix);
+    const code = (t << 2) | fogBits;
+    const off = code * 4;
+    PALETTE_RGBA[off] = r;
+    PALETTE_RGBA[off + 1] = g;
+    PALETTE_RGBA[off + 2] = b;
+    PALETTE_RGBA[off + 3] = 255;
+    PALETTE_U32[code] = packRgba32(r, g, b, 255);
   }
-  if (h.length !== 6) {
-    return h;
+}
+
+const EMPTY_WAVES: IncomingWave[] = [];
+
+function terrainShiftedCode(tile: string | undefined): number {
+  switch (tile) {
+    case "buildable": return TERRAIN_BUILDABLE << 2;
+    case "blocked": return TERRAIN_BLOCKED << 2;
+    case "water": return TERRAIN_WATER << 2;
+    case "lava": return TERRAIN_LAVA << 2;
+    default: return TERRAIN_UNKNOWN << 2;
   }
-  const r = parseInt(h.slice(0, 2), 16);
-  const g = parseInt(h.slice(2, 4), 16);
-  const b = parseInt(h.slice(4, 6), 16);
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
-    return hex;
+}
+
+function boundsKey(bounds: SceneBounds | undefined): string {
+  return bounds ? `${bounds.x},${bounds.y},${bounds.width},${bounds.height}` : "full";
+}
+
+function paintTerrainRect(
+  codes: Uint8Array, gridW: number, gridH: number, mapWidth: number, mapHeight: number,
+  stride: number, bx: number, by: number, bw: number, bh: number,
+  terrain: string[][] | undefined,
+): void {
+  const x0 = Math.max(0, bx);
+  const y0 = Math.max(0, by);
+  const x1 = Math.min(mapWidth, bx + bw);
+  const y1 = Math.min(mapHeight, by + bh);
+  if (x0 >= x1 || y0 >= y1) return;
+  const gx0 = stride === 1 ? x0 : Math.ceil(x0 / stride);
+  const gy0 = stride === 1 ? y0 : Math.ceil(y0 / stride);
+  const gx1 = Math.min(gridW, stride === 1 ? x1 : Math.ceil(x1 / stride));
+  const gy1 = Math.min(gridH, stride === 1 ? y1 : Math.ceil(y1 / stride));
+  for (let gy = gy0; gy < gy1; gy += 1) {
+    const row = terrain?.[gy * stride - by];
+    const rowOff = gy * gridW;
+    if (!row) {
+      codes.fill(0, rowOff + gx0, rowOff + gx1);
+      continue;
+    }
+    if (stride === 1) {
+      for (let gx = gx0; gx < gx1; gx += 1) {
+        codes[rowOff + gx] = terrainShiftedCode(row[gx - bx]);
+      }
+    } else {
+      for (let gx = gx0; gx < gx1; gx += 1) {
+        codes[rowOff + gx] = terrainShiftedCode(row[gx * stride - bx]);
+      }
+    }
   }
-  const mix = 1 - alpha;
-  return `rgb(${Math.round(r * mix)}, ${Math.round(g * mix)}, ${Math.round(b * mix)})`;
+}
+
+function paintFogRect(
+  codes: Uint8Array, gridW: number, gridH: number, mapWidth: number, mapHeight: number,
+  stride: number, bx: number, by: number, bw: number, bh: number,
+  visible: boolean[][] | undefined, explored: boolean[][] | undefined,
+): void {
+  const x0 = Math.max(0, bx);
+  const y0 = Math.max(0, by);
+  const x1 = Math.min(mapWidth, bx + bw);
+  const y1 = Math.min(mapHeight, by + bh);
+  if (x0 >= x1 || y0 >= y1) return;
+  const gx0 = stride === 1 ? x0 : Math.ceil(x0 / stride);
+  const gy0 = stride === 1 ? y0 : Math.ceil(y0 / stride);
+  const gx1 = Math.min(gridW, stride === 1 ? x1 : Math.ceil(x1 / stride));
+  const gy1 = Math.min(gridH, stride === 1 ? y1 : Math.ceil(y1 / stride));
+  for (let gy = gy0; gy < gy1; gy += 1) {
+    const ly = gy * stride - by;
+    const vRow = visible?.[ly];
+    const eRow = explored?.[ly];
+    const rowOff = gy * gridW;
+    if (!vRow && !eRow) {
+      for (let gx = gx0; gx < gx1; gx += 1) codes[rowOff + gx] &= ~3;
+      continue;
+    }
+    if (stride === 1) {
+      for (let gx = gx0; gx < gx1; gx += 1) {
+        const lx = gx - bx;
+        const fogBits = (vRow?.[lx] ? FOG_VISIBLE_BIT : 0) | (eRow?.[lx] ? FOG_EXPLORED_BIT : 0);
+        codes[rowOff + gx] = (codes[rowOff + gx] & ~3) | fogBits;
+      }
+    } else {
+      for (let gx = gx0; gx < gx1; gx += 1) {
+        const lx = gx * stride - bx;
+        const fogBits = (vRow?.[lx] ? FOG_VISIBLE_BIT : 0) | (eRow?.[lx] ? FOG_EXPLORED_BIT : 0);
+        codes[rowOff + gx] = (codes[rowOff + gx] & ~3) | fogBits;
+      }
+    }
+  }
+}
+
+/**
+ * 将地形与迷雾按与 getTerrainTile/getFogState 完全一致的优先级光栅化到紧凑编码缓冲：
+ * 先写主窗口，再逆序覆写 surface_patches（使靠前补片优先生效，避免逐格 patches.find）。
+ */
+function rasterizeTerrainAndFog(
+  codes: Uint8Array,
+  gridW: number,
+  gridH: number,
+  mapWidth: number,
+  mapHeight: number,
+  stride: number,
+  planetBounds: SceneBounds | undefined,
+  planetTerrain: string[][] | undefined,
+  planetPatches: SurfacePatch[] | undefined,
+  fogBounds: SceneBounds | undefined,
+  fogVisible: boolean[][] | undefined,
+  fogExplored: boolean[][] | undefined,
+  fogPatches: SurfacePatch[] | undefined,
+): void {
+  codes.fill(0);
+  if (planetBounds) {
+    paintTerrainRect(
+      codes, gridW, gridH, mapWidth, mapHeight, stride,
+      planetBounds.x, planetBounds.y, planetBounds.width, planetBounds.height,
+      planetTerrain,
+    );
+    if (planetPatches) {
+      for (let i = planetPatches.length - 1; i >= 0; i -= 1) {
+        const p = planetPatches[i];
+        paintTerrainRect(
+          codes, gridW, gridH, mapWidth, mapHeight, stride,
+          p.bounds.x, p.bounds.y, p.bounds.width, p.bounds.height,
+          p.terrain,
+        );
+      }
+    }
+  } else {
+    paintTerrainRect(
+      codes, gridW, gridH, mapWidth, mapHeight, stride,
+      0, 0, mapWidth, mapHeight,
+      planetTerrain,
+    );
+  }
+
+  if (fogBounds) {
+    paintFogRect(
+      codes, gridW, gridH, mapWidth, mapHeight, stride,
+      fogBounds.x, fogBounds.y, fogBounds.width, fogBounds.height,
+      fogVisible, fogExplored,
+    );
+    if (fogPatches) {
+      for (let i = fogPatches.length - 1; i >= 0; i -= 1) {
+        const p = fogPatches[i];
+        paintFogRect(
+          codes, gridW, gridH, mapWidth, mapHeight, stride,
+          p.bounds.x, p.bounds.y, p.bounds.width, p.bounds.height,
+          p.visible, p.explored,
+        );
+      }
+    }
+  } else if (fogVisible || fogExplored) {
+    paintFogRect(
+      codes, gridW, gridH, mapWidth, mapHeight, stride,
+      0, 0, mapWidth, mapHeight,
+      fogVisible, fogExplored,
+    );
+  }
+}
+
+function codesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  const len = a.length;
+  const words = len >>> 2;
+  if (words > 0 && a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0) {
+    const a32 = new Uint32Array(a.buffer, a.byteOffset, words);
+    const b32 = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let i = 0; i < words; i += 1) {
+      if (a32[i] !== b32[i]) return false;
+    }
+  }
+  for (let i = words << 2; i < len; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function writeMinimapPixels(target: Uint8ClampedArray, codes: Uint8Array): void {
+  const count = codes.length;
+  if (target.byteOffset % 4 === 0 && target.byteLength >= count * 4) {
+    const out32 = new Uint32Array(target.buffer, target.byteOffset, count);
+    for (let i = 0; i < count; i += 1) {
+      out32[i] = PALETTE_U32[codes[i]];
+    }
+    return;
+  }
+  for (let i = 0; i < count; i += 1) {
+    const srcOff = codes[i] * 4;
+    const dstOff = i * 4;
+    target[dstOff] = PALETTE_RGBA[srcOff];
+    target[dstOff + 1] = PALETTE_RGBA[srcOff + 1];
+    target[dstOff + 2] = PALETTE_RGBA[srcOff + 2];
+    target[dstOff + 3] = 255;
+  }
+}
+
+function mixHash(h: number, value: number): number {
+  return Math.imul(h ^ (value | 0), 0x01000193) >>> 0;
+}
+
+function hashDensityMatrix(
+  matrix: number[][] | undefined,
+  cellsW: number,
+  cellsH: number,
+  h1: number,
+  h2: number,
+): [number, number] {
+  if (!matrix || matrix.length === 0) {
+    return [mixHash(h1, 0x9e3779b9), mixHash(h2, 0x85ebca6b)];
+  }
+  const rows = Math.min(cellsH, matrix.length);
+  for (let cy = 0; cy < rows; cy += 1) {
+    const row = matrix[cy];
+    if (!row) continue;
+    const cols = Math.min(cellsW, row.length);
+    for (let cx = 0; cx < cols; cx += 1) {
+      const value = row[cx] ?? 0;
+      if (value > 0) {
+        h1 = mixHash(h1, ((cy << 16) ^ (cx << 8) ^ value) >>> 0);
+        h2 = Math.imul(h2 ^ (value + cx * 31 + cy * 131), 0x85ebca6b) >>> 0;
+      }
+    }
+  }
+  return [h1, h2];
+}
+
+function computeOverviewSignature(overview: PlanetOverviewView | undefined): string {
+  if (!overview) return "";
+  const cellsW = overview.cells_width || 0;
+  const cellsH = overview.cells_height || 0;
+  const step = Math.max(overview.step || 1, 1);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  [h1, h2] = hashDensityMatrix(overview.resource_counts, cellsW, cellsH, h1, h2);
+  [h1, h2] = hashDensityMatrix(overview.building_counts, cellsW, cellsH, h1, h2);
+  [h1, h2] = hashDensityMatrix(overview.unit_counts, cellsW, cellsH, h1, h2);
+  return `${cellsW}x${cellsH}@${step}:${h1}:${h2}`;
+}
+
+interface BaseLayerCache {
+  dpr: number;
+  mapWidth: number;
+  mapHeight: number;
+  gridW: number;
+  gridH: number;
+  stride: number;
+  planetTerrainRef: string[][] | undefined;
+  planetBoundsKey: string;
+  planetPatchesRef: SurfacePatch[] | undefined;
+  fogVisibleRef: boolean[][] | undefined;
+  fogExploredRef: boolean[][] | undefined;
+  fogBoundsKey: string;
+  fogPatchesRef: SurfacePatch[] | undefined;
+  codes: Uint8Array;
+  overviewRef: PlanetOverviewView | undefined;
+  overviewSig: string;
+  version: number;
+}
+
+interface ForegroundLayerCache {
+  canvas: HTMLCanvasElement;
+  devSize: number;
+  dpr: number;
+  baseVersion: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  cameraLookAtX: number | null;
+  cameraLookAtY: number | null;
+  cameraFovRadius: number;
+  blinkFlag: boolean;
+  playerId: string;
+  buildingsRef: PlanetRenderView["buildings"];
+  unitsRef: PlanetRenderView["units"];
+  enemyForcesRef: PlanetRuntimeView["enemy_forces"];
+  liveWavesRef: IncomingWave[];
+  h1: number;
+  h2: number;
+  count: number;
 }
 
 /**
@@ -180,6 +482,11 @@ export function PlanetMinimap({
 }: PlanetMinimapProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const terrainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const terrainImageDataRef = useRef<ImageData | null>(null);
+  const scratchCodesRef = useRef<Uint8Array | null>(null);
+  const baseCacheRef = useRef<BaseLayerCache | null>(null);
+  const fgCacheRef = useRef<ForegroundLayerCache | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [hoverTile, setHoverTile] = useState<TilePoint | null>(null);
   const [scrubbing, setScrubbing] = useState(false);
@@ -200,11 +507,13 @@ export function PlanetMinimap({
     })),
   );
 
-  const liveWaves = useMemo(
-    () => incomingWaves.filter((wave) => Date.now() - wave.at < INCOMING_WAVE_TTL_MS),
+  const liveWaves = useMemo(() => {
+    if (incomingWaves.length === 0) {
+      return EMPTY_WAVES;
+    }
+    return incomingWaves.filter((wave) => Date.now() - wave.at < INCOMING_WAVE_TTL_MS);
     // blinkOn 参与依赖：每次闪烁重算过期集合
-    [incomingWaves, blinkOn],
-  );
+  }, [incomingWaves, blinkOn]);
 
   useEffect(() => {
     if (frozen || liveWaves.length === 0) {
@@ -226,16 +535,131 @@ export function PlanetMinimap({
     [mapWidth, mapHeight],
   );
 
-  // 底图（地形 + 迷雾 + overview 密度）缓存：仅在 planet/fog/overview 变化时重建。
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  const devSize = Math.max(1, Math.floor(MINI_CSS * dpr));
+
+  // 拆出真正影响底图的字段，避免 planet/fog 外层对象随 /scene 刷新导致无效重绘。
+  const planetTerrain = planet.terrain;
+  const planetBounds = "bounds" in planet ? planet.bounds : undefined;
+  const planetPatches = "bounds" in planet ? planet.surface_patches : undefined;
+  const fogVisible = fog?.visible;
+  const fogExplored = fog?.explored;
+  const fogBounds = fog && "bounds" in fog ? fog.bounds : undefined;
+  const fogPatches = fog && "bounds" in fog ? fog.surface_patches : undefined;
+
+  const planetBuildings = planet.buildings;
+  const planetUnits = planet.units;
+  const enemyForces = runtime?.enemy_forces;
+  const cameraLookAtX = cameraLookAt ? cameraLookAt.x : null;
+  const cameraLookAtY = cameraLookAt ? cameraLookAt.y : null;
+
+  // 底图（地形 + 迷雾 + overview 密度）缓存：
+  // 1) 通过 ImageData 一次性写入离屏像素缓冲，彻底替代 ~8000 次逐格 fillRect；
+  // 2) 对地形/迷雾实际内容编码与 overview 签名做比对，内容无变化时完全跳过底图重绘。
   useEffect(() => {
     if (mapWidth <= 0 || mapHeight <= 0) {
       return;
     }
+    const { scale, offsetX, offsetY } = layout;
+    const stride = Math.max(1, Math.floor(1 / scale));
+    const gridW = Math.max(1, Math.ceil(mapWidth / stride));
+    const gridH = Math.max(1, Math.ceil(mapHeight / stride));
+    const pixelCount = gridW * gridH;
+
+    const pBoundsKey = boundsKey(planetBounds);
+    const fBoundsKey = boundsKey(fogBounds);
+    const prev = baseCacheRef.current;
+
+    const sameLayoutAndSize = prev !== null
+      && prev.dpr === dpr
+      && prev.mapWidth === mapWidth
+      && prev.mapHeight === mapHeight
+      && prev.gridW === gridW
+      && prev.gridH === gridH
+      && prev.stride === stride;
+
+    const sameTerrainFogRefs = sameLayoutAndSize
+      && prev.planetTerrainRef === planetTerrain
+      && prev.planetBoundsKey === pBoundsKey
+      && prev.planetPatchesRef === planetPatches
+      && prev.fogVisibleRef === fogVisible
+      && prev.fogExploredRef === fogExplored
+      && prev.fogBoundsKey === fBoundsKey
+      && prev.fogPatchesRef === fogPatches;
+
+    const sameOverviewRef = sameLayoutAndSize && prev.overviewRef === overview;
+
+    if (sameTerrainFogRefs && sameOverviewRef) {
+      return;
+    }
+
+    let terrainFogChanged = !sameLayoutAndSize;
+    let activeCodes: Uint8Array;
+    if (sameTerrainFogRefs && prev) {
+      activeCodes = prev.codes;
+    } else {
+      let scratch = scratchCodesRef.current;
+      if (!scratch || scratch.length !== pixelCount) {
+        scratch = new Uint8Array(pixelCount);
+        scratchCodesRef.current = scratch;
+      }
+      rasterizeTerrainAndFog(
+        scratch, gridW, gridH, mapWidth, mapHeight, stride,
+        planetBounds, planetTerrain, planetPatches,
+        fogBounds, fogVisible, fogExplored, fogPatches,
+      );
+      if (sameLayoutAndSize && prev && codesEqual(prev.codes, scratch)) {
+        activeCodes = prev.codes;
+        terrainFogChanged = false;
+      } else {
+        scratchCodesRef.current = prev && prev.codes.length === pixelCount ? prev.codes : null;
+        activeCodes = scratch;
+        terrainFogChanged = true;
+      }
+    }
+
+    const overviewSig = sameOverviewRef && prev
+      ? prev.overviewSig
+      : computeOverviewSignature(overview);
+    const overviewChanged = !sameLayoutAndSize || !prev || overviewSig !== prev.overviewSig;
+
+    if (!terrainFogChanged && !overviewChanged && prev) {
+      prev.planetTerrainRef = planetTerrain;
+      prev.planetBoundsKey = pBoundsKey;
+      prev.planetPatchesRef = planetPatches;
+      prev.fogVisibleRef = fogVisible;
+      prev.fogExploredRef = fogExplored;
+      prev.fogBoundsKey = fBoundsKey;
+      prev.fogPatchesRef = fogPatches;
+      prev.overviewRef = overview;
+      return;
+    }
+
+    const terrainCanvas = terrainCanvasRef.current ?? document.createElement("canvas");
+    terrainCanvasRef.current = terrainCanvas;
+    if (terrainFogChanged || terrainCanvas.width !== gridW || terrainCanvas.height !== gridH) {
+      if (terrainCanvas.width !== gridW) terrainCanvas.width = gridW;
+      if (terrainCanvas.height !== gridH) terrainCanvas.height = gridH;
+      const terrainCtx = terrainCanvas.getContext("2d");
+      if (
+        terrainCtx
+        && typeof terrainCtx.createImageData === "function"
+        && typeof terrainCtx.putImageData === "function"
+      ) {
+        let imageData = terrainImageDataRef.current;
+        if (!imageData || imageData.width !== gridW || imageData.height !== gridH) {
+          imageData = terrainCtx.createImageData(gridW, gridH);
+          terrainImageDataRef.current = imageData;
+        }
+        writeMinimapPixels(imageData.data, activeCodes);
+        terrainCtx.putImageData(imageData, 0, 0);
+      }
+    }
+
     const canvas = baseCanvasRef.current ?? document.createElement("canvas");
     baseCanvasRef.current = canvas;
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.floor(MINI_CSS * dpr));
-    canvas.height = Math.max(1, Math.floor(MINI_CSS * dpr));
+    if (canvas.width !== devSize) canvas.width = devSize;
+    if (canvas.height !== devSize) canvas.height = devSize;
     const context = canvas.getContext("2d");
     if (!context) {
       return;
@@ -246,55 +670,52 @@ export function PlanetMinimap({
     context.fillStyle = "#05080f";
     context.fillRect(0, 0, MINI_CSS, MINI_CSS);
 
-    const { scale, offsetX, offsetY } = layout;
-    const stride = Math.max(1, Math.floor(1 / scale));
-    const block = Math.max(scale * stride, 0.75);
-
-    for (let ty = 0; ty < mapHeight; ty += stride) {
-      for (let tx = 0; tx < mapWidth; tx += stride) {
-        const tile = getTerrainTile(planet, tx, ty);
-        const fogState = getFogState(fog, tx, ty);
-        let fill = terrainFill(tile);
-        if (!fogState.visible) {
-          fill = darken(fill, fogState.explored ? FOG_EXPLORED_ALPHA : FOG_UNEXPLORED_ALPHA);
-        }
-        context.fillStyle = fill;
-        context.fillRect(
-          offsetX + tx * scale,
-          offsetY + ty * scale,
-          block,
-          block,
-        );
-      }
-    }
+    const prevSmoothing = context.imageSmoothingEnabled;
+    context.imageSmoothingEnabled = false;
+    context.drawImage(
+      terrainCanvas,
+      0,
+      0,
+      Math.min(gridW, mapWidth / stride),
+      Math.min(gridH, mapHeight / stride),
+      offsetX,
+      offsetY,
+      layout.drawWidth,
+      layout.drawHeight,
+    );
+    context.imageSmoothingEnabled = prevSmoothing;
 
     if (overview) {
       const cellsW = overview.cells_width || 0;
       const cellsH = overview.cells_height || 0;
       const step = Math.max(overview.step || 1, 1);
       const cellPx = Math.max(scale * step, 1.25);
+      const rectSize = Math.max(cellPx - 0.5, 1);
       const drawDensity = (counts: number[][] | undefined, color: string) => {
-        if (!counts || counts.length === 0) {
-          return;
+        if (!counts || counts.length === 0) return;
+        const rows = Math.min(cellsH, counts.length);
+        let max = 0;
+        for (let cy = 0; cy < rows; cy += 1) {
+          const row = counts[cy];
+          if (!row) continue;
+          const cols = Math.min(cellsW, row.length);
+          for (let cx = 0; cx < cols; cx += 1) {
+            const v = row[cx] ?? 0;
+            if (v > max) max = v;
+          }
         }
-        const max = counts.reduce((best, row) => Math.max(best, ...row), 0);
-        if (max <= 0) {
-          return;
-        }
-        for (let cy = 0; cy < cellsH; cy += 1) {
-          for (let cx = 0; cx < cellsW; cx += 1) {
-            const value = counts[cy]?.[cx] ?? 0;
-            if (value <= 0) {
-              continue;
-            }
+        if (max <= 0) return;
+        context.fillStyle = color;
+        for (let cy = 0; cy < rows; cy += 1) {
+          const row = counts[cy];
+          if (!row) continue;
+          const cols = Math.min(cellsW, row.length);
+          const py = offsetY + cy * cellPx;
+          for (let cx = 0; cx < cols; cx += 1) {
+            const value = row[cx] ?? 0;
+            if (value <= 0) continue;
             context.globalAlpha = 0.25 + (value / max) * 0.55;
-            context.fillStyle = color;
-            context.fillRect(
-              offsetX + cx * cellPx,
-              offsetY + cy * cellPx,
-              Math.max(cellPx - 0.5, 1),
-              Math.max(cellPx - 0.5, 1),
-            );
+            context.fillRect(offsetX + cx * cellPx, py, rectSize, rectSize);
           }
         }
         context.globalAlpha = 1;
@@ -308,27 +729,179 @@ export function PlanetMinimap({
     context.strokeStyle = "rgba(57, 230, 208, 0.35)";
     context.lineWidth = 1;
     context.strokeRect(offsetX + 0.5, offsetY + 0.5, layout.drawWidth - 1, layout.drawHeight - 1);
-  }, [fog, layout, mapHeight, mapWidth, overview, planet]);
+
+    baseCacheRef.current = {
+      dpr,
+      mapWidth,
+      mapHeight,
+      gridW,
+      gridH,
+      stride,
+      planetTerrainRef: planetTerrain,
+      planetBoundsKey: pBoundsKey,
+      planetPatchesRef: planetPatches,
+      fogVisibleRef: fogVisible,
+      fogExploredRef: fogExplored,
+      fogBoundsKey: fBoundsKey,
+      fogPatchesRef: fogPatches,
+      codes: activeCodes,
+      overviewRef: overview,
+      overviewSig,
+      version: (prev?.version ?? 0) + 1,
+    };
+  }, [
+    devSize,
+    dpr,
+    fogBounds,
+    fogExplored,
+    fogPatches,
+    fogVisible,
+    layout,
+    mapHeight,
+    mapWidth,
+    overview,
+    planetBounds,
+    planetPatches,
+    planetTerrain,
+  ]);
 
   // 主层：清屏 → 贴底图 → 敌我标记（C3）→ 来袭波次 → 相机实时准星。
   useEffect(() => {
     const canvas = canvasRef.current;
     const base = baseCanvasRef.current;
-    if (!canvas || !base) {
+    const baseCache = baseCacheRef.current;
+    if (!canvas || !base || !baseCache) {
       return;
     }
+
+    const { scale, offsetX, offsetY } = layout;
+    const fovNorm = cameraFovRadius ?? -1;
+    const blinkFlag = liveWaves.length > 0 ? blinkOn : true;
+    const prevFg = fgCacheRef.current;
+
+    const sameFgScalars = prevFg !== null
+      && prevFg.canvas === canvas
+      && prevFg.devSize === devSize
+      && prevFg.dpr === dpr
+      && prevFg.baseVersion === baseCache.version
+      && prevFg.scale === scale
+      && prevFg.offsetX === offsetX
+      && prevFg.offsetY === offsetY
+      && prevFg.cameraLookAtX === cameraLookAtX
+      && prevFg.cameraLookAtY === cameraLookAtY
+      && prevFg.cameraFovRadius === fovNorm
+      && prevFg.blinkFlag === blinkFlag
+      && prevFg.playerId === session.playerId;
+
+    if (
+      sameFgScalars
+      && prevFg.buildingsRef === planetBuildings
+      && prevFg.unitsRef === planetUnits
+      && prevFg.enemyForcesRef === enemyForces
+      && prevFg.liveWavesRef === liveWaves
+    ) {
+      return;
+    }
+
+    const useCodeLookup = baseCache.stride === 1;
+    const gridW = baseCache.gridW;
+    const gridH = baseCache.gridH;
+    const codes = baseCache.codes;
+    const isExploredAt = (rx: number, ry: number): boolean => {
+      if (useCodeLookup && rx >= 0 && ry >= 0 && rx < gridW && ry < gridH) {
+        return (codes[ry * gridW + rx] & FOG_EXPLORED_BIT) !== 0;
+      }
+      return getFogState(fog, rx, ry).explored;
+    };
+    const isVisibleAt = (rx: number, ry: number): boolean => {
+      if (useCodeLookup && rx >= 0 && ry >= 0 && rx < gridW && ry < gridH) {
+        return (codes[ry * gridW + rx] & FOG_VISIBLE_BIT) !== 0;
+      }
+      return getFogState(fog, rx, ry).visible;
+    };
+
+    // 轻量前景指纹：静止期 /scene 刷新若建筑/单位/敌情/波次坐标与状态无变化则跳过前景重绘。
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    let count = 0;
+
+    if (planetBuildings) {
+      for (const id in planetBuildings) {
+        const building = planetBuildings[id];
+        if (building.owner_id !== session.playerId) continue;
+        const rx = Math.round(building.position.x);
+        const ry = Math.round(building.position.y);
+        if (!isExploredAt(rx, ry)) continue;
+        const fp = getBuildingFootprint(building as never);
+        h1 = mixHash(h1, 1);
+        h1 = mixHash(h1, Math.round(building.position.x * 16));
+        h1 = mixHash(h1, Math.round(building.position.y * 16));
+        h2 = mixHash(h2, (fp.width << 8) | fp.height);
+        count += 1;
+      }
+    }
+    if (planetUnits) {
+      for (const id in planetUnits) {
+        const unit = planetUnits[id];
+        const rx = Math.round(unit.position.x);
+        const ry = Math.round(unit.position.y);
+        if (!isVisibleAt(rx, ry)) continue;
+        const kind = unit.owner_id === session.playerId ? 2 : isDarkFogUnit(unit) ? 3 : 4;
+        h1 = mixHash(h1, kind);
+        h1 = mixHash(h1, Math.round(unit.position.x * 16));
+        h2 = mixHash(h2, Math.round(unit.position.y * 16) ^ (kind << 20));
+        count += 1;
+      }
+    }
+    if (enemyForces) {
+      for (let i = 0; i < enemyForces.length; i += 1) {
+        const force = enemyForces[i];
+        const rx = Math.round(force.position.x);
+        const ry = Math.round(force.position.y);
+        if (!isVisibleAt(rx, ry)) continue;
+        h1 = mixHash(h1, 5);
+        h1 = mixHash(h1, Math.round(force.position.x * 16));
+        h2 = mixHash(h2, Math.round(force.position.y * 16));
+        count += 1;
+      }
+    }
+    for (let i = 0; i < liveWaves.length; i += 1) {
+      const wave = liveWaves[i];
+      h1 = mixHash(h1, 6);
+      h1 = mixHash(h1, Math.round(wave.from.x * 16));
+      h1 = mixHash(h1, Math.round(wave.from.y * 16));
+      if (wave.target) {
+        h2 = mixHash(h2, Math.round(wave.target.x * 16));
+        h2 = mixHash(h2, Math.round(wave.target.y * 16));
+      }
+      count += 1;
+    }
+
+    if (sameFgScalars && prevFg.h1 === h1 && prevFg.h2 === h2 && prevFg.count === count) {
+      prevFg.buildingsRef = planetBuildings;
+      prevFg.unitsRef = planetUnits;
+      prevFg.enemyForcesRef = enemyForces;
+      prevFg.liveWavesRef = liveWaves;
+      return;
+    }
+
     const context = canvas.getContext("2d");
     if (!context) {
       return;
     }
-    const dpr = window.devicePixelRatio || 1;
     context.setTransform(dpr, 0, 0, dpr, 0, 0);
     context.clearRect(0, 0, MINI_CSS, MINI_CSS);
     context.drawImage(base, 0, 0, MINI_CSS, MINI_CSS);
 
-    const { scale, offsetX, offsetY } = layout;
+    let activeFill = "";
+    const setFill = (color: string) => {
+      if (activeFill !== color) {
+        context.fillStyle = color;
+        activeFill = color;
+      }
+    };
     const dot = (x: number, y: number, color: string, size = 2) => {
-      context.fillStyle = color;
+      setFill(color);
       context.fillRect(offsetX + x * scale - size / 2, offsetY + y * scale - size / 2, size, size);
     };
     const buildingRect = (building: { position: { x: number; y: number; z: number } }, color: string, fallbackSize: number) => {
@@ -339,7 +912,7 @@ export function PlanetMinimap({
         dot(building.position.x + footprint.width / 2, building.position.y + footprint.height / 2, color, fallbackSize);
         return;
       }
-      context.fillStyle = color;
+      setFill(color);
       context.fillRect(
         offsetX + building.position.x * scale,
         offsetY + building.position.y * scale,
@@ -348,29 +921,37 @@ export function PlanetMinimap({
       );
     };
 
-    for (const building of Object.values(planet.buildings ?? {})) {
-      if (building.owner_id !== session.playerId) continue;
-      if (!getFogState(fog, Math.round(building.position.x), Math.round(building.position.y)).explored) continue;
-      buildingRect(building, "#5ef7a1", 2.5);
-    }
-    for (const unit of Object.values(planet.units ?? {})) {
-      const pos = { x: Math.round(unit.position.x), y: Math.round(unit.position.y) };
-      if (!getFogState(fog, pos.x, pos.y).visible) continue;
-      if (unit.owner_id === session.playerId) {
-        dot(unit.position.x, unit.position.y, "#5fb0ff");
-      } else if (isDarkFogUnit(unit)) {
-        dot(unit.position.x, unit.position.y, "#ff5252", 2.5);
-      } else {
-        dot(unit.position.x, unit.position.y, "#ffa245");
+    if (planetBuildings) {
+      for (const id in planetBuildings) {
+        const building = planetBuildings[id];
+        if (building.owner_id !== session.playerId) continue;
+        if (!isExploredAt(Math.round(building.position.x), Math.round(building.position.y))) continue;
+        buildingRect(building, "#5ef7a1", 2.5);
       }
     }
-    for (const force of runtime?.enemy_forces ?? []) {
-      const pos = { x: Math.round(force.position.x), y: Math.round(force.position.y) };
-      if (!getFogState(fog, pos.x, pos.y).visible) continue;
-      dot(force.position.x, force.position.y, "#ff1744", 3);
+    if (planetUnits) {
+      for (const id in planetUnits) {
+        const unit = planetUnits[id];
+        if (!isVisibleAt(Math.round(unit.position.x), Math.round(unit.position.y))) continue;
+        if (unit.owner_id === session.playerId) {
+          dot(unit.position.x, unit.position.y, "#5fb0ff");
+        } else if (isDarkFogUnit(unit)) {
+          dot(unit.position.x, unit.position.y, "#ff5252", 2.5);
+        } else {
+          dot(unit.position.x, unit.position.y, "#ffa245");
+        }
+      }
+    }
+    if (enemyForces) {
+      for (let i = 0; i < enemyForces.length; i += 1) {
+        const force = enemyForces[i];
+        if (!isVisibleAt(Math.round(force.position.x), Math.round(force.position.y))) continue;
+        dot(force.position.x, force.position.y, "#ff1744", 3);
+      }
     }
 
-    for (const wave of liveWaves) {
+    for (let i = 0; i < liveWaves.length; i += 1) {
+      const wave = liveWaves[i];
       const fromX = offsetX + (wave.from.x + 0.5) * scale;
       const fromY = offsetY + (wave.from.y + 0.5) * scale;
       if (wave.target) {
@@ -385,7 +966,7 @@ export function PlanetMinimap({
       }
       if (blinkOn) {
         const focus = wave.target ?? wave.from;
-        context.fillStyle = "#ff1744";
+        setFill("#ff1744");
         context.beginPath();
         context.arc(offsetX + (focus.x + 0.5) * scale, offsetY + (focus.y + 0.5) * scale, 3, 0, Math.PI * 2);
         context.fill();
@@ -393,20 +974,54 @@ export function PlanetMinimap({
     }
 
     // 相机实时准星 + 视野投影椭圆
-    if (cameraLookAt) {
-      drawCameraReticle(context, layout, cameraLookAt, cameraFovRadius);
+    if (cameraLookAtX !== null && cameraLookAtY !== null) {
+      drawCameraReticle(context, layout, { x: cameraLookAtX, y: cameraLookAtY }, cameraFovRadius);
     }
+
+    fgCacheRef.current = {
+      canvas,
+      devSize,
+      dpr,
+      baseVersion: baseCache.version,
+      scale,
+      offsetX,
+      offsetY,
+      cameraLookAtX,
+      cameraLookAtY,
+      cameraFovRadius: fovNorm,
+      blinkFlag,
+      playerId: session.playerId,
+      buildingsRef: planetBuildings,
+      unitsRef: planetUnits,
+      enemyForcesRef: enemyForces,
+      liveWavesRef: liveWaves,
+      h1,
+      h2,
+      count,
+    };
   }, [
     blinkOn,
     cameraFovRadius,
-    cameraLookAt,
+    cameraLookAtX,
+    cameraLookAtY,
+    devSize,
+    dpr,
+    enemyForces,
     fog,
+    fogBounds,
+    fogExplored,
+    fogPatches,
+    fogVisible,
     layout,
     liveWaves,
     mapHeight,
     mapWidth,
-    planet,
-    runtime,
+    overview,
+    planetBounds,
+    planetBuildings,
+    planetPatches,
+    planetTerrain,
+    planetUnits,
     session.playerId,
   ]);
 
@@ -551,9 +1166,6 @@ export function PlanetMinimap({
   if (mapWidth <= 0 || mapHeight <= 0) {
     return null;
   }
-
-  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-  const devSize = Math.floor(MINI_CSS * dpr);
 
   return (
     <div

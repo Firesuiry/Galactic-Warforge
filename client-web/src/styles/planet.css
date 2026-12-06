@@ -26,6 +26,11 @@
 
 .planet-map-shell {
   position:relative;
+  /* 覆盖 .panel 继承的全局毛玻璃，彻底消除覆盖 100% 视口的 blur(14px) 合成器回读；
+     用零开销 isolation:isolate 保持原堆叠上下文隔离（见下方 .planet-drawer--open 说明）。 */
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+  isolation:isolate;
   /* overflow:clip 而不是 hidden：hidden 的元素仍是滚动容器（scrollLeft 可被
      scrollIntoView / 焦点 / Playwright 自动滚动改写），抽屉展开时右侧内容比壳宽，
      点击建造栏或抽屉里的元素会把整个地图壳横向滚走 300px（画布 rect.x 0 → -300，
@@ -353,8 +358,8 @@
   border:1px solid var(--border-strong);
   background:var(--popover-bg);
   box-shadow:var(--shadow-popover);
-  -webkit-backdrop-filter:blur(16px);
-  backdrop-filter:blur(16px);
+  -webkit-backdrop-filter:var(--hud-blur-xl);
+  backdrop-filter:var(--hud-blur-xl);
   /* 狂飙模式控件排在面板最前，这里要保证「停止条件 + 开始/取消」一屏内可见
      （52vh 时按钮正好被折在下面，玩家会以为没有开始按钮）。 */
   max-height:min(64vh,560px);
@@ -942,8 +947,8 @@
   border-radius:var(--radius);
   border:1px solid var(--border-strong);
   background:linear-gradient(180deg, rgba(13, 22, 36, 0.84), rgba(6, 11, 20, 0.90));
-  backdrop-filter:blur(14px);
-  -webkit-backdrop-filter:blur(14px);
+  backdrop-filter:var(--hud-blur-lg);
+  -webkit-backdrop-filter:var(--hud-blur-lg);
   box-shadow:var(--shadow-hud);
 }
 
@@ -1046,8 +1051,8 @@
   border:1px solid var(--border);
   border-left:2.5px solid var(--accent);
   background:var(--glass-hud);
-  backdrop-filter:blur(14px);
-  -webkit-backdrop-filter:blur(14px);
+  backdrop-filter:var(--hud-blur-lg);
+  -webkit-backdrop-filter:var(--hud-blur-lg);
   box-shadow:var(--shadow-hud);
   pointer-events:none;
 }
@@ -1186,7 +1191,7 @@
 /*
  * 抽屉展开时的层级（试玩 1012 问题 1：工作台「装入建筑」按钮右半被 .toast__body 拦走）。
  *
- * 只把抽屉自己抬到 z-index:95 是不够的：.planet-map-shell 继承 .panel 的 backdrop-filter，
+ * 只把抽屉自己抬到 z-index:95 是不够的：.planet-map-shell 通过 isolation:isolate，
  * 因而自成一个原子堆叠上下文——壳内任何 z-index 都只在壳内排序，整个壳仍按「无 z-index 的
  * 普通流块」绘制，会被 DOM 靠后的 .toast-stack（z-index 90）盖住。
  * 所以展开时把整个地图壳抬到页面级浮层之上（见下方 .planet-map-shell:has(...) 规则）。
@@ -1197,7 +1202,7 @@
   z-index:95;
 }
 
-/* 地图壳自带的 backdrop-filter 使其成为原子堆叠上下文（见上），抽屉展开时整壳抬升；
+/* 地图壳通过 isolation:isolate 形成原子堆叠上下文（见上），抽屉展开时整壳抬升；
    提示条 .game-reset-banner 已相应抬到 z-index:97，仍在其上。 */
 .planet-map-shell:has(.planet-drawer--open) {
   z-index:95;
@@ -1225,8 +1230,8 @@
   border-right:none;
   border-radius:var(--radius) 0 0 var(--radius);
   background:linear-gradient(180deg, rgba(14, 24, 38, 0.88), rgba(7, 13, 22, 0.92));
-  backdrop-filter:blur(14px);
-  -webkit-backdrop-filter:blur(14px);
+  backdrop-filter:var(--hud-blur-lg);
+  -webkit-backdrop-filter:var(--hud-blur-lg);
   box-shadow:
     inset 1px 0 0 rgba(56, 226, 208, 0.22),
     -6px 4px 20px rgba(0, 0, 0, 0.45);
@@ -1334,8 +1339,8 @@
   border:1px solid var(--border-strong);
   border-left:3px solid var(--accent);
   background:var(--glass-hud-strong);
-  backdrop-filter:blur(14px);
-  -webkit-backdrop-filter:blur(14px);
+  backdrop-filter:var(--hud-blur-lg);
+  -webkit-backdrop-filter:var(--hud-blur-lg);
   box-shadow:var(--shadow-hud);
   animation:starmap-card-in var(--dur) var(--ease);
 }
@@ -1395,8 +1400,8 @@
   border-radius:var(--radius);
   border:1px solid var(--border-strong);
   background:var(--glass-hud-strong);
-  backdrop-filter:blur(16px);
-  -webkit-backdrop-filter:blur(16px);
+  backdrop-filter:var(--hud-blur-xl);
+  -webkit-backdrop-filter:var(--hud-blur-xl);
   box-shadow:var(--shadow-hud);
 }
 
@@ -1423,8 +1428,8 @@
   border-radius:var(--radius);
   border:1px solid var(--border-strong);
   background:var(--glass-hud-strong);
-  backdrop-filter:blur(16px);
-  -webkit-backdrop-filter:blur(16px);
+  backdrop-filter:var(--hud-blur-xl);
+  -webkit-backdrop-filter:var(--hud-blur-xl);
   box-shadow:var(--shadow-hud);
   overflow-x:auto;
   scrollbar-width:none;
@@ -1831,7 +1836,7 @@
 .planet-three__nav-stack { position:absolute; left:0; bottom:calc(100% + 8px); display:flex; flex-direction:column; align-items:flex-start; gap:6px; }
 /* §3.2 复核：3D 左下只留**一列**图标（全球视角 / 聚焦基地 / 放大 / 缩小 / 图层与视角 /
    选中对象 / 视角设置）。图层勾选与视角设置分别走各自的弹出层，不再另起一列。 */
-.planet-three__nav-rail { display:flex; flex-direction:column; gap:6px; padding:6px; border-radius:10px; border:1px solid #76cbd52e; background:#06131ece; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); }
+.planet-three__nav-rail { display:flex; flex-direction:column; gap:6px; padding:6px; border-radius:10px; border:1px solid #76cbd52e; background:#06131ece; backdrop-filter:var(--hud-blur-lg); -webkit-backdrop-filter:var(--hud-blur-lg); }
 .planet-three__nav-btn { display:grid; place-items:center; width:34px; height:34px; padding:0; border-radius:6px; color:#a6c4d1; }
 .planet-three__nav-btn:hover { color:#d8f4f2; }
 .planet-three__nav-settings { position:relative; }
@@ -1854,12 +1859,12 @@
 .planet-three__error { position:absolute; top:40%; left:20%; right:20%; padding:24px; border:1px solid #ffb454; background:#111e2a; }
 /* 迷雾格点击提示：不移动镜头，只在顶部给一行说明（避免把镜头推进未探索区导致画面空白） */
 /* 迷雾提示放在画面中上部的空旷带（不贴顶：顶部被行星信息卡与视图切换占着，试玩 1011 截图 21 被挡一半）。 */
-.planet-three__fog-notice { position:absolute; top:24%; left:50%; transform:translateX(-50%); z-index:6; max-width:min(520px, 80%); padding:6px 14px; border:1px solid var(--border-strong); border-radius:var(--radius-sm); background:var(--glass-hud-strong); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); box-shadow:var(--shadow-hud); color:var(--text-muted); font-size:12px; text-align:center; pointer-events:none; }
+.planet-three__fog-notice { position:absolute; top:24%; left:50%; transform:translateX(-50%); z-index:6; max-width:min(520px, 80%); padding:6px 14px; border:1px solid var(--border-strong); border-radius:var(--radius-sm); background:var(--glass-hud-strong); backdrop-filter:var(--hud-blur-md); -webkit-backdrop-filter:var(--hud-blur-md); box-shadow:var(--shadow-hud); color:var(--text-muted); font-size:12px; text-align:center; pointer-events:none; }
 /* 点选落空提示（试玩 1016 B4）：视口外目标格已移动镜头 / 点击处不在星球表面。
    与迷雾提示同一视觉语言，但用琥珀描边强调「这次点击没按你以为的方式生效」。 */
-.planet-three__pick-notice { position:absolute; top:18%; left:50%; transform:translateX(-50%); z-index:7; max-width:min(520px, 80%); padding:6px 14px; border:1px solid rgba(242,184,87,.52); border-radius:var(--radius-sm); background:rgba(28,20,8,.88); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); box-shadow:var(--shadow-hud); color:#ffe6b0; font-size:12px; text-align:center; pointer-events:none; }
+.planet-three__pick-notice { position:absolute; top:18%; left:50%; transform:translateX(-50%); z-index:7; max-width:min(520px, 80%); padding:6px 14px; border:1px solid rgba(242,184,87,.52); border-radius:var(--radius-sm); background:rgba(28,20,8,.88); backdrop-filter:var(--hud-blur-md); -webkit-backdrop-filter:var(--hud-blur-md); box-shadow:var(--shadow-hud); color:#ffe6b0; font-size:12px; text-align:center; pointer-events:none; }
 /* 镜头中心在未探索区：低调的测绘提示 + 回家出口，与迷雾提示同一视觉语言。 */
-.planet-three__uncharted { position:absolute; top:31%; left:50%; transform:translateX(-50%); z-index:6; display:flex; align-items:center; gap:10px; padding:6px 8px 6px 14px; border:1px solid var(--border-strong); border-radius:var(--radius); background:var(--glass-hud-strong); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:var(--shadow-hud); color:var(--text-muted); font-size:12px; white-space:nowrap; }
+.planet-three__uncharted { position:absolute; top:31%; left:50%; transform:translateX(-50%); z-index:6; display:flex; align-items:center; gap:10px; padding:6px 8px 6px 14px; border:1px solid var(--border-strong); border-radius:var(--radius); background:var(--glass-hud-strong); backdrop-filter:var(--hud-blur-lg); -webkit-backdrop-filter:var(--hud-blur-lg); box-shadow:var(--shadow-hud); color:var(--text-muted); font-size:12px; white-space:nowrap; }
 .planet-three__uncharted-title { color:#d8eef0; font-weight:600; letter-spacing:.06em; }
 .planet-three__uncharted-text { color:#8fb0bd; }
 .planet-three__uncharted-text::before { content:"·"; margin-right:10px; color:#5d8590; }
@@ -2080,7 +2085,7 @@
 .planet-legion-panel {
   width: 244px; max-height: 40vh; overflow: auto; pointer-events: auto;
   padding: 9px 10px; border-radius: var(--radius);
-  background: var(--glass-hud-strong); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  background: var(--glass-hud-strong); backdrop-filter: var(--hud-blur-lg); -webkit-backdrop-filter: var(--hud-blur-lg);
   border: 1px solid rgba(242, 184, 87, 0.36); border-left: 2.5px solid var(--amber);
   box-shadow: var(--shadow-hud);
   display: flex; flex-direction: column; gap: 6px; font-size: 12px;
@@ -2139,7 +2144,7 @@
 .planet-legion-panel__pick { display: flex; flex-direction: column; align-items: flex-start; background: none; border: 0; color: inherit; cursor: pointer; padding: 0; }
 .planet-legion-panel__orders, .planet-legion-panel__form { display: flex; flex-wrap: wrap; gap: 4px; }
 .planet-legion-panel [role="alert"] { color: #ff8a8a; }
-.planet-ammo-alert { position: absolute; left: 50%; top: calc(var(--planet-top-inset, 56px) + 40px); transform: translateX(-50%); z-index: 13; padding: 5px 13px; border-radius: var(--radius-sm); border: 1px solid rgba(255, 92, 102, 0.52); border-left: 3px solid var(--danger); background: rgba(68, 14, 20, 0.90); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); box-shadow: var(--shadow-hud); color: #ffd4d8; font-size: 12px; font-variant-numeric: tabular-nums; }
+.planet-ammo-alert { position: absolute; left: 50%; top: calc(var(--planet-top-inset, 56px) + 40px); transform: translateX(-50%); z-index: 13; padding: 5px 13px; border-radius: var(--radius-sm); border: 1px solid rgba(255, 92, 102, 0.52); border-left: 3px solid var(--danger); background: rgba(68, 14, 20, 0.90); backdrop-filter: var(--hud-blur-md); -webkit-backdrop-filter: var(--hud-blur-md); box-shadow: var(--shadow-hud); color: #ffd4d8; font-size: 12px; font-variant-numeric: tabular-nums; }
 
 /* 机甲手搓/采集批量进度：主界面常驻（不展开机甲详情也能看到进度与剩余时间）。 */
 .planet-mecha-job {
@@ -2162,8 +2167,8 @@
   color: var(--text);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: var(--hud-blur-lg);
+  -webkit-backdrop-filter: var(--hud-blur-lg);
   pointer-events: none;
 }
 .planet-mecha-job__title { font-weight: 600; }
@@ -2181,7 +2186,7 @@
 @media (max-width: 760px) {
   body:has(.planet-drawer--open) .planet-left-stack { display: none; }
 }
-.war-guide-panel { width: 244px; pointer-events: auto; padding: 9px 10px; border-radius: var(--radius); background: var(--glass-hud-strong); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid rgba(98, 182, 255, 0.36); border-left: 2.5px solid var(--accent-2); box-shadow: var(--shadow-hud); font-size: 12px; }
+.war-guide-panel { width: 244px; pointer-events: auto; padding: 9px 10px; border-radius: var(--radius); background: var(--glass-hud-strong); backdrop-filter: var(--hud-blur-lg); -webkit-backdrop-filter: var(--hud-blur-lg); border: 1px solid rgba(98, 182, 255, 0.36); border-left: 2.5px solid var(--accent-2); box-shadow: var(--shadow-hud); font-size: 12px; }
 .war-guide-panel header { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 /* 收起态：一行放「新手引导 + 当前步骤 + 进度」，超长步骤名截断而不是折行撑高。 */
 .war-guide-panel header strong { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -2194,7 +2199,7 @@
 /* 悬停造价浮层（试玩 1017 K4-01 后复核）：分类页签行浮在栏上方同一位置，
    浮层默认 bottom:100%+6px 会整个盖住页签（截图里「1 电力」被压住）。
    页签展开时把浮层再抬高一整条页签行高度，落在页签**上方**。 */
-.planet-build-bar__detail { position:absolute; left:0; bottom:calc(100% + 6px); z-index:5; display:flex; flex-direction:column; gap:4px; min-width:190px; max-width:min(270px,calc(100vw - 32px)); padding:9px 11px; border:1px solid var(--border-strong); border-top:2px solid var(--accent); border-radius:var(--radius-sm); background:var(--popover-bg); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); color:var(--text); font-size:.75rem; pointer-events:none; box-shadow:var(--shadow-popover); }
+.planet-build-bar__detail { position:absolute; left:0; bottom:calc(100% + 6px); z-index:5; display:flex; flex-direction:column; gap:4px; min-width:190px; max-width:min(270px,calc(100vw - 32px)); padding:9px 11px; border:1px solid var(--border-strong); border-top:2px solid var(--accent); border-radius:var(--radius-sm); background:var(--popover-bg); backdrop-filter:var(--hud-blur-lg); -webkit-backdrop-filter:var(--hud-blur-lg); color:var(--text); font-size:.75rem; pointer-events:none; box-shadow:var(--shadow-popover); }
 .planet-build-bar--categories-open .planet-build-bar__detail { bottom:calc(100% + var(--planet-build-categories-height) + 12px); }
 .planet-build-bar__detail strong { font-size:.82rem; }
 .planet-build-bar__detail span { display:inline-flex; align-items:center; gap:4px; font-variant-numeric:tabular-nums; }
@@ -2212,8 +2217,8 @@
   border:1px solid rgba(255, 92, 102, 0.56);
   border-left:2.5px solid var(--danger);
   background:rgba(38, 10, 15, 0.92);
-  backdrop-filter:blur(12px);
-  -webkit-backdrop-filter:blur(12px);
+  backdrop-filter:var(--hud-blur-md);
+  -webkit-backdrop-filter:var(--hud-blur-md);
   color:#ffc2c6;
   font-size:.73rem;
   line-height:1.3;
@@ -2377,8 +2382,8 @@
   border:1px solid var(--border-strong);
   border-radius:var(--radius-sm);
   background:var(--glass-hud-strong);
-  backdrop-filter:blur(12px);
-  -webkit-backdrop-filter:blur(12px);
+  backdrop-filter:var(--hud-blur-md);
+  -webkit-backdrop-filter:var(--hud-blur-md);
   box-shadow:var(--shadow-hud);
   color:var(--text-muted);
   font-size:.72rem;
@@ -2904,8 +2909,8 @@ body:has([data-planet-minimap]) {
   place-items: center;
   padding: 20px;
   background: radial-gradient(circle at 50% 42%, rgba(8, 16, 28, 0.72), rgba(2, 5, 11, 0.86));
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: var(--hud-blur-sm);
+  -webkit-backdrop-filter: var(--hud-blur-sm);
 }
 
 .hotkey-modal {
@@ -3073,4 +3078,27 @@ body:has([data-planet-minimap]) {
   background: rgba(6, 11, 20, 0.72);
   font-size: 11px;
   color: var(--text-muted);
+}
+
+/* 低配模式：关闭毛玻璃的硬编码半透明浮层补足高不透明度深色基底，确保文字清晰可读 */
+:root[data-render-quality="low"] .planet-minimap {
+  background:linear-gradient(180deg, rgba(13, 22, 36, 0.95), rgba(6, 11, 20, 0.97));
+}
+:root[data-render-quality="low"] .planet-drawer__handle {
+  background:linear-gradient(180deg, rgba(14, 24, 38, 0.96), rgba(7, 13, 22, 0.98));
+}
+:root[data-render-quality="low"] .planet-three__nav-rail {
+  background:rgba(6, 19, 30, 0.95);
+}
+:root[data-render-quality="low"] .planet-three__pick-notice {
+  background:rgba(28, 20, 8, 0.96);
+}
+:root[data-render-quality="low"] .planet-ammo-alert {
+  background:rgba(68, 14, 20, 0.96);
+}
+:root[data-render-quality="low"] .build-placement-hint {
+  background:rgba(38, 10, 15, 0.96);
+}
+:root[data-render-quality="low"] .hotkey-modal__backdrop {
+  background:radial-gradient(circle at 50% 42%, rgba(8, 16, 28, 0.86), rgba(2, 5, 11, 0.94));
 }

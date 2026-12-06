@@ -306,3 +306,413 @@ describe('PlanetMinimap 右键下令', () => {
     expect(screen.getByText('48, 32')).toBeInTheDocument();
   });
 });
+
+describe('PlanetMinimap 底图 ImageData 渲染与缓存', () => {
+  interface MockCtxRecord {
+    canvas: HTMLCanvasElement;
+    fillRect: ReturnType<typeof vi.fn>;
+    clearRect: ReturnType<typeof vi.fn>;
+    drawImage: ReturnType<typeof vi.fn>;
+    putImageData: ReturnType<typeof vi.fn>;
+    createImageData: ReturnType<typeof vi.fn>;
+    strokeRect: ReturnType<typeof vi.fn>;
+    lastImageData: { width: number; height: number; data: Uint8ClampedArray } | null;
+  }
+
+  function installCanvasTracker() {
+    const records = new Map<HTMLCanvasElement, MockCtxRecord>();
+    const list: MockCtxRecord[] = [];
+    const spy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((function (
+      this: HTMLCanvasElement,
+    ) {
+      let rec = records.get(this);
+      if (!rec) {
+        rec = {
+          canvas: this,
+          fillRect: vi.fn(),
+          clearRect: vi.fn(),
+          drawImage: vi.fn(),
+          putImageData: vi.fn((img: { width: number; height: number; data: Uint8ClampedArray }) => {
+            rec!.lastImageData = img;
+          }),
+          createImageData: vi.fn((w: number, h: number) => ({
+            width: w,
+            height: h,
+            data: new Uint8ClampedArray(w * h * 4),
+          })),
+          strokeRect: vi.fn(),
+          lastImageData: null,
+        };
+        records.set(this, rec);
+        list.push(rec);
+      }
+      return {
+        arc: vi.fn(),
+        beginPath: vi.fn(),
+        clearRect: rec.clearRect,
+        clip: vi.fn(),
+        closePath: vi.fn(),
+        createImageData: rec.createImageData,
+        drawImage: rec.drawImage,
+        ellipse: vi.fn(),
+        fill: vi.fn(),
+        fillRect: rec.fillRect,
+        fillStyle: '',
+        globalAlpha: 1,
+        imageSmoothingEnabled: true,
+        lineTo: vi.fn(),
+        lineWidth: 1,
+        moveTo: vi.fn(),
+        putImageData: rec.putImageData,
+        rect: vi.fn(),
+        restore: vi.fn(),
+        save: vi.fn(),
+        setTransform: vi.fn(),
+        stroke: vi.fn(),
+        strokeRect: rec.strokeRect,
+        strokeStyle: '',
+      } as unknown as CanvasRenderingContext2D;
+    }) as never);
+    return {
+      list,
+      spy,
+      totalPutImageData: () => list.reduce((sum, r) => sum + r.putImageData.mock.calls.length, 0),
+      totalFillRect: () => list.reduce((sum, r) => sum + r.fillRect.mock.calls.length, 0),
+      getTerrainRecord: () => list.find((r) => r.putImageData.mock.calls.length > 0) ?? null,
+      getRecordFor: (canvas: HTMLCanvasElement) => records.get(canvas) ?? null,
+    };
+  }
+
+  function makeScene(opts?: {
+    tick?: number;
+    visibleAt?: Array<[number, number]>;
+    exploredAt?: Array<[number, number]>;
+    terrainOverrides?: Array<[number, number, string]>;
+    patch?: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      terrain: string;
+      visible: boolean;
+      explored: boolean;
+    };
+  }): PlanetRenderView {
+    const w = 96;
+    const h = 64;
+    const terrain = Array.from({ length: h }, () => Array.from({ length: w }, () => 'buildable'));
+    const visible = Array.from({ length: h }, () => Array.from({ length: w }, () => false));
+    const explored = Array.from({ length: h }, () => Array.from({ length: w }, () => false));
+
+    for (const [x, y, kind] of opts?.terrainOverrides ?? []) {
+      terrain[y][x] = kind;
+    }
+    for (const [x, y] of opts?.exploredAt ?? []) {
+      explored[y][x] = true;
+    }
+    for (const [x, y] of opts?.visibleAt ?? []) {
+      visible[y][x] = true;
+      explored[y][x] = true;
+    }
+
+    const patch = opts?.patch;
+    const surface_patches = patch
+      ? [
+          {
+            bounds: {
+              x: patch.x,
+              y: patch.y,
+              width: patch.width,
+              height: patch.height,
+            },
+            terrain: Array.from({ length: patch.height }, () =>
+              Array.from({ length: patch.width }, () => patch.terrain),
+            ),
+            visible: Array.from({ length: patch.height }, () =>
+              Array.from({ length: patch.width }, () => patch.visible),
+            ),
+            explored: Array.from({ length: patch.height }, () =>
+              Array.from({ length: patch.width }, () => patch.explored),
+            ),
+          },
+        ]
+      : undefined;
+
+    return {
+      planet_id: 'planet-1-1',
+      discovered: true,
+      surface: { topology: 'cube_sphere' as const, face_size: 32 },
+      map_width: w,
+      map_height: h,
+      tick: opts?.tick ?? 10,
+      bounds: { x: 0, y: 0, width: w, height: h },
+      terrain,
+      visible,
+      explored,
+      surface_patches,
+      buildings: {},
+      units: {},
+      resources: [],
+    } as unknown as PlanetRenderView;
+  }
+
+  function pixelAt(img: { width: number; data: Uint8ClampedArray }, x: number, y: number) {
+    const off = (y * img.width + x) * 4;
+    return [img.data[off], img.data[off + 1], img.data[off + 2], img.data[off + 3]];
+  }
+
+  beforeEach(() => {
+    resetPlanetViewStore();
+    useSessionStore.getState().setSession({
+      serverUrl: 'http://localhost:5173',
+      playerId: 'p1',
+      playerKey: 'key_player_1',
+    });
+  });
+
+  it('通过 ImageData 一次性写入底图，消除逐格 fillRect 且像素配色与迷雾/补片完全一致', () => {
+    const tracker = installCanvasTracker();
+    const scene = makeScene({
+      terrainOverrides: [
+        [2, 3, 'water'],
+        [4, 5, 'lava'],
+        [6, 7, 'blocked'],
+      ],
+      visibleAt: [
+        [1, 1],
+        [2, 3],
+        [4, 5],
+      ],
+      exploredAt: [[8, 9]],
+      patch: {
+        x: 20,
+        y: 10,
+        width: 4,
+        height: 4,
+        terrain: 'lava',
+        visible: true,
+        explored: true,
+      },
+    });
+
+    render(<PlanetMinimap fog={scene as never} planet={scene} />);
+
+    expect(tracker.totalPutImageData()).toBe(1);
+    // 仅太空底 1 次 fillRect，不再有 96×64=6144 次逐格 fillRect
+    expect(tracker.totalFillRect()).toBe(1);
+
+    const terrainRec = tracker.getTerrainRecord();
+    expect(terrainRec?.lastImageData).not.toBeNull();
+    const img = terrainRec!.lastImageData!;
+    expect(img.width).toBe(96);
+    expect(img.height).toBe(64);
+
+    // 可见 buildable (#27344d) / water (#225b87) / lava (#9a4624)
+    expect(pixelAt(img, 1, 1)).toEqual([39, 52, 77, 255]);
+    expect(pixelAt(img, 2, 3)).toEqual([34, 91, 135, 255]);
+    expect(pixelAt(img, 4, 5)).toEqual([154, 70, 36, 255]);
+    // 已探索但不可见 buildable（压暗 alpha=0.42 → mix=0.58）
+    expect(pixelAt(img, 8, 9)).toEqual([23, 30, 45, 255]);
+    // 未探索 buildable（压暗 alpha=0.86 → mix=0.14）
+    expect(pixelAt(img, 12, 12)).toEqual([5, 7, 11, 255]);
+    // surface_patches 优先覆写区域（20..23, 10..13 为可见 lava）
+    expect(pixelAt(img, 21, 11)).toEqual([154, 70, 36, 255]);
+  });
+
+  it('同一地形与迷雾下传入新 planet/fog 对象引用（含深拷贝数组）完全跳过底图与前景冗余重绘', () => {
+    const tracker = installCanvasTracker();
+    const scene1 = makeScene({ tick: 10, visibleAt: [[10, 10]] });
+    const { rerender } = render(<PlanetMinimap fog={scene1 as never} planet={scene1} />);
+
+    const mainCanvas = screen.getByLabelText('行星缩略地图') as HTMLCanvasElement;
+    const mainRec = tracker.getRecordFor(mainCanvas)!;
+    const initialPut = tracker.totalPutImageData();
+    const initialFill = tracker.totalFillRect();
+    const initialMainDraw = mainRec.drawImage.mock.calls.length;
+
+    expect(initialPut).toBe(1);
+    expect(initialMainDraw).toBe(1);
+
+    // 1) 外层 planet 引用变化（tick 递增），数组引用共享
+    const sceneShallow = { ...scene1, tick: 11 };
+    rerender(<PlanetMinimap fog={sceneShallow as never} planet={sceneShallow} />);
+
+    // 2) 连续 5 次 /scene 刷新：全新对象 + 全新克隆地形/迷雾数组，但内容一致
+    for (let tick = 12; tick <= 16; tick += 1) {
+      const cloned = makeScene({ tick, visibleAt: [[10, 10]] });
+      rerender(<PlanetMinimap fog={cloned as never} planet={cloned} />);
+    }
+
+    expect(tracker.totalPutImageData()).toBe(initialPut);
+    expect(tracker.totalFillRect()).toBe(initialFill);
+    expect(mainRec.drawImage.mock.calls.length).toBe(initialMainDraw);
+  });
+
+  it('迷雾变化（单格探索或可见切换）触发底图重绘并更新像素，overview 仅更新叠加层', () => {
+    const tracker = installCanvasTracker();
+    const baseScene = makeScene({ tick: 10, visibleAt: [[5, 5]] });
+    const { rerender } = render(<PlanetMinimap fog={baseScene as never} planet={baseScene} />);
+    const mainCanvas = screen.getByLabelText('行星缩略地图') as HTMLCanvasElement;
+    const mainRec = tracker.getRecordFor(mainCanvas)!;
+    const terrainRec = tracker.getTerrainRecord()!;
+
+    expect(tracker.totalPutImageData()).toBe(1);
+    expect(pixelAt(terrainRec.lastImageData!, 12, 10)).toEqual([5, 7, 11, 255]);
+
+    // 单格 (12, 10) 从未探索 → 已探索不可见
+    const exploredScene = makeScene({ tick: 11, visibleAt: [[5, 5]], exploredAt: [[12, 10]] });
+    rerender(<PlanetMinimap fog={exploredScene as never} planet={exploredScene} />);
+    expect(tracker.totalPutImageData()).toBe(2);
+    expect(pixelAt(terrainRec.lastImageData!, 12, 10)).toEqual([23, 30, 45, 255]);
+    expect(mainRec.drawImage.mock.calls.length).toBe(2);
+
+    // 单格 (12, 10) 进一步变为可见
+    const visibleScene = makeScene({ tick: 12, visibleAt: [[5, 5], [12, 10]] });
+    rerender(<PlanetMinimap fog={visibleScene as never} planet={visibleScene} />);
+    expect(tracker.totalPutImageData()).toBe(3);
+    expect(pixelAt(terrainRec.lastImageData!, 12, 10)).toEqual([39, 52, 77, 255]);
+
+    // 仅 overview 密度更新：复用离屏地形位图（putImageData 不增加），重绘底图叠加与前景
+    const makeOverview = () => ({
+      planet_id: 'planet-1-1',
+      discovered: true,
+      surface: { topology: 'cube_sphere' as const, face_size: 32 },
+      map_width: 96,
+      map_height: 64,
+      tick: 12,
+      step: 4,
+      cells_width: 4,
+      cells_height: 4,
+      resource_counts: [
+        [2, 0, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+      ],
+      building_counts: [
+        [0, 1, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+      ],
+      unit_counts: [],
+    });
+
+    const fillBeforeOverview = tracker.totalFillRect();
+    rerender(<PlanetMinimap fog={visibleScene as never} overview={makeOverview() as never} planet={visibleScene} />);
+    expect(tracker.totalPutImageData()).toBe(3);
+    expect(tracker.totalFillRect()).toBe(fillBeforeOverview + 3); // 太空底 1 + 资源 1 + 建筑 1
+
+    // 传入新引用的相同 overview 内容：不重复绘制底图或前景
+    const fillAfterOverview = tracker.totalFillRect();
+    const mainDrawAfterOverview = mainRec.drawImage.mock.calls.length;
+    rerender(<PlanetMinimap fog={visibleScene as never} overview={makeOverview() as never} planet={visibleScene} />);
+    expect(tracker.totalFillRect()).toBe(fillAfterOverview);
+    expect(mainRec.drawImage.mock.calls.length).toBe(mainDrawAfterOverview);
+  });
+
+  it('仅相机位置变化时跳过底图重绘且坐标相同时的新对象引用也不重复绘制前景', () => {
+    const tracker = installCanvasTracker();
+    const scene = makeScene({ tick: 10, visibleAt: [[20, 20]] });
+    const { rerender } = render(
+      <PlanetMinimap
+        cameraFovRadius={12}
+        cameraLookAt={{ x: 20, y: 20 }}
+        fog={scene as never}
+        planet={scene}
+      />,
+    );
+    const mainCanvas = screen.getByLabelText('行星缩略地图') as HTMLCanvasElement;
+    const mainRec = tracker.getRecordFor(mainCanvas)!;
+
+    expect(tracker.totalPutImageData()).toBe(1);
+    expect(mainRec.drawImage.mock.calls.length).toBe(1);
+
+    // 同坐标的新对象引用：前景与底图均不重绘
+    rerender(
+      <PlanetMinimap
+        cameraFovRadius={12}
+        cameraLookAt={{ x: 20, y: 20 }}
+        fog={scene as never}
+        planet={scene}
+      />,
+    );
+    expect(tracker.totalPutImageData()).toBe(1);
+    expect(mainRec.drawImage.mock.calls.length).toBe(1);
+
+    // 相机移动：仅前景刷新，底图不重绘
+    rerender(
+      <PlanetMinimap
+        cameraFovRadius={12}
+        cameraLookAt={{ x: 28, y: 24 }}
+        fog={scene as never}
+        planet={scene}
+      />,
+    );
+    expect(tracker.totalPutImageData()).toBe(1);
+    expect(mainRec.drawImage.mock.calls.length).toBe(2);
+  });
+
+  it('大图 stride>1（384×256）正确下采样至离屏 ImageData 且单位移动仅重绘前景', () => {
+    const tracker = installCanvasTracker();
+    const w = 384;
+    const h = 256;
+    const makeLarge = (unitX: number) => {
+      const terrain = Array.from({ length: h }, () => Array.from({ length: w }, () => 'buildable'));
+      const visible = Array.from({ length: h }, () => Array.from({ length: w }, () => false));
+      const explored = Array.from({ length: h }, () => Array.from({ length: w }, () => false));
+      terrain[20][40] = 'water';
+      visible[20][40] = true;
+      explored[20][40] = true;
+      visible[10][unitX] = true;
+      explored[10][unitX] = true;
+      return {
+        planet_id: 'planet-big',
+        discovered: true,
+        surface: { topology: 'cube_sphere' as const, face_size: 64 },
+        map_width: w,
+        map_height: h,
+        tick: 1,
+        terrain,
+        visible,
+        explored,
+        buildings: {},
+        units: {
+          u1: { id: 'u1', owner_id: 'p1', type: 'mecha', position: { x: unitX, y: 10, z: 0 } },
+        },
+        resources: [],
+      } as unknown as PlanetRenderView;
+    };
+
+    const big1 = makeLarge(12);
+    const { rerender } = render(<PlanetMinimap fog={big1 as never} planet={big1} />);
+    const mainCanvas = screen.getByLabelText('行星缩略地图') as HTMLCanvasElement;
+    const mainRec = tracker.getRecordFor(mainCanvas)!;
+    const terrainRec = tracker.getTerrainRecord()!;
+
+    // MINI_CSS=180, scale=180/384=0.46875 -> stride=2 -> grid 192×128
+    expect(tracker.totalPutImageData()).toBe(1);
+    expect(terrainRec.lastImageData!.width).toBe(192);
+    expect(terrainRec.lastImageData!.height).toBe(128);
+    // tile (40, 20) 映射到 grid (20, 10) 为可见 water (#225b87)
+    expect(pixelAt(terrainRec.lastImageData!, 20, 10)).toEqual([34, 91, 135, 255]);
+    expect(mainRec.drawImage.mock.calls.length).toBe(1);
+
+    // 同一位置单位 + 新 planet 引用：跳过底图与前景
+    const big1Clone = makeLarge(12);
+    rerender(<PlanetMinimap fog={big1Clone as never} planet={big1Clone} />);
+    expect(tracker.totalPutImageData()).toBe(1);
+    expect(mainRec.drawImage.mock.calls.length).toBe(1);
+
+    // 单位移动到 (13, 10) 且 (13, 10) 处为奇坐标（不改采样格迷雾但改前景）：底图不重绘、前景重绘
+    const bigMoved = {
+      ...big1Clone,
+      units: {
+        u1: { id: 'u1', owner_id: 'p1', type: 'mecha', position: { x: 40, y: 20, z: 0 } },
+      },
+    } as unknown as PlanetRenderView;
+    rerender(<PlanetMinimap fog={big1Clone as never} planet={bigMoved} />);
+    expect(tracker.totalPutImageData()).toBe(1);
+    expect(mainRec.drawImage.mock.calls.length).toBe(2);
+  });
+});
