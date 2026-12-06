@@ -1,4 +1,4 @@
-import { buildAtlas, disposeAtlas } from '@/features/planet-map/three/terrain/atlas';
+import { buildAtlas, disposeAtlas, SDF_SUPERSAMPLE } from './atlas';
 
 /** 基准：cp-army 规模（local 57×45 / overview 72×48）整张构建 vs 单格变化的增量刷新。 */
 it('bench buildAtlas', () => {
@@ -19,6 +19,6 @@ it('bench buildAtlas', () => {
     elapsed = Math.min(elapsed, performance.now() - t0);
   }
   console.log(`incremental best-of-5 ${elapsed.toFixed(2)} ms`);
-  expect(atlas.sdf.image.width).toBe(width * 8);
+  expect(atlas.sdf.image.width).toBe(width * SDF_SUPERSAMPLE);
   disposeAtlas(atlas);
 });
