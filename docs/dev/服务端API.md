@@ -6,7 +6,7 @@
 
 - Base URL：`http://<host>:<port>`（本地默认端口见 [本地环境与测试](本地环境与测试.md)）
 - 认证：`Authorization: Bearer <player_key>`；除 `/health`、`/metrics` 外全部接口需要认证。默认玩家 `p1 / key_player_1`、`p2 / key_player_2`。
-- 响应：JSON（SSE 除外）。
+- 响应：JSON（SSE 除外）；当请求携带 `Accept-Encoding: gzip` 时自动返回 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`（`/events/stream` SSE 响应不压缩）。
 - 错误格式：
 
 ```json
@@ -533,7 +533,7 @@ cd server && go run ./cmd/server -config config-galaxy.yaml -map-config map-gala
 - 参数：`step`（默认请求 100；服务端取不超过请求值的 face_size 最大约数，保证每格不跨面；N=816 时默认实际为 68）。客户端须使用响应中的实际 `step`。
 - 字段：`step`、`cells_width = 3·(N/step)`、`cells_height = 2·(N/step)`、`terrain`（主导地形）、`visible` / `explored`（任一 tile 满足即 true）、`resource_counts` / `building_counts` / `unit_counts`，以及整星总数。
 
-**`GET /world/planets/{planet_id}/scene`**：局部场景。
+**`GET /world/planets/{planet_id}/scene`**：局部场景（附带弱 `ETag` 与 `Cache-Control: private, no-cache`，支持 `If-None-Match` 条件返回 `304 Not Modified`）。
 - 参数：`x` / `y` / `width` / `height`（图集窗口，默认 160、最大 257，越界自动裁剪）；可选 `near_x` / `near_y` / `radius`（0..128，非零时中心须为有效地格，否则 400）返回跨面补片。
 - 字段：`bounds`、`terrain`、`height`（可选 0..1，未探索为 0 或不下发）、`visible` / `explored`、`buildings`、`units`、`mecha_operators`（机甲单位 ID → 操作者，只含请求玩家自己档案里的非空绑定：3D 场景据此画 operator 名牌）、`resources`、`surface_patches[]{bounds, terrain, height, visible, explored}`（未探索地形为 `unknown`，资源只在已探索格返回；实体合并到主响应并去重），以及整星计数。
 - `buildings` 为 `model.Building` 直出，按类型带子结构：`conveyor`（含 `blocked_ticks`，带上有货却连续没动出去的 tick 数）、`splitter`、`sorter`、`production`（含 `progress_fraction`、`pending_outputs`）、`fractionation`、`spray_coater`、`traffic_monitor`、`distributor`、`unit_queue`、`rally_point`、`mining_item`（采集建筑唯一开采的矿种）、`runtime.functions.collect{resource_kind, coverage_radius}` 等。

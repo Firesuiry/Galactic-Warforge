@@ -1,7 +1,10 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createPlanetInvalidationScheduler } from './realtime-invalidation';
+import {
+  INVALIDATION_DEBOUNCE_MS,
+  createPlanetInvalidationScheduler,
+} from './realtime-invalidation';
 
 describe('planet event refresh scheduling', () => {
   let client: QueryClient;
@@ -26,8 +29,10 @@ describe('planet event refresh scheduling', () => {
     vi.useRealTimers();
   });
 
-  function observe(kind = 'planet-view', planet = scope.planetId, delay = 450) {
-    const key = [kind, scope.serverUrl, scope.playerId, planet];
+  function observe(kind = 'planet-view', planet: string | null = scope.planetId, delay = 450) {
+    const key = planet === null
+      ? [kind, scope.serverUrl, scope.playerId]
+      : [kind, scope.serverUrl, scope.playerId, planet];
     let server = 0;
     let requests = 0;
     let active = 0;
@@ -57,15 +62,28 @@ describe('planet event refresh scheduling', () => {
     };
   }
 
-  it('summary 事件同时失效行星页 summary 与顶栏 shell-summary（审查 #21）', async () => {
-    const planetSummary = observe('summary');
-    const shellSummary = observe('shell-summary');
-    planetSummary.setServer(1);
-    shellSummary.setServer(1);
+  it('summary 统一失效单一 summary key，不再并发重拉 legacy shell-summary', async () => {
+    const summary = observe('summary', null);
+    const legacyShellSummary = observe('shell-summary', null);
+    summary.setServer(1);
+    legacyShellSummary.setServer(1);
     scheduler.schedule({ summary: true });
-    await vi.advanceTimersByTimeAsync(400);
-    expect(planetSummary.requests()).toBe(1);
-    expect(shellSummary.requests()).toBe(1);
+    await vi.advanceTimersByTimeAsync(INVALIDATION_DEBOUNCE_MS - 50);
+    expect(summary.requests()).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(summary.requests()).toBe(1);
+    expect(legacyShellSummary.requests()).toBe(0);
+  });
+
+  it('alerts 事件同时失效行星活动流 alerts-snapshot 与壳层 shell-alerts', async () => {
+    const planetAlerts = observe('alerts-snapshot', scope.planetId, 50);
+    const shellAlerts = observe('shell-alerts', null, 50);
+    planetAlerts.setServer(1);
+    shellAlerts.setServer(1);
+    scheduler.schedule({ alerts: true });
+    await vi.advanceTimersByTimeAsync(INVALIDATION_DEBOUNCE_MS + 100);
+    expect(planetAlerts.requests()).toBe(1);
+    expect(shellAlerts.requests()).toBe(1);
   });
 
   it('commits slow responses during sustained events and eventually includes the final event', async () => {
@@ -87,12 +105,12 @@ describe('planet event refresh scheduling', () => {
     const scene = observe();
     scene.setServer(1);
     scheduler.schedule({ scene: true });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(300);
     scene.setServer(2);
     scheduler.schedule({ scene: true });
-    await vi.advanceTimersByTimeAsync(350);
+    await vi.advanceTimersByTimeAsync(450);
     expect(scene.value()).toBe(1);
-    await vi.advanceTimersByTimeAsync(600);
+    await vi.advanceTimersByTimeAsync(750);
     expect(scene.value()).toBe(2);
     expect(scene.requests()).toBe(2);
     await vi.advanceTimersByTimeAsync(3000);
@@ -110,7 +128,7 @@ describe('planet event refresh scheduling', () => {
     await existing;
     expect(scene.value()).toBe(1);
     expect(scene.requests()).toBe(1);
-    await vi.advanceTimersByTimeAsync(600);
+    await vi.advanceTimersByTimeAsync(800);
     expect(scene.value()).toBe(2);
     expect(scene.requests()).toBe(2);
     await vi.advanceTimersByTimeAsync(3000);
@@ -122,10 +140,10 @@ describe('planet event refresh scheduling', () => {
     const networks = observe('planet-networks', scope.planetId, 50);
     scene.setServer(1);
     scheduler.schedule({ scene: true });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(300);
     networks.setServer(3);
     scheduler.schedule({ networks: true, scene: false });
-    await vi.advanceTimersByTimeAsync(700);
+    await vi.advanceTimersByTimeAsync(800);
     expect(scene.value()).toBe(1);
     expect(networks.value()).toBe(3);
     expect(scene.requests()).toBe(1);
@@ -136,7 +154,7 @@ describe('planet event refresh scheduling', () => {
     const oldScene = observe();
     oldScene.setServer(1);
     scheduler.schedule({ scene: true });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(300);
     oldScene.setServer(2);
     scheduler.schedule({ scene: true });
     scheduler.reset();
@@ -144,9 +162,9 @@ describe('planet event refresh scheduling', () => {
     const newScene = observe();
     newScene.setServer(7);
     scheduler.schedule({ scene: true });
-    await vi.advanceTimersByTimeAsync(350);
+    await vi.advanceTimersByTimeAsync(450);
     expect(onComplete).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(300);
     expect(onComplete).toHaveBeenCalledTimes(1);
     expect(newScene.value()).toBe(7);
     expect(oldScene.value()).toBe(1);
@@ -162,7 +180,7 @@ describe('planet event refresh scheduling', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(scene.requests()).toBe(0);
     scheduler.schedule({ scene: true });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(300);
     scheduler.schedule({ scene: true });
     scheduler.reset();
     await vi.advanceTimersByTimeAsync(3000);

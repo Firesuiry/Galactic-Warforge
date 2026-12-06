@@ -1373,7 +1373,6 @@ export function shouldRefreshSummary(event: GameEventDetail) {
   return [
     "resource_changed",
     "mecha_state_changed",
-    "tick_completed",
     "research_completed",
     "threat_level_changed",
     "command_result",
@@ -1382,7 +1381,6 @@ export function shouldRefreshSummary(event: GameEventDetail) {
 
 export function shouldRefreshStats(event: GameEventDetail) {
   return [
-    "tick_completed",
     "production_alert",
     "research_completed",
     "threat_level_changed",

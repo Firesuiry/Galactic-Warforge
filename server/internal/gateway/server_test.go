@@ -1,10 +1,15 @@
 package gateway_test
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -1333,5 +1338,206 @@ func TestAgentBriefingAuthorized(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for alert_limit=0, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+
+func TestGzipMiddlewareCompressesJSONAndSetsVary(t *testing.T) {
+	// 使用接近真实战场的 144 face_size 校验 /scene 压缩率与解压一致性。
+	cfg := &config.Config{
+		Battlefield: config.BattlefieldConfig{MapSeed: "gzip-test", MaxTickRate: 10},
+		Players: []config.PlayerConfig{
+			{PlayerID: "p1", Key: "key1", Role: "admin"},
+		},
+		Server: config.ServerConfig{Port: 9090},
+	}
+	mapCfg := &mapconfig.Config{
+		Galaxy: mapconfig.GalaxyConfig{SystemCount: 1},
+		System: mapconfig.SystemConfig{PlanetsPerSystem: 1},
+		Planet: mapconfig.PlanetConfig{FaceSize: 144, ResourceDensity: 12},
+	}
+	maps := mapgen.Generate(mapCfg, cfg.Battlefield.MapSeed)
+	q := queue.New()
+	bus := gamecore.NewEventBus()
+	core := gamecore.New(cfg, maps, q, bus, nil)
+	srv := gateway.New(startup.NewStaticRuntime(startup.NewSession(cfg, maps, core, bus, q, startup.OriginNew)))
+	handler := srv.Handler()
+
+	sceneURL := "/world/planets/planet-1-1/scene?x=0&y=0&width=160&height=160&near_x=80&near_y=80&radius=64"
+
+	// 1. 无 Accept-Encoding：明文 JSON 且携带 Vary: Accept-Encoding。
+	plainReq := httptest.NewRequest("GET", sceneURL, nil)
+	plainReq.Header.Set("Authorization", "Bearer key1")
+	plainRec := httptest.NewRecorder()
+	handler.ServeHTTP(plainRec, plainReq)
+	if plainRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 plain scene, got %d: %s", plainRec.Code, plainRec.Body.String())
+	}
+	if ce := plainRec.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected no Content-Encoding without Accept-Encoding, got %q", ce)
+	}
+	if !strings.Contains(strings.Join(plainRec.Header().Values("Vary"), ","), "Accept-Encoding") {
+		t.Fatalf("expected Vary to include Accept-Encoding, got %v", plainRec.Header().Values("Vary"))
+	}
+
+	// 2. Accept-Encoding: gzip：返回压缩响应，解压后与明文完全一致且压缩率显著。
+	gzReq := httptest.NewRequest("GET", sceneURL, nil)
+	gzReq.Header.Set("Authorization", "Bearer key1")
+	gzReq.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	gzRec := httptest.NewRecorder()
+	handler.ServeHTTP(gzRec, gzReq)
+	if gzRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 gzip scene, got %d", gzRec.Code)
+	}
+	if ce := gzRec.Header().Get("Content-Encoding"); ce != "gzip" {
+		t.Fatalf("expected Content-Encoding=gzip, got %q", ce)
+	}
+	if !strings.Contains(strings.Join(gzRec.Header().Values("Vary"), ","), "Accept-Encoding") {
+		t.Fatalf("expected Vary to include Accept-Encoding, got %v", gzRec.Header().Values("Vary"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("failed to open gzip reader: %v", err)
+	}
+	defer gr.Close()
+	decoded, err := io.ReadAll(gr)
+	if err != nil {
+		t.Fatalf("failed to decode gzip body: %v", err)
+	}
+	if !bytes.Equal(decoded, plainRec.Body.Bytes()) {
+		t.Fatalf("decoded gzip payload mismatch: plain=%d decoded=%d", plainRec.Body.Len(), len(decoded))
+	}
+	if gzRec.Body.Len()*5 >= plainRec.Body.Len() {
+		t.Fatalf("expected >80%% gzip compression on /scene, got plain=%dB gzip=%dB", plainRec.Body.Len(), gzRec.Body.Len())
+	}
+	t.Logf("/scene compression: plain=%dB gzip=%dB (ratio=%.1f%%)", plainRec.Body.Len(), gzRec.Body.Len(), float64(gzRec.Body.Len())*100/float64(plainRec.Body.Len()))
+
+	// 3. Accept-Encoding: gzip;q=0 拒绝压缩。
+	rejectReq := httptest.NewRequest("GET", "/state/summary", nil)
+	rejectReq.Header.Set("Authorization", "Bearer key1")
+	rejectReq.Header.Set("Accept-Encoding", "gzip;q=0, identity")
+	rejectRec := httptest.NewRecorder()
+	handler.ServeHTTP(rejectRec, rejectReq)
+	if rejectRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for gzip;q=0, got %d", rejectRec.Code)
+	}
+	if ce := rejectRec.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected no Content-Encoding when gzip;q=0, got %q", ce)
+	}
+}
+
+func TestGzipMiddlewareDoesNotCompressSSEStream(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", ts.URL+"/events/stream?event_types=tick_completed", nil)
+	if err != nil {
+		t.Fatalf("new SSE request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer key1")
+	// 显式携带 Accept-Encoding: gzip，确保中间件绝不对 SSE 启用压缩与缓冲。
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("SSE request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 SSE, got %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream Content-Type, got %q", ct)
+	}
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("SSE stream must NOT be compressed, got Content-Encoding=%q", ce)
+	}
+
+	// 验证首个 event: connected 能立即流式到达而不会被压缩缓冲阻塞。
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("failed to read initial SSE line: %v", err)
+	}
+	if strings.TrimSpace(line) != "event: connected" {
+		t.Fatalf("expected 'event: connected', got %q", line)
+	}
+}
+
+func TestPlanetSceneWeakETagAnd304(t *testing.T) {
+	srv, core := newTestServer(t)
+	handler := srv.Handler()
+	sceneURL := "/world/planets/planet-1-1/scene?x=0&y=0&width=48&height=32"
+
+	// 1. 首次请求返回 200 + 弱 ETag + Cache-Control + Vary。
+	req1 := httptest.NewRequest("GET", sceneURL, nil)
+	req1.Header.Set("Authorization", "Bearer key1")
+	req1.Header.Set("Accept-Encoding", "gzip")
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on initial scene, got %d", rec1.Code)
+	}
+	etag1 := rec1.Header().Get("ETag")
+	if !strings.HasPrefix(etag1, `W/"`) {
+		t.Fatalf(`expected weak ETag W/"...", got %q`, etag1)
+	}
+	if cc := rec1.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("expected Cache-Control private, no-cache, got %q", cc)
+	}
+	varyHeader := strings.Join(rec1.Header().Values("Vary"), ", ")
+	if !strings.Contains(varyHeader, "Authorization") || !strings.Contains(varyHeader, "Accept-Encoding") {
+		t.Fatalf("expected Vary to contain Authorization and Accept-Encoding, got %q", varyHeader)
+	}
+
+	// 2. 相同状态下带 If-None-Match 返回 304 且空 body、无 Content-Encoding。
+	req2 := httptest.NewRequest("GET", sceneURL, nil)
+	req2.Header.Set("Authorization", "Bearer key1")
+	req2.Header.Set("Accept-Encoding", "gzip")
+	req2.Header.Set("If-None-Match", etag1)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on unchanged scene, got %d", rec2.Code)
+	}
+	if rec2.Body.Len() != 0 {
+		t.Fatalf("expected empty body on 304, got %d bytes", rec2.Body.Len())
+	}
+	if ce := rec2.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected no Content-Encoding on 304, got %q", ce)
+	}
+	if rec2.Header().Get("ETag") != etag1 {
+		t.Fatalf("expected 304 to preserve ETag %q, got %q", etag1, rec2.Header().Get("ETag"))
+	}
+
+	// 3. tick 变化后同样 If-None-Match 绝不返回脏 304，返回新 ETag 与新 tick。
+	ws := core.World()
+	ws.Lock()
+	ws.Tick++
+	ws.Unlock()
+
+	req3 := httptest.NewRequest("GET", sceneURL, nil)
+	req3.Header.Set("Authorization", "Bearer key1")
+	req3.Header.Set("If-None-Match", etag1)
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 after tick advance, got %d", rec3.Code)
+	}
+	etag3 := rec3.Header().Get("ETag")
+	if etag3 == "" || etag3 == etag1 {
+		t.Fatalf("expected updated ETag after tick advance, old=%q new=%q", etag1, etag3)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec3.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal scene after tick advance: %v", err)
+	}
+	if tick, _ := payload["tick"].(float64); int64(tick) != 1 {
+		t.Fatalf("expected tick=1 after advance, got %v", payload["tick"])
 	}
 }

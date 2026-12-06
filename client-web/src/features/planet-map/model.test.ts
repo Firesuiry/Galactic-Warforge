@@ -13,6 +13,8 @@ import {
   mergeRecentEvents,
   resolveHomeTile,
   shouldFullRefresh,
+  shouldRefreshStats,
+  shouldRefreshSummary,
   resolveSelectionAtTile,
   resolveSelectionPosition,
   summarizeEvent,
@@ -535,6 +537,34 @@ describe('shouldFullRefresh：快进结束触发全量刷新', () => {
     expect(shouldFullRefresh(event('fast_forward_finished') as never)).toBe(true);
     expect(shouldFullRefresh(event('tick_completed') as never)).toBe(false);
     expect(shouldFullRefresh(event('production_alert') as never)).toBe(false);
+  });
+});
+
+describe('shouldRefreshSummary / shouldRefreshStats：排除 tick_completed 高频风暴', () => {
+  const makeEvent = (eventType: string) => ({
+    event_id: 'evt-1',
+    tick: 100,
+    event_type: eventType,
+    visibility_scope: 'all',
+    payload: {},
+  });
+
+  it('tick_completed 不再直接触发 summary 或 stats 失效', () => {
+    const tickEvt = makeEvent('tick_completed') as never;
+    expect(shouldRefreshSummary(tickEvt)).toBe(false);
+    expect(shouldRefreshStats(tickEvt)).toBe(false);
+  });
+
+  it('真实摘要与统计事件仍立即触发失效', () => {
+    expect(shouldRefreshSummary(makeEvent('resource_changed') as never)).toBe(true);
+    expect(shouldRefreshSummary(makeEvent('mecha_state_changed') as never)).toBe(true);
+    expect(shouldRefreshSummary(makeEvent('research_completed') as never)).toBe(true);
+    expect(shouldRefreshSummary(makeEvent('threat_level_changed') as never)).toBe(true);
+    expect(shouldRefreshSummary(makeEvent('command_result') as never)).toBe(true);
+
+    expect(shouldRefreshStats(makeEvent('production_alert') as never)).toBe(true);
+    expect(shouldRefreshStats(makeEvent('research_completed') as never)).toBe(true);
+    expect(shouldRefreshStats(makeEvent('threat_level_changed') as never)).toBe(true);
   });
 });
 

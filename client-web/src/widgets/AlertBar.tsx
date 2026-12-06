@@ -165,9 +165,9 @@ export function AlertBar() {
   const navigate = useNavigate();
   const location = useLocation();
   const session = useSessionSnapshot();
-  const { alerts } = useShellAlerts();
+  const { alerts } = useShellAlerts({ poll: false });
   // 「30 秒没动」这类时长按服务端实际 tick 速率换算（服务端可调速）。
-  const tickRate = useCurrentGameQuery().data?.max_tick_rate ?? DEFAULT_TICKS_PER_SECOND;
+  const tickRate = useCurrentGameQuery({ poll: false }).data?.max_tick_rate ?? DEFAULT_TICKS_PER_SECOND;
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -178,11 +178,12 @@ export function AlertBar() {
     enabled: Boolean(session.playerId) && hasAlerts,
     staleTime: 5 * 60 * 1000,
   });
+  // 与 TopNav / PlanetPage 统一共享 ['summary', ...] 缓存，不再独立 5s 轮询。
   const summaryQuery = useQuery({
-    queryKey: ['shell-summary', session.serverUrl, session.playerId],
+    queryKey: ['summary', session.serverUrl, session.playerId],
     queryFn: () => client.fetchSummary(),
     enabled: Boolean(session.playerId) && hasAlerts,
-    refetchInterval: 5000,
+    staleTime: 4_000,
   });
 
   // 点开外面关掉下拉（与顶栏设置弹层同一模式）。

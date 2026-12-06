@@ -210,6 +210,7 @@ export function PlanetPage() {
     resetForPlanet,
     sceneWindow,
     selected,
+    sseStatus,
     setLayers,
     setLastEventId,
     setSelected,
@@ -225,6 +226,7 @@ export function PlanetPage() {
       resetForPlanet: state.resetForPlanet,
       sceneWindow: state.sceneWindow,
       selected: state.selected,
+      sseStatus: state.sseStatus,
       setLayers: state.setLayers,
       setLastEventId: state.setLastEventId,
       setSelected: state.setSelected,
@@ -232,6 +234,7 @@ export function PlanetPage() {
       requestFocus: state.requestFocus,
     })),
   );
+  const sseConnected = sseStatus === "connected";
   const resetCommandStore = usePlanetCommandStore((state) => state.resetForPlanet);
   const latestCommandEntry = usePlanetCommandStore((state) =>
     getLatestCommandEntry(state.journal),
@@ -331,12 +334,14 @@ export function PlanetPage() {
       return client.fetchPlanetScene(planetId, buildPlanetSceneRequest(sceneWindow, knownPlanet));
     },
     placeholderData: keepPreviousData,
+    staleTime: 2_000,
     enabled: Boolean(planetId),
   });
 
   const runtimeQuery = useQuery({
     queryKey: ["planet-runtime", session.serverUrl, session.playerId, planetId],
     queryFn: () => client.fetchPlanetRuntime(planetId),
+    staleTime: 2_000,
     enabled: Boolean(planetId),
   });
 
@@ -345,6 +350,7 @@ export function PlanetPage() {
   const systemQuery = useQuery({
     queryKey: ["system", session.serverUrl, session.playerId, systemId],
     queryFn: () => client.fetchSystem(systemId),
+    staleTime: 60_000,
     enabled: Boolean(sceneQuery.data?.system_id),
   });
 
@@ -356,6 +362,7 @@ export function PlanetPage() {
       systemId,
     ],
     queryFn: () => client.fetchSystemRuntime(systemId),
+    staleTime: 4_000,
     enabled: Boolean(sceneQuery.data?.system_id),
   });
 
@@ -367,23 +374,28 @@ export function PlanetPage() {
       planetId,
     ],
     queryFn: () => client.fetchPlanetNetworks(planetId),
+    staleTime: 4_000,
     enabled: Boolean(planetId),
   });
 
   const catalogQuery = useQuery({
     queryKey: ["catalog", session.serverUrl, session.playerId],
     queryFn: () => client.fetchCatalog(),
+    staleTime: 5 * 60 * 1000,
     enabled: Boolean(planetId),
   });
 
   // tick 速率是运行参数（server.tick_rate_override 可覆盖存档设置）：
   // 机甲剩余时间换算必须用 /games/current 的 max_tick_rate，不能用写死的 10。
-  const currentGameQuery = useCurrentGameQuery();
+  const currentGameQuery = useCurrentGameQuery({ poll: false });
   const summaryQuery = useQuery({
     queryKey: ["summary", session.serverUrl, session.playerId],
     queryFn: () => client.fetchSummary(),
     enabled: Boolean(planetId),
-    refetchInterval: 2000,
+    staleTime: 4_000,
+    // SSE 连通时由 usePlanetRealtimeSync 负责事件即时失效 + 心跳兜底，
+    // 顶栏另保底 10s 壳层轮询；仅在 SSE 未连通时启用 5s 降级轮询。
+    refetchInterval: sseConnected ? false : 5_000,
   });
 
   // 机甲批量进度（主界面常驻横幅 + 完成通知）：与 scene/catalog/summary 同源，
@@ -398,6 +410,7 @@ export function PlanetPage() {
   const statsQuery = useQuery({
     queryKey: ["stats", session.serverUrl, session.playerId],
     queryFn: () => client.fetchStats(),
+    staleTime: 4_000,
     enabled: Boolean(planetId),
   });
 
@@ -407,21 +420,22 @@ export function PlanetPage() {
     queryKey: ["war-task-forces", session.serverUrl, session.playerId],
     queryFn: () => client.fetchWarTaskForces(),
     enabled: Boolean(planetId),
-    refetchInterval: 15_000,
-    refetchIntervalInBackground: true,
+    staleTime: 10_000,
+    refetchInterval: 30_000,
   });
 
   const theatersQuery = useQuery({
     queryKey: ["war-theaters", session.serverUrl, session.playerId],
     queryFn: () => client.fetchWarTheaters(),
     enabled: Boolean(planetId),
-    refetchInterval: 15_000,
-    refetchIntervalInBackground: true,
+    staleTime: 10_000,
+    refetchInterval: 30_000,
   });
 
   const warBlueprintsQuery = useQuery({
     queryKey: ["war-blueprints", session.serverUrl, session.playerId],
     queryFn: () => client.fetchWarfareBlueprints(),
+    staleTime: 30_000,
     enabled: Boolean(planetId),
   });
 
@@ -712,7 +726,7 @@ export function PlanetPage() {
    * 回填（服务端快照现在是「仍成立在前、最新在前」，但它只有 20 条，仍成立的
    * 告警多时会被历史条目挤掉），地图红标需要的是与顶栏完全一致的那批。
    */
-  const { alerts: liveAlerts } = useShellAlerts();
+  const { alerts: liveAlerts } = useShellAlerts({ poll: false });
 
   const overviewQuery = useQuery({
     queryKey: [
@@ -726,6 +740,7 @@ export function PlanetPage() {
       client.fetchPlanetOverview(planetId, {
         step: overviewRequestStep ?? 100,
       }),
+    staleTime: 30_000,
     enabled: Boolean(planetId) && overviewRequestStep !== undefined,
   });
 

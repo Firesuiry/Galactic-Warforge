@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"siliconworld/internal/gamecore"
@@ -108,7 +111,180 @@ func (s *Server) Handler() http.Handler {
 	// Rollback control
 	mux.HandleFunc("POST /rollback", s.auth(s.handleRollback))
 
-	return mux
+	return gzipMiddleware(mux)
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		// BestSpeed 在高重复度 JSON（如 /scene 的 terrain/visible/explored 网格）上可压缩 95%+，同时 CPU 开销极低。
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+func isSSERequest(r *http.Request) bool {
+	if r.URL != nil && r.URL.Path == "/events/stream" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		encoding, params, hasParams := strings.Cut(token, ";")
+		if !strings.EqualFold(strings.TrimSpace(encoding), "gzip") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		rejected := false
+		for _, param := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q == 0 {
+					rejected = true
+				}
+			}
+		}
+		if !rejected {
+			return true
+		}
+	}
+	return false
+}
+
+func addVaryHeader(h http.Header, value string) {
+	for _, existing := range h.Values("Vary") {
+		for _, token := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), value) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", value)
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	compress    bool
+}
+
+func (w *gzipResponseWriter) shouldCompress(status int) bool {
+	if (status >= 100 && status < 200) || status == http.StatusNoContent || status == http.StatusNotModified {
+		return false
+	}
+	if w.Header().Get("Content-Encoding") != "" {
+		return false
+	}
+	ct := strings.ToLower(w.Header().Get("Content-Type"))
+	if strings.HasPrefix(ct, "text/event-stream") {
+		return false
+	}
+	return true
+}
+
+func (w *gzipResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if w.shouldCompress(status) {
+		w.compress = true
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Del("Content-Length")
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(p))
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.compress {
+		return w.ResponseWriter.Write(p)
+	}
+	if w.gz == nil {
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(w.ResponseWriter)
+		w.gz = gz
+	}
+	return w.gz.Write(p)
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if w.gz != nil {
+		_ = w.gz.Flush()
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *gzipResponseWriter) Close() {
+	if w.gz != nil {
+		_ = w.gz.Close()
+		w.gz.Reset(io.Discard)
+		gzipWriterPool.Put(w.gz)
+		w.gz = nil
+	}
+}
+
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// SSE 流式连接禁止 gzip 缓冲压缩，直接透传底层 ResponseWriter。
+		if isSSERequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		addVaryHeader(w.Header(), "Accept-Encoding")
+		if r.Method == http.MethodHead || !acceptsGzip(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.Close()
+		next.ServeHTTP(gw, r)
+	})
+}
+
+func stripWeakETagPrefix(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if strings.HasPrefix(tag, "W/") || strings.HasPrefix(tag, "w/") {
+		return strings.TrimSpace(tag[2:])
+	}
+	return tag
+}
+
+func ifNoneMatchMatches(headerVal, currentETag string) bool {
+	headerVal = strings.TrimSpace(headerVal)
+	if headerVal == "" {
+		return false
+	}
+	target := stripWeakETagPrefix(currentETag)
+	for _, candidate := range strings.Split(headerVal, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" {
+			return true
+		}
+		if candidate != "" && stripWeakETagPrefix(candidate) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // auth middleware extracts and validates the Bearer token.
@@ -327,7 +503,26 @@ func (s *Server) handlePlanetScene(w http.ResponseWriter, r *http.Request, playe
 		writeError(w, http.StatusNotFound, "planet not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	payload, err := json.Marshal(view)
+	if err != nil {
+		log.Printf("[Gateway] encode planet scene: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to encode planet scene")
+		return
+	}
+	sum := sha256.Sum256(payload)
+	etag := fmt.Sprintf(`W/"%x"`, sum[:16])
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	addVaryHeader(w.Header(), "Authorization")
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(payload); err != nil {
+		log.Printf("[Gateway] write planet scene: %v", err)
+	}
 }
 
 type planetInspectResponse struct {

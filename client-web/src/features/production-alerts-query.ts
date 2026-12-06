@@ -30,16 +30,25 @@ import { useSessionSnapshot } from '@/hooks/use-session';
  * 服务端 `active_only=true` 下 limit 只作用于仍成立的告警，不再被历史条目挤占。
  */
 export const SHELL_ALERT_LIMIT = 50;
+export const SHELL_ALERT_REFETCH_INTERVAL_MS = 20_000;
+export const SHELL_ALERT_STALE_TIME_MS = 8_000;
 
-export function useShellAlerts() {
+export interface ShellAlertsOptions {
+  /** 是否由当前观察者挂定时兜底轮询；壳层已有 TopNav 轮询时其余消费者传 false 避免多计时器撞车。 */
+  poll?: boolean;
+}
+
+export function useShellAlerts(options: ShellAlertsOptions = {}) {
   const client = useApiClient();
   const session = useSessionSnapshot();
+  const poll = options.poll ?? true;
 
   const query = useQuery({
     queryKey: ['shell-alerts', session.serverUrl, session.playerId],
     queryFn: () => client.fetchAlertSnapshot({ limit: SHELL_ALERT_LIMIT, active_only: true }),
     enabled: Boolean(session.playerId),
-    refetchInterval: 8000,
+    staleTime: SHELL_ALERT_STALE_TIME_MS,
+    refetchInterval: poll ? SHELL_ALERT_REFETCH_INTERVAL_MS : false,
   });
 
   const alerts: AlertEntry[] = (query.data?.alerts ?? []).filter(
