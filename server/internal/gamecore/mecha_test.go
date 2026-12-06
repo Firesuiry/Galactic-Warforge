@@ -101,7 +101,7 @@ func TestPlayerMechaMovementConsumesPathEnergyAndRejectsAtomically(t *testing.T)
 	// 所以走 3 格要跨 4 个回能 tick 才有能量。这里给足 tick 数。
 	for i := 0; i < 80 && unit.HasPath(); i++ {
 		ws.Tick++
-		settleMechas(ws)
+		settleMechas(nil, ws)
 		settleUnitMovement(ws)
 	}
 	if unit.Position != dest {
@@ -141,7 +141,7 @@ func TestPlayerMechaRefuelingUsesRealInventoryAndRetainsFuelRemainder(t *testing
 	}
 	// mechaTestWorld 的 tick 停在 20（20%4==0，正好是回能 tick），
 	// 所以这一 tick 燃料 +10 与被动 +1 同时结算。
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	if unit.Mecha.Energy != 91 || unit.Mecha.FuelEnergy != 890 {
 		t.Fatalf("fuel did not replenish core: %+v", unit.Mecha)
 	}
@@ -212,18 +212,18 @@ func TestPlayerMechaShieldAbsorbsAttackThenRechargesUsingEnergy(t *testing.T) {
 		t.Fatalf("shield failed: %+v %+v", res, unit)
 	}
 	ws.Tick = 29
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	if unit.Mecha.Shield != 15 || unit.Mecha.Energy != 100 {
 		t.Fatal("shield regenerated before delay")
 	}
 	ws.Tick = 30
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	if unit.Mecha.Shield != 17 || unit.Mecha.Energy != 99 {
 		t.Fatal("shield recharge did not use energy")
 	}
 	unit.Mecha.Energy = 0
 	ws.Tick = 31 // 非回能 tick（31%4 != 0），确保这一 tick 完全没有能量来源。
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	if unit.Mecha.Shield != 17 {
 		t.Fatal("shield regenerated without energy")
 	}
@@ -244,7 +244,7 @@ func TestPlayerMechaCompletedResearchChangesLiveCapabilitiesWithoutFreeEnergy(t 
 		var events []*model.GameEvent
 		completeResearch(player, research, def, ws.Tick, &events)
 	}
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	// 研究生效后：能量上限 110、移动范围 42（基础 36 + mecha_engine 6，细分网格
 	// 后距离类数值 ×3）、护盾上限 20；护盾回复 1 点耗 1 能。
 	// 回能 tick（tick%4==0）额外 +1，两种都合法，这里断言能量落在 [22,24] 且护盾 2。
@@ -320,7 +320,7 @@ func TestPlayerMechaCoreResearchConsumesLabMatricesBeforeIncreasingCapacity(t *t
 		}
 		settleResearch(core.worlds, 1)
 	}
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	// 研究完成的这一 tick 若恰好是回能 tick，则被动回能 +1（上限抬到 110 后为 24）；
 	// 否则保持 23。两种都合法，断言区间即可。
 	if player.Tech.CompletedTechs["mecha_core"] != 1 || lab.Storage.OutputQuantity(model.ItemElectromagneticMatrix) != 0 || unit.Mecha.MaxEnergy != 110 || (unit.Mecha.Energy != 23 && unit.Mecha.Energy != 24) {
@@ -383,7 +383,7 @@ func TestPlayerMechaTechSyncEmitsDerivedCapabilityChange(t *testing.T) {
 	player := ws.Players["p1"]
 	player.Tech = model.NewPlayerTechState("p1")
 	player.Tech.CompletedTechs["mecha_core"] = 1
-	events := settleMechas(ws)
+	events := settleMechas(nil, ws)
 	if unit.Mecha.MaxEnergy != 110 || len(events) != 1 || events[0].EventType != model.EvtMechaStateChanged {
 		t.Fatalf("expected capability sync event, unit=%+v events=%v", unit.Mecha, events)
 	}
@@ -393,7 +393,7 @@ func TestPlayerMechaTechSyncEmitsDerivedCapabilityChange(t *testing.T) {
 	}
 	// 满能量：被动回能不做任何事，重复同步必须仍然零事件。
 	unit.Mecha.Energy = unit.Mecha.MaxEnergy
-	if events := settleMechas(ws); len(events) != 0 {
+	if events := settleMechas(nil, ws); len(events) != 0 {
 		t.Fatalf("idempotent sync emitted duplicate event: %v", events)
 	}
 }

@@ -119,14 +119,18 @@ export function OverviewPage() {
   const session = useSessionSnapshot();
   const timelineRef = useRef<HTMLElement | null>(null);
 
+  // 总览是「当前局势」页：机甲飞行/到达这类状态变化不产生时间线事件，
+  // 只靠 SSE 不会刷新摘要，所以 2s 轮询一次（后台标签页由 react-query 自动降频）。
   const summaryQuery = useQuery({
     queryKey: ['summary', session.serverUrl, session.playerId],
     queryFn: () => client.fetchSummary(),
+    refetchInterval: 2000,
   });
 
   const statsQuery = useQuery({
     queryKey: ['stats', session.serverUrl, session.playerId],
     queryFn: () => client.fetchStats(),
+    refetchInterval: 2000,
   });
 
   const eventQuery = useQuery({

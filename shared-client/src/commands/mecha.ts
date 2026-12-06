@@ -38,14 +38,16 @@ function fmtJobColumn(mecha: MechaView): string {
   return `${job.kind} ${target} ×${job.remaining_batches}${job.paused ? '（paused）' : ''}`;
 }
 
-function fmtMechaTable(mechas: MechaView[], issuerId: string): string {
+function fmtMechaTable(mechas: MechaView[], issuerId: string, tick: number): string {
   // Construction = 施工 active/pending。施工通常 1–2 tick 落成，active 几乎恒 0；
   // pending 才是真正的排队/缺料，`planet_runtime` 的 wait_reason 说明原因。
   const headers = ['ID', 'Planet', 'Operator', 'Alive', 'Slots', 'Construction', 'Job'];
   // 单元格先给纯文本算列宽，着色在补齐之后（见 format.table）。
   const rows = mechas.map((mecha) => [
     mecha.unit_id,
-    mecha.planet_id,
+    mecha.transit
+      ? `${mecha.planet_id} → ${mecha.transit.to_planet_id}（飞行中，剩 ${Math.max(0, mecha.transit.arrive_tick - tick)} tick）`
+      : mecha.planet_id,
     mecha.operator || '(idle)',
     mecha.alive ? 'yes' : `no (respawn tick ${mecha.respawn_at_tick})`,
     `${mecha.inventory_slots_used}/${mecha.inventory_slots_total}`,
@@ -106,9 +108,11 @@ export async function cmdMecha(args: string[], ctx: CommandContext): Promise<str
       const summary = await api.fetchSummary();
       const mechas = sortMechas(summary.players?.[api.getAuth().playerId]?.mechas);
       const mine = selectMyMecha({ mechas }, issuerId);
-      const lines = [mechas.length === 0 ? await emptyMechaHint(api) : fmtMechaTable(mechas, issuerId)];
+      const lines = [mechas.length === 0 ? await emptyMechaHint(api) : fmtMechaTable(mechas, issuerId, summary.tick)];
       lines.push(mine
-        ? `我的机甲（${issuerId}）：${mine.unit_id} @${mine.planet_id}`
+        ? `我的机甲（${issuerId}）：${mine.unit_id} ${mine.transit
+          ? `→ ${mine.transit.to_planet_id}（飞行中，剩 ${Math.max(0, mine.transit.arrive_tick - summary.tick)} tick）`
+          : `@${mine.planet_id}`}`
         : chalk.yellow(`当前发令者 ${issuerId} ${NO_MECHA_HINT}`));
       return lines.join('\n');
     }

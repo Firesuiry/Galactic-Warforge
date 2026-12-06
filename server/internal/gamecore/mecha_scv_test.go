@@ -35,6 +35,32 @@ func scvTileUnitsContains(ws *model.WorldState, unitID string) bool {
 	return false
 }
 
+// advanceMechaFlight 把 tick 推进到机甲落地，返回期间的事件（第 28 轮起
+// dispatch_mecha 是自动飞行，不再瞬移）。
+func advanceMechaFlight(t *testing.T, core *GameCore) []*model.GameEvent {
+	t.Helper()
+	var transit *model.MechaTransit
+	var arriveTick int64
+	for _, ws := range core.Worlds() {
+		for _, player := range ws.Players {
+			for _, record := range player.SortedMechas() {
+				if record.Transit != nil {
+					transit, arriveTick = record.Transit, record.Transit.ArriveTick
+				}
+			}
+		}
+	}
+	if transit == nil {
+		t.Fatal("no mecha in transit")
+	}
+	var events []*model.GameEvent
+	for core.CurrentTick() < arriveTick {
+		_, evts := core.runTick()
+		events = append(events, evts...)
+	}
+	return events
+}
+
 // §1：出生星球有 1 台已绑机甲；另一颗已加载行星没有基站、没有机甲、没有据点，
 // 且 switch_active_planet 被拒（必须先 dispatch_mecha 把机甲投送过去）。
 func TestMechaSCV_NonStarterPlanetEmptyAtBoot(t *testing.T) {
@@ -87,6 +113,7 @@ func TestMechaSCV_NonStarterPlanetEmptyAtBoot(t *testing.T) {
 	if res := issueInternalCommandAs(core, "p1", "p1", scvDispatch("planet-1-1", mechaID)); res.Code != model.CodeOK {
 		t.Fatalf("dispatch to empty planet failed: %s (%s)", res.Code, res.Message)
 	}
+	advanceMechaFlight(t, core)
 	if !playerHasFootholdOnWorld(planetA, "p1") {
 		t.Fatal("a dispatched mecha must count as a foothold")
 	}
@@ -171,21 +198,35 @@ func TestMechaSCV_DispatchMechaMovesUnit(t *testing.T) {
 	if res.Code != model.CodeOK {
 		t.Fatalf("dispatch failed: %s (%s)", res.Code, res.Message)
 	}
-	if want := "机甲 " + mechaID + " 已投送到 planet-1-1"; res.Message != want {
-		t.Fatalf("receipt = %q, want %q", res.Message, want)
+	if !strings.Contains(res.Message, "已起飞前往 planet-1-1") {
+		t.Fatalf("receipt = %q, want 起飞回执", res.Message)
 	}
 
-	// 源世界：Units / TileUnits 里都没有它了。
+	// 起飞后：源世界摘除，目标世界还没有它（自动飞行，不是瞬移）。
 	if planetB.Units[mechaID] != nil {
 		t.Fatal("dispatched unit must be removed from the source world")
 	}
 	if scvTileUnitsContains(planetB, mechaID) {
 		t.Fatal("dispatched unit must be removed from the source TileUnits")
 	}
+	flight := planetB.Players["p1"].MechaByUnitID(mechaID).Transit
+	if flight == nil {
+		t.Fatal("dossier must enter transit on departure")
+	}
+	if flight.ToPlanetID != "planet-1-1" || flight.FromPlanetID != "planet-1-2" {
+		t.Fatalf("transit route wrong: %+v", flight)
+	}
+	if flight.Ticks <= 0 || flight.EnergyCost <= 0 {
+		t.Fatalf("transit must have ticks and energy cost: %+v", flight)
+	}
+	if planetA.Units[mechaID] != nil {
+		t.Fatal("unit must not appear before arrival")
+	}
+	advanceMechaFlight(t, core)
 	// 目标世界：有它，且挂在自己的格子上。
 	moved := planetA.Units[mechaID]
 	if moved == nil {
-		t.Fatal("dispatched unit must appear in the target world")
+		t.Fatal("dispatched unit must appear in the target world after arrival")
 	}
 	if moved.OwnerID != "p1" || moved.Type != model.UnitTypeExecutor {
 		t.Fatalf("dispatched unit identity wrong: %+v", moved)
@@ -195,6 +236,9 @@ func TestMechaSCV_DispatchMechaMovesUnit(t *testing.T) {
 	}
 	if moved.Mecha == nil || moved.Mecha.Job != nil {
 		t.Fatalf("dispatched unit must start idle with a mecha state, got %+v", moved.Mecha)
+	}
+	if want := moved.Mecha.MaxEnergy - flight.EnergyCost; moved.Mecha.Energy < want-1 {
+		t.Fatalf("flight must deduct core energy: got %d, want ~%d (cost %d)", moved.Mecha.Energy, want, flight.EnergyCost)
 	}
 	if moved.HP != moved.MaxHP {
 		t.Fatalf("dispatched unit must be at full HP, got %d/%d", moved.HP, moved.MaxHP)
@@ -213,7 +257,8 @@ func TestMechaSCV_DispatchMechaMovesUnit(t *testing.T) {
 	}
 }
 
-// §2：事件 payload 是 entity_updated + {entity_type, mecha_id, planet_id, from_planet_id}。
+// §2：起飞事件 payload 是 entity_updated + {entity_type, mecha_id, planet_id, from_planet_id}
+// 与飞行信息（flight_ticks / energy_cost / arrive_tick）。
 func TestMechaSCV_DispatchMechaEvent(t *testing.T) {
 	core, _, planetB := newF4DualPlanetCore(t, "off")
 	mechaID := planetB.Players["p1"].MechasByOperator("p1")[0].UnitID
@@ -244,6 +289,15 @@ func TestMechaSCV_DispatchMechaEvent(t *testing.T) {
 	}
 	if found.Payload["entity_type"] != "mecha" || found.Payload["planet_id"] != "planet-1-1" || found.Payload["from_planet_id"] != "planet-1-2" {
 		t.Fatalf("event payload wrong: %+v", found.Payload)
+	}
+	if ticks, ok := found.Payload["flight_ticks"].(int); !ok || ticks <= 0 {
+		t.Fatalf("event must carry flight_ticks, got %+v", found.Payload)
+	}
+	if cost, ok := found.Payload["energy_cost"].(int); !ok || cost <= 0 {
+		t.Fatalf("event must carry energy_cost, got %+v", found.Payload)
+	}
+	if arrive, ok := found.Payload["arrive_tick"].(int64); !ok || arrive <= 0 {
+		t.Fatalf("event must carry arrive_tick, got %+v", found.Payload)
 	}
 }
 

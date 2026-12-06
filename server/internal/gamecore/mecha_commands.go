@@ -227,10 +227,22 @@ func dispatchLandingTile(ws *model.WorldState, playerID string) *model.Position 
 	}
 	center := model.Position{X: ws.MapWidth / 2, Y: ws.MapHeight / 2}
 	pos := findNearestOpenTile(ws, center)
-	if !dispatchTileUsable(ws, pos) {
-		return nil
+	if dispatchTileUsable(ws, pos) {
+		return &pos
 	}
-	return &pos
+	// 中心不可用（PvP：目标星无本方 HQ 且中心是水/被占）时，按粗网格锚点
+	// 全图扫一圈可站格；找不到就下一 tick 再试。锚点间距 64、搜索半径 8
+	// 保证每 tick 成本有界，同时覆盖整张地图而不是卡在单一锚点。
+	step := 64
+	for y := step / 2; y < ws.MapHeight; y += step {
+		for x := step / 2; x < ws.MapWidth; x += step {
+			anchor := model.Position{X: x, Y: y}
+			if cand := findUnitSpawnTile(ws, anchor, false, 8); cand != nil && dispatchTileUsable(ws, *cand) {
+				return cand
+			}
+		}
+	}
+	return nil
 }
 
 // dispatchTileUsable 报告一格是否真的能站一台地面单位。
@@ -248,15 +260,23 @@ func dispatchTileUsable(ws *model.WorldState, pos model.Position) bool {
 }
 
 // adminGrantItemsPayload：管理员兜底发放。player_id 指定受益玩家；
-// items 为 [{item_id, quantity}]；mecha_id 可选（缺省取该玩家本星球上
-// unit ID 最小的机甲档案）。
+// items 为 [{item_id, quantity}]；落点二选一：mecha_id 点名机甲（缺省取该
+// 玩家本星球上 unit ID 最小的机甲档案），或 building_id 点名建筑（写入
+// building.Storage，produce 用料走这里）。
 type adminGrantItemsPayload struct {
-	PlayerID string                  `json:"player_id" payload:"required"`
-	Items    []model.ItemAmount      `json:"items" payload:"required"`
-	MechaID  string                  `json:"mecha_id"`
+	PlayerID   string                  `json:"player_id" payload:"required"`
+	Items      []model.ItemAmount      `json:"items" payload:"required"`
+	MechaID    string                  `json:"mecha_id"`
+	BuildingID string                  `json:"building_id"`
+	// HubID：把 items 视为 blueprint payload（[{blueprint_id, quantity}]）直接注入
+	// 玩家军工部署枢纽的 ready_payloads；PvP 救场/剧本编排用。
+	HubID string `json:"hub_id"`
 }
 
 func (p adminGrantItemsPayload) entityRefs() entityRefs {
+	if p.BuildingID != "" {
+		return entityRefs{buildings: []string{p.BuildingID}}
+	}
 	if p.MechaID != "" {
 		return entityRefs{units: []string{p.MechaID}}
 	}

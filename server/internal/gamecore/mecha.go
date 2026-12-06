@@ -69,8 +69,8 @@ func itemAmountTotal(items []model.ItemAmount) int {
 	return total
 }
 
-func settleMechas(ws *model.WorldState) []*model.GameEvent {
-	events := settleExecutorRespawns(ws)
+func settleMechas(gc *GameCore, ws *model.WorldState) []*model.GameEvent {
+	events := settleExecutorRespawns(gc, ws)
 	// 按 unit ID 排序遍历：mecha_state_changed 事件顺序随 map 迭代漂移会
 	// 影响回放/快照对比的确定性（与 settleMechaCharging 对齐）。
 	ids := make([]string, 0, len(ws.Units))

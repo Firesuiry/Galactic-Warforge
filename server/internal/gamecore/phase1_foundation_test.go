@@ -20,12 +20,12 @@ func TestPhase1ExecutorRespawnsOnlyAtLivingHQ(t *testing.T) {
 		t.Fatalf("wrong respawn deadline %d", deadline)
 	}
 	ws.Tick = deadline - 1
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	if ws.Units[u.ID] != nil {
 		t.Fatal("respawned too early")
 	}
 	ws.Tick = deadline
-	events := settleMechas(ws)
+	events := settleMechas(nil, ws)
 	revived := ws.Units[u.ID]
 	if revived == nil || revived.HP != revived.MaxHP || ws.SurfaceDistance(hq.Position, revived.Position) > 2 || len(events) == 0 {
 		t.Fatalf("HQ respawn failed: %+v", revived)
@@ -33,7 +33,7 @@ func TestPhase1ExecutorRespawnsOnlyAtLivingHQ(t *testing.T) {
 	killUnit(ws, revived, "enemy", "p2", "unit")
 	delete(ws.Buildings, hq.ID)
 	ws.Tick += model.ExecutorRespawnTicks()
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	if ws.Units[u.ID] != nil {
 		t.Fatal("respawned without surviving HQ")
 	}

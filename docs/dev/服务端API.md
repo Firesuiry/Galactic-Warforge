@@ -154,7 +154,7 @@ cd server && go run ./cmd/server -config config-war.yaml -map-config map-war.yam
 
 ### 结果码
 
-`OK`、`INVALID_TARGET`、`NOT_OWNER`、`NOT_OPERATOR`、`OUT_OF_RANGE`、`INSUFFICIENT_RESOURCE`、`STORAGE_FULL`、`DUPLICATE`、`VALIDATION_FAILED`、`ENTITY_NOT_FOUND`、`POSITION_OCCUPIED`、`INVALID_ELEVATION`、`UNAUTHORIZED`、`EXECUTOR_UNAVAILABLE`、`EXECUTOR_BUSY`、`GAME_FINISHED`。
+`OK`、`INVALID_TARGET`、`NOT_OWNER`、`NOT_OPERATOR`、`OUT_OF_RANGE`、`INSUFFICIENT_RESOURCE`、`INSUFFICIENT_ENERGY`（机甲核心能量不足以支付行星间飞行）、`STORAGE_FULL`、`DUPLICATE`、`VALIDATION_FAILED`、`ENTITY_NOT_FOUND`、`POSITION_OCCUPIED`、`INVALID_ELEVATION`、`UNAUTHORIZED`、`EXECUTOR_UNAVAILABLE`、`EXECUTOR_BUSY`、`GAME_FINISHED`。
 
 `STORAGE_FULL`（`transfer_item` 的 `to_building`）：目标建筑当前**一个都装不下**——主库存满、输入缓冲满（按 `storage.buffer_capacity` 与 `priority` 拆分后的输入份额）、产出预留线、物流站物品缓存满，或**物品槽位已满**（建筑只接受 N 种物品）都归这一类。多数情况是暂时状态（腾出空间或等建筑消耗后可原样重试）；储物仓/补给站这类不消耗物品的建筑槽位满了要手动取出一种物品，不会自行恢复。与参数错误的 `VALIDATION_FAILED` 区分。
 
@@ -217,7 +217,7 @@ cd server && go run ./cmd/server -config config-war.yaml -map-config map-war.yam
 | `demolish` | planet | `entity_id` | — | `demolish` | Demolish building（按建筑所在行星结算） |
 | `demolish_dyson` | system | — | `system_id`, `component_type`, `component_id` | `demolish_dyson` | Demolish a Dyson sphere component |
 | `deploy_squad` | planet | — | `member_ids?`, `name?`, `building_id?`, `blueprint_id?`, `count?`, `planet_id?` | `deploy_squad` | Consume a squad payload from a hub and create a combat squad |
-| `dispatch_mecha` | planet | `planet_id` | — | `dispatch_mecha` | 把发令者的一台机甲瞬移到目标行星（本轮不做飞行时间）；一个发令者绑了多台机甲时必须点名 mecha_id |
+| `dispatch_mecha` | planet | `planet_id` | — | `dispatch_mecha` | 让发令者的一台机甲自动飞往目标行星（有飞行时间与核心能量消耗）；一个发令者绑了多台机甲时必须点名 mecha_id |
 | `dissolve_squad` | planet | — | `squad_id` | `dissolve_squad` | 解散军团，单位保留当前指令 |
 | `fleet_assign` | system | — | `fleet_id`, `formation` | `fleet_assign` | Change a fleet formation |
 | `fleet_attack` | system | — | `fleet_id`, `planet_id`, `target_id` | `fleet_attack` | Order a fleet to attack a target in the same system |
@@ -268,7 +268,12 @@ cd server && go run ./cmd/server -config config-war.yaml -map-config map-war.yam
 - `configure_traffic_monitor`：Full replacement; empty target_belt_id clears binding. Otherwise bind an adjacent owned Mk.I/II/III belt. Reconfiguration clears observations.
 - `craft_item`：由发令者绑定的机甲手搓，原料从它的背包扣。
 - `deploy_squad`：exactly one form: member_ids (group existing units) or building_id + blueprint_id [+ count, default 1] (spawn hub payloads as world units, then group them)
-- `dispatch_mecha`：把发令者的一台机甲瞬移到 target.planet_id 指定的已加载行星（本轮不做飞行时间）。target.planet_id 是目标星球，不是源星球。target.mecha_id 缺省时：发令者只有一台机甲就用它，有多台则必须点名（VALIDATION_FAILED）。落点优先本方基站旁，没有基站用行星中心附近。投送后机甲档案的 planet_id 同步更新，背包随档案走。
+- `dispatch_mecha`：让发令者的一台机甲**自动飞往** target.planet_id 指定的已加载行星（第 28 轮起不再是瞬移）。target.planet_id 是目标星球，不是源星球。target.mecha_id 缺省时：发令者只有一台机甲就用它，有多台则必须点名（VALIDATION_FAILED）。
+  - 飞行距离与星际物流同源：同恒星系按轨道 AU 差 `4 + round(|ΔAU|×6)`，跨恒星系按两星系在银河里的位置差 `20 + round(hypot(Δ)/30)`。
+  - 飞行 tick = `10 + 距离×2`，核心能量消耗 = 距离（距离 4–70 → 20–150 tick、4–70 能量）；起飞时扣能，能量不足报 `INSUFFICIENT_ENERGY`。
+  - 起飞即从源行星摘除单位，档案写入 `transit`（保存 HP/弹药/机甲状态与到达 tick，背包一直随档案）；**飞行期间任何机甲命令都被拒**：`EXECUTOR_UNAVAILABLE`「机甲 X 正在飞往 Y（剩余 N tick），到达前不能发命令」。
+  - 到达 tick 在目标行星落地（本方基站旁 → 行星中心附近），按起飞时保存的 HP/能量/护盾/弹药重建；落点暂时被占满就下 tick 重试。
+  - 飞行档案随存档持久化（读档继续倒计时）；淘汰判定把「飞行中的机甲」算作在场；`summary`/`agent-briefing` 的机甲卡片给 `transit{from_planet_id,to_planet_id,depart_tick,arrive_tick,ticks,distance,energy_cost}`。
 - `form_squad`：entity_ids are 1-300 living owned military units (supply trucks may join); units already in a squad are rejected
 - `mine_resource`：由发令者绑定的机甲执行；未绑定/不在本星球/阵亡返回 EXECUTOR_UNAVAILABLE。
 - `move`：实时移动：命令只下达路径指令，单位每 tick 按移速沿路径推进；entity_ids 支持框选批量。 F4 行星路由：按目标单位所在行星结算；跨行星同 ID 时用 target.planet_id 消歧，缺省优先玩家焦点行星。

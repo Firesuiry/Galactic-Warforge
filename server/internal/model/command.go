@@ -122,6 +122,8 @@ const (
 	CodeNotOwner             ResultCode = "NOT_OWNER"
 	CodeOutOfRange           ResultCode = "OUT_OF_RANGE"
 	CodeInsufficientResource ResultCode = "INSUFFICIENT_RESOURCE"
+	// CodeInsufficientEnergy 机甲核心能量不足以支付行星间飞行（第 28 轮）。
+	CodeInsufficientEnergy ResultCode = "INSUFFICIENT_ENERGY"
 	// CodeStorageFull 装入目标当前一个都收不下：主库存满、输入缓冲满、产出预留线、
 	// 物流站物品缓存满，以及**物品槽位已满**（建筑只接受 N 种物品）都归这一类。
 	// 多数情况是暂时状态（腾出空间/等建筑消耗后可重试），但储物仓这类不消耗物品的

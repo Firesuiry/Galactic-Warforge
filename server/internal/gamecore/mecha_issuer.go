@@ -70,6 +70,20 @@ func issuerMecha(ws *model.WorldState, player *model.PlayerState, issuerID, mech
 
 // mechaContextFor 把一台已确定在本星球的机甲档案解析成可执行的上下文。
 func mechaContextFor(ws *model.WorldState, player *model.PlayerState, record *model.MechaRecord) (mechaContext, *model.CommandResult) {
+	if record.Transit != nil {
+		remaining := record.Transit.ArriveTick
+		if ws != nil {
+			remaining -= ws.Tick
+		}
+		if remaining < 0 {
+			remaining = 0
+		}
+		return mechaContext{}, &model.CommandResult{
+			Status:  model.StatusFailed,
+			Code:    model.CodeExecutorUnavailable,
+			Message: fmt.Sprintf("机甲 %s 正在飞往 %s（剩余 %d tick），到达前不能发命令", record.UnitID, record.Transit.ToPlanetID, remaining),
+		}
+	}
 	unit := ws.Units[record.UnitID]
 	if unit == nil || unit.HP <= 0 || unit.OwnerID != player.PlayerID {
 		if record.RespawnAtTick > 0 {

@@ -243,7 +243,7 @@ func TestSwitchActivePlanetCommandUpdatesSummaryEndpoint(t *testing.T) {
 	if !dispatch.Accepted {
 		t.Fatalf("expected dispatch_mecha request to be accepted, got %+v", dispatch.Results)
 	}
-	waitForCondition(t, 2*time.Second, func() bool {
+	waitForCondition(t, 20*time.Second, func() bool {
 		ws := core.WorldForPlanet("planet-1-1")
 		if ws == nil {
 			return false

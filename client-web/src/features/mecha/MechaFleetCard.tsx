@@ -39,7 +39,11 @@ export function MechaFleetCard({ mechas, playerId, planetNames }: {
                 return (
                   <tr className={mine ? 'command-mechas__row--mine' : undefined} key={mecha.unit_id}>
                     <td className="command-mechas__id">{mecha.unit_id}</td>
-                    <td>{planetNames?.[mecha.planet_id] ?? mecha.planet_id}</td>
+                    <td>
+                      {mecha.transit
+                        ? `→ ${planetNames?.[mecha.transit.to_planet_id] ?? mecha.transit.to_planet_id}`
+                        : (planetNames?.[mecha.planet_id] ?? mecha.planet_id)}
+                    </td>
                     <td>
                       {!mecha.operator
                         ? <span className="command-mechas__idle">空闲</span>

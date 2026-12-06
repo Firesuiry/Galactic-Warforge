@@ -120,9 +120,9 @@ scripts/sw - < commands.txt             # 从 stdin 逐行执行
 - **弹药**：`inspect` 单位可见 `ammo_class`/`ammo`/`ammo_capacity`/`ammo_item`，打空后 `combat_state=no_ammunition` 停火；进入 `supply_station`（半径 30 cell）或 `supply_truck`（半径 15 cell）范围自动补满。防空炮吃 `ammo_missile`、火炮吃 `shell_set`，用 `transfer` 或皮带装填。
 - **研究**：至少 1 个 `running` 研究站（`matrix_lab` 不设配方即研究模式），所需矩阵须已在研究站本地库存，推进时真实消耗。`summary` 的 `tech.current_research.blocked_reason` 为 `waiting_lab`/`waiting_matrix`/`low_power`，`speed_multiplier` 与 `estimated_ticks_remaining` 反映供电降速。
 - **机甲**：背包挂在机甲上，`summary` / `briefing` 显示的是**当前发令者绑定的机甲**（`mechas.find(m => m.operator === issuer_id)`）的背包；未绑定时提示「未绑定机甲：mecha list / mecha assign <id>」。
-  - `mecha list`：本方全部机甲（ID、星球、操作者、存活、背包格数、施工中/排队），当前发令者那台加粗。
+  - `mecha list`：本方全部机甲（ID、星球、操作者、存活、背包格数、施工中/排队），当前发令者那台加粗；飞行中的机甲星球列显示 `from → to（飞行中，剩 N tick）`。
   - `mecha assign <mecha_id> [operator]`：把机甲绑给发令者（operator 缺省 = 自己），`--release` 解绑为空闲。同玩家任何发令者都能改绑本方机甲；**一个发令者可以绑多台机甲**，绑定不会解绑同一 operator 的其它机甲。
-  - `mecha dispatch <planet_id> [mecha_id]`（等价 `dispatch_mecha <planet_id> [mecha_id]`）：把发令者的一台机甲瞬移到目标行星（本轮不做飞行时间）；绑了多台时必须点名 `mecha_id`。
+  - `mecha dispatch <planet_id> [mecha_id]`（等价 `dispatch_mecha <planet_id> [mecha_id]`）：让发令者的一台机甲**自动飞往**目标行星：飞行 tick = `10 + 距离×2`、核心能量消耗 = 距离（同系按 AU 差、跨星系按星系位置差；不足报 `INSUFFICIENT_ENERGY`）。飞行期间机甲从所有行星画面/单位表里消失、任何机甲命令被拒（回执写剩余 tick），到达后在目标行星基站旁（无基站则行星中心附近）落地；`mecha list` 的星球列显示 `from → to（飞行中，剩 N tick）`。绑了多台时必须点名 `mecha_id`。
   - 需要机甲的命令（`build` / `upgrade` / `demolish` / `transfer` / `mine_resource` / `craft_item` / `cancel_mecha_job` / `refuel_mecha` / `configure_mecha_logistics` / 安装物流载具 / 军工排产）一律由发令者绑定的机甲执行，不再带 `<executor_id>`；未绑定、机甲不在本星球或阵亡时返回 `EXECUTOR_UNAVAILABLE`。被别的发令者绑定的机甲不能 `move`/`attack`/`order`（该单位返回 `NOT_OPERATOR`），空闲机甲谁都能动。
   - `mine_resource` 在 6 cell 内采有限固体矿点（`resource_id` 是矿点 ID，不是物品 ID），每 10 tick 1 件；`craft_item` 只限 `handcraft_allowed=true` 且已解锁的配方，quantity 为批数。采矿每件耗 3 核心，手搓每批耗 `max(1, 时长/20)` 核心，缺能暂停。quantity 只接受正十进制安全整数。`refuel_mecha <fuel_item_id> [count]` 只接受 `items[].mecha_fuel_energy > 0` 的燃料，count 缺省 1，烧到核心满为止。靠近运行中的自有无线输电塔（18 cell）或电力感应塔（12 cell）自动充电。
   - 新机甲在战场分析基站制造：`produce <hq_id> executor`（成本：铁块 16、齿轮 8、磁线圈 8、电路板 8，从基站存储扣）。出厂时空闲、空背包，用 `mecha assign` 接管。

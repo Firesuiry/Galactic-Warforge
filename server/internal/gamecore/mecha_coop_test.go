@@ -592,7 +592,7 @@ func TestMechaCoop_08_RespawnKeepsBackpackResetsJob(t *testing.T) {
 	}
 
 	ws.Tick = deadline
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	revived := ws.Units[unit.ID]
 	if revived == nil {
 		t.Fatal("mecha should respawn at living HQ")

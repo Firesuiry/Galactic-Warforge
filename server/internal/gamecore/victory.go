@@ -175,6 +175,18 @@ func resolveEliminationVictory(worlds map[string]*model.WorldState, rule string)
 			}
 		}
 	}
+	// 飞行中的机甲也算在场（第 28 轮）：它不在任何世界的 Units 里，
+	// 但也并没有被摧毁。
+	for _, p := range players {
+		if p == nil {
+			continue
+		}
+		for _, record := range p.Mechas {
+			if record != nil && record.Transit != nil {
+				presence[p.PlayerID] = true
+			}
+		}
+	}
 	// 淘汰：存活但不在场的玩家出局（所有世界的玩家副本同步）。
 	eliminated := false
 	for pid, p := range players {

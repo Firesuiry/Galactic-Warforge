@@ -165,6 +165,8 @@ func TestSwitchActivePlanetAndSaveRestorePreserveMultiPlanetRuntime(t *testing.T
 	if dispatch.Code != model.CodeOK {
 		t.Fatalf("dispatch_mecha to planet-1-1 failed: %s (%s)", dispatch.Code, dispatch.Message)
 	}
+	// 自动飞行：等机甲真正落地之后才有据点。
+	advanceMechaFlight(t, core)
 	res := issueInternalCommand(core, "p1", model.Command{
 		Type: model.CommandType("switch_active_planet"),
 		Payload: map[string]any{

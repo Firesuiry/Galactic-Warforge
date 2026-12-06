@@ -60,6 +60,20 @@ type MechaView struct {
 	ConstructionPending int                 `json:"construction_pending"`
 	// Job 是机甲当前的异步作业（手搓/采矿）；没有作业时省略。
 	Job *MechaJobView `json:"job,omitempty"`
+	// Transit 非空表示机甲正在行星间飞行；飞行期间 position/alive 不出现，
+	// 到达 tick 由服务端结算落地。
+	Transit *MechaTransitView `json:"transit,omitempty"`
+}
+
+// MechaTransitView 是机甲飞行档案的代理视图。
+type MechaTransitView struct {
+	FromPlanetID string `json:"from_planet_id"`
+	ToPlanetID   string `json:"to_planet_id"`
+	DepartTick   int64  `json:"depart_tick"`
+	ArriveTick   int64  `json:"arrive_tick"`
+	Ticks        int    `json:"ticks"`
+	Distance     int    `json:"distance"`
+	EnergyCost   int    `json:"energy_cost"`
 }
 
 // MechaJobView 是机甲作业的代理视图：只给判断"机甲忙不忙、在做什么、还要多久"
@@ -192,6 +206,20 @@ func mechaViewsFrom(player *model.PlayerState, snapshots map[string]mechaWorldSn
 			ConcurrentTasks:     model.ExecutorConcurrentTasks(),
 			ConstructionActive:  active[record.UnitID],
 			ConstructionPending: pending[record.UnitID],
+		}
+		if record.Transit != nil {
+			// 飞行中：单位不在任何行星上，但机甲本身是活的（不是阵亡）。
+			view.Alive = true
+			t := record.Transit
+			view.Transit = &MechaTransitView{
+				FromPlanetID: t.FromPlanetID,
+				ToPlanetID:   t.ToPlanetID,
+				DepartTick:   t.DepartTick,
+				ArriveTick:   t.ArriveTick,
+				Ticks:        t.Ticks,
+				Distance:     t.Distance,
+				EnergyCost:   t.EnergyCost,
+			}
 		}
 		if snap, ok := snapshots[record.PlanetID]; ok {
 			if unit, ok := snap.units[record.UnitID]; ok && unit.alive {

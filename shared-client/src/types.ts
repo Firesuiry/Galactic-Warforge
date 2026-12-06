@@ -992,6 +992,19 @@ export interface MechaView {
   construction_pending: number;
   /** 当前异步作业（手搓/采矿）；没有作业时服务端省略该字段。 */
   job?: MechaJobView;
+  /** 非空 = 机甲正在行星间飞行（此时没有 position / alive）。 */
+  transit?: MechaTransitView;
+}
+
+/** 机甲行星间飞行档案：起飞/到达 tick、距离与耗能。 */
+export interface MechaTransitView {
+  from_planet_id: string;
+  to_planet_id: string;
+  depart_tick: number;
+  arrive_tick: number;
+  ticks: number;
+  distance: number;
+  energy_cost: number;
 }
 
 /** 机甲作业的代理视图（完整作业见 inspect 的 `unit.mecha.job`）。 */

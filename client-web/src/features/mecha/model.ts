@@ -78,6 +78,9 @@ export function mechaOperatorLabel(operator: string | undefined, playerId: strin
 
 /** 状态文案：存活 / 复活于 tick N（阵亡且无复活 tick 时退回「阵亡」）。 */
 export function mechaStatusLabel(mecha: MechaView): string {
+  if (mecha.transit) {
+    return `飞行中 → ${mecha.transit.to_planet_id}`;
+  }
   if (mecha.alive) {
     return '存活';
   }

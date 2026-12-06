@@ -58,7 +58,7 @@ func addManualCoal(ws *model.WorldState, amount int) *model.ResourceNodeState {
 func advancePersonalTicks(ws *model.WorldState, n int) {
 	for i := 0; i < n; i++ {
 		ws.Tick++
-		settleMechas(ws)
+		settleMechas(nil, ws)
 	}
 }
 

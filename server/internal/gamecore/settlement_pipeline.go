@@ -39,6 +39,15 @@ func newSettlementPipeline() settlementPipeline {
 		return events
 	})
 
+	// 行星间飞行的机甲：到达 ArriveTick 后在目标行星落地（玩家表跨世界共享，
+	// 每 tick 只结算一次；放在 planetary_runtime 之前，落地单位同 tick 就能参与结算）。
+	pipeline.register("mecha_flights", func(gc *GameCore, frame *settlementFrame) []*model.GameEvent {
+		if len(frame.worlds) == 0 {
+			return nil
+		}
+		return gc.settleMechaFlights(gc.worlds, frame.worlds[0].Players, frame.currentTick)
+	})
+
 	pipeline.register("planetary_runtime", func(gc *GameCore, frame *settlementFrame) []*model.GameEvent {
 		var events []*model.GameEvent
 		// Share each system and owner Dyson output across all planets this tick.
@@ -52,7 +61,7 @@ func newSettlementPipeline() settlementPipeline {
 		for _, ws := range frame.worlds {
 			var resolutions []alertResolution
 			ws.DarkFogCalmTicks = gc.cfg.Battlefield.DarkFogCalmTicks
-			events = append(events, settleMechas(ws)...)
+			events = append(events, settleMechas(gc, ws)...)
 			ws.ProductionSnapshot = model.NewProductionSettlementSnapshot(ws.Tick)
 
 			env := currentPlanetEnvironment(gc.maps, ws.PlanetID)

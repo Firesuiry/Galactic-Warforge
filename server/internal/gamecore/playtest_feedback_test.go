@@ -211,19 +211,19 @@ func TestMechaPassiveEnergyRegenIsConfiguredAndCapped(t *testing.T) {
 	ws.Tick = 1 // 下一个回能 tick 是 interval（1+interval-1 之前都不该回能）
 	for i := 0; i < interval-2; i++ {
 		ws.Tick++
-		settleMechas(ws)
+		settleMechas(nil, ws)
 	}
 	if unit.Mecha.Energy != 0 {
 		t.Fatalf("regen fired early: %d", unit.Mecha.Energy)
 	}
 	ws.Tick++
-	settleMechas(ws)
+	settleMechas(nil, ws)
 	if unit.Mecha.Energy != 1 {
 		t.Fatalf("expected 1 point after a full regen interval, got %d", unit.Mecha.Energy)
 	}
 	// 满能量不回能、不发事件。
 	unit.Mecha.Energy = unit.Mecha.MaxEnergy
-	if events := settleMechas(ws); len(events) != 0 {
+	if events := settleMechas(nil, ws); len(events) != 0 {
 		t.Fatalf("full core must not emit regen events: %v", events)
 	}
 }

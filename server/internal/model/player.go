@@ -15,6 +15,9 @@ type MechaRecord struct {
 	Operator      string        `json:"operator,omitempty"`
 	Inventory     ItemInventory `json:"inventory,omitempty"`
 	RespawnAtTick int64         `json:"respawn_at_tick,omitempty"`
+	// Transit 非空表示机甲正在行星间飞行（第 28 轮）：单位已从源行星摘除，
+	// 到达 ArriveTick 后由结算在目标行星重建；飞行期间不能发任何机甲命令。
+	Transit *MechaTransit `json:"transit,omitempty"`
 }
 
 // Clone returns a deep copy of the record.
@@ -24,7 +27,30 @@ func (m *MechaRecord) Clone() *MechaRecord {
 	}
 	out := *m
 	out.Inventory = m.Inventory.Clone()
+	if m.Transit != nil {
+		t := *m.Transit
+		t.Mecha = m.Transit.Mecha.Clone()
+		out.Transit = &t
+	}
 	return &out
+}
+
+// MechaTransit 是一台机甲的行星间飞行档案：起飞时锁定出发/到达 tick 与耗能，
+// 单位本体从源世界摘除，落地时按这里保存的 HP/机甲状态重建（背包一直挂在
+// MechaRecord 上，不需要另存）。
+type MechaTransit struct {
+	FromPlanetID string `json:"from_planet_id"`
+	ToPlanetID   string `json:"to_planet_id"`
+	DepartTick   int64  `json:"depart_tick"`
+	ArriveTick   int64  `json:"arrive_tick"`
+	Distance     int    `json:"distance"`
+	EnergyCost   int    `json:"energy_cost"`
+	Ticks        int    `json:"ticks"`
+	HP           int    `json:"hp"`
+	Ammo         int    `json:"ammo,omitempty"`
+	// Mecha 是起飞时的机甲状态（已扣掉 EnergyCost、Job 必为空）；
+	// 到达后原样恢复，再按当前科技重算上限。
+	Mecha *MechaState `json:"mecha,omitempty"`
 }
 
 // EnsureInventory returns a writable inventory map.
