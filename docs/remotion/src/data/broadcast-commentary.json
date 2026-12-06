@@ -1,0 +1,123 @@
+[
+  {
+    "text": "硅基世界战地直播。这一局，两个 AI 指挥官各带一座二十条产线的军工城。",
+    "at_sec": 2.0,
+    "audio": "audio/broadcast/seg-01.wav",
+    "duration_sec": 6.21
+  },
+  {
+    "text": "先看工业，再看军团。",
+    "at_sec": 9.4,
+    "audio": "audio/broadcast/seg-02.wav",
+    "duration_sec": 1.83
+  },
+  {
+    "text": "开场四十秒，镜头沿着战车工厂滑过去：十座工厂、十座兵营，五十格宽的工业带。",
+    "tick": 80,
+    "audio": "audio/broadcast/seg-03.wav",
+    "duration_sec": 6.63
+  },
+  {
+    "text": "红方是同一张图纸的镜像：二十条产线、十二台风机，全部满负荷。",
+    "tick": 300,
+    "audio": "audio/broadcast/seg-04.wav",
+    "duration_sec": 5.13
+  },
+  {
+    "text": "蓝方把产线扩到二十四条，红方也跟着补线——兵一出来就往集结点走。",
+    "tick": 470,
+    "audio": "audio/broadcast/seg-05.wav",
+    "duration_sec": 5.45
+  },
+  {
+    "text": "硬规则：八百 tick 前谁都不许越中线。产线全红，兵在集结点堆成方阵。",
+    "tick": 620,
+    "audio": "audio/broadcast/seg-06.wav",
+    "duration_sec": 6.07
+  },
+  {
+    "text": "八百 tick，开闸。三支军团同时压向中场三十线。",
+    "tick": 780,
+    "audio": "audio/broadcast/seg-07.wav",
+    "duration_sec": 4.16
+  },
+  {
+    "text": "铁锤在前、火炮在后、侧翼绕后——第一波就是一百四十多个单位。",
+    "tick": 830,
+    "audio": "audio/broadcast/seg-08.wav",
+    "duration_sec": 5.1
+  },
+  {
+    "text": "红方的步兵海开始漫过中场，蓝方的机甲一台台熄火。",
+    "tick": 1180,
+    "audio": "audio/broadcast/seg-09.wav",
+    "duration_sec": 4.98
+  },
+  {
+    "text": "红方一路拆蓝方东侧产线，蓝方的补兵速度掉了下来。",
+    "tick": 1300,
+    "audio": "audio/broadcast/seg-10.wav",
+    "duration_sec": 4.28
+  },
+  {
+    "text": "接下来是二十分钟的绞肉：步兵一波接一波，谁先断气谁输。",
+    "tick": 1560,
+    "audio": "audio/broadcast/seg-11.wav",
+    "duration_sec": 5.11
+  },
+  {
+    "text": "红方的步兵潮从四十涨到八十，踩着残骸往蓝方基地推。",
+    "tick": 2100,
+    "audio": "audio/broadcast/seg-12.wav",
+    "duration_sec": 5.07
+  },
+  {
+    "text": "蓝方也打掉了红方一座基站，但弹药、补给、产能三条线一起见底。",
+    "tick": 2800,
+    "audio": "audio/broadcast/seg-13.wav",
+    "duration_sec": 5.64
+  },
+  {
+    "text": "红方把集结点推到蓝方基地门口，八十个步兵贴着墙根砸基站。",
+    "tick": 3600,
+    "audio": "audio/broadcast/seg-14.wav",
+    "duration_sec": 5.14
+  },
+  {
+    "text": "血条从七百一路掉：五百、三百、一百……新出厂的兵补最后一刀。",
+    "tick": 4050,
+    "audio": "audio/broadcast/seg-15.wav",
+    "duration_sec": 4.9
+  },
+  {
+    "text": "两边的主基地都在这二十分钟里被拆平——最后站着的是红方。",
+    "tick": 4470,
+    "audio": "audio/broadcast/seg-16.wav",
+    "duration_sec": 5.39
+  },
+  {
+    "text": "归零。二十五分钟的工业消耗战，猎手赢下。",
+    "tick": 4540,
+    "audio": "audio/broadcast/seg-17.wav",
+    "duration_sec": 3.84
+  },
+  {
+    "text": "红方赢在产线没停过：二十多条线、六百多个单位下线，用步兵潮磨穿蓝方。",
+    "outro_offset": 3.0,
+    "audio": "audio/broadcast/seg-18.wav",
+    "duration_sec": 5.92,
+    "playback_rate": 1.112
+  },
+  {
+    "text": "蓝方输在断供：机甲打空弹药，补给车顶不上去，最后是基站先倒。",
+    "outro_offset": 9.0,
+    "audio": "audio/broadcast/seg-19.wav",
+    "duration_sec": 5.42
+  },
+  {
+    "text": "硅基世界战地直播，军团战第二场，下次见。",
+    "outro_offset": 14.5,
+    "audio": "audio/broadcast/seg-20.wav",
+    "duration_sec": 3.34
+  }
+]

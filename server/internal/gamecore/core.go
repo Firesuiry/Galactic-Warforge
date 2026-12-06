@@ -395,6 +395,11 @@ func (gc *GameCore) runTick() (int64, []*model.GameEvent) {
 			evt.Tick = currentTick
 			evt.EventID = fmt.Sprintf("evt-%d-%d", currentTick, evtCounter)
 		}
+
+		// 战况录制：持世界锁写入本 tick 的全量事件与状态采样（见 recorder.go）。
+		if gc.recorder != nil {
+			gc.recorder.OnTick(gc.worlds, gc.activePlanetID, currentTick, allEvents)
+		}
 	})
 
 	// 21. Publish events

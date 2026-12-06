@@ -1,0 +1,196 @@
+# AI 对战演武场「大工业版」（两个 LLM 指挥官各控一方，拍「生产线宏大」的实况转播）。
+#
+# 与 config-legion.yaml 的区别：每边产线从 12 条加到 20 条（10 兵营 + 10 战车工厂），
+# 排成两排 50 格宽的工业带，外加 12 台风机 + 10 座电塔 + 4 个补给站；开局全部 running、
+# 预装原料，指挥官只需排产、编军团、开打。目标是开场画面里就是一眼望不到头的军工城。
+#
+# 启动（工作目录随意，data_dir / 录制文件按相对路径落盘）：
+#   cd tmp/ai-battle-arena
+#   /path/to/server-bin -config ../../develop_tools/ai-battle-arena/config-mega.yaml \
+#                       -map-config ../../develop_tools/ai-battle-arena/map-mega.yaml
+battlefield:
+  map_seed: "mega-seed-002"
+  max_tick_rate: 3
+  victory_rule: "elimination"
+  initial_active_planet_id: "planet-1-1"
+  construction_region_concurrent_limit: 10
+  enemy_difficulty: "easy"
+  threat_growth_scale: 0.05
+  dark_fog_calm_ticks: 12000
+  time_limit_ticks: 8000
+
+players:
+  - player_id: "p1"
+    key: "key_player_1"
+    team_id: "team-1"
+    role: "commander"
+    permissions: ["*"]
+    bootstrap: &mega_kit
+      items:
+        - {item_id: iron_ingot, quantity: 3000}
+        - {item_id: circuit_board, quantity: 2000}
+        - {item_id: steel, quantity: 2000}
+        - {item_id: motor, quantity: 1200}
+        - {item_id: gear, quantity: 700}
+        - {item_id: magnetic_coil, quantity: 400}
+        - {item_id: stone_brick, quantity: 200}
+        - {item_id: ammo_bullet, quantity: 3000}
+        - {item_id: shell_set, quantity: 1500}
+        - {item_id: ammo_missile, quantity: 800}
+      completed_techs: &mega_techs
+        - electromagnetism
+        - basic_logistics_system
+        - automatic_metallurgy
+        - basic_assembling_processes
+        - interstellar_logistics
+        - integrated_logistics
+        - battlefield_analysis
+        - signal_tower
+        - plasma_turret
+        - planetary_shield
+        - prototype
+        - precision_drone
+        - corvette
+        - destroyer
+  - player_id: "p2"
+    key: "key_player_2"
+    team_id: "team-2"
+    role: "commander"
+    permissions: ["*"]
+    bootstrap:
+      items:
+        - {item_id: iron_ingot, quantity: 3000}
+        - {item_id: circuit_board, quantity: 2000}
+        - {item_id: steel, quantity: 2000}
+        - {item_id: motor, quantity: 1200}
+        - {item_id: gear, quantity: 700}
+        - {item_id: magnetic_coil, quantity: 400}
+        - {item_id: stone_brick, quantity: 200}
+        - {item_id: ammo_bullet, quantity: 3000}
+        - {item_id: shell_set, quantity: 1500}
+        - {item_id: ammo_missile, quantity: 800}
+      completed_techs: *mega_techs
+
+# 双方对称的军工城：p1 在左上（HQ 12–16），p2 在右下（HQ 47–51，p1 的镜像）。
+# 每边：12 风机（y0 一排）+ 5 电塔（y4）+ 5 电塔（y14）+ 10 兵营（y5 一排）+
+# 4 补给站（y10）+ 10 战车工厂（y18 一排）。所有建筑都在电塔无线 12 格内。
+scenario_bootstrap:
+  planets:
+    - planet_id: "planet-1-1"
+      buildings:
+        # ── p1 蓝方军工城 ─────────────────────────────────────────
+        - {owner_id: "p1", building_type: "wind_turbine", x: 2, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 4, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 6, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 8, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 10, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 12, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 14, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 16, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 18, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 20, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 22, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 24, y: 0, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 6, y: 4, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 16, y: 4, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 26, y: 4, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 36, y: 4, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 46, y: 4, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 6, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 18, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 30, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 42, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "tesla_tower", x: 52, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "barracks", x: 2, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 6, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 10, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 14, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 18, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 22, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 26, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 30, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 34, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "barracks", x: 38, y: 5, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p1", building_type: "supply_station", x: 5, y: 10, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p1", building_type: "supply_station", x: 20, y: 10, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p1", building_type: "supply_station", x: 35, y: 10, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p1", building_type: "supply_station", x: 50, y: 10, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 2, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 7, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 12, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 17, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 22, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 27, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 32, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 37, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 42, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p1", building_type: "vehicle_factory", x: 47, y: 18, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        # ── p2 红方军工城（p1 的镜像）──────────────────────────────
+        - {owner_id: "p2", building_type: "wind_turbine", x: 60, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 58, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 56, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 54, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 52, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 50, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 48, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 46, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 44, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 42, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 40, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 38, y: 62, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 57, y: 59, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 47, y: 59, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 37, y: 59, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 27, y: 59, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 17, y: 59, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 57, y: 49, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 45, y: 49, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 33, y: 49, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 21, y: 49, state: "running"}
+        - {owner_id: "p2", building_type: "tesla_tower", x: 11, y: 49, state: "running"}
+        - {owner_id: "p2", building_type: "barracks", x: 59, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 55, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 51, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 47, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 43, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 39, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 35, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 31, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 27, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "barracks", x: 23, y: 56, state: "running", inventory: [{item_id: iron_ingot, quantity: 400}, {item_id: circuit_board, quantity: 200}]}
+        - {owner_id: "p2", building_type: "supply_station", x: 56, y: 51, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p2", building_type: "supply_station", x: 41, y: 51, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p2", building_type: "supply_station", x: 26, y: 51, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p2", building_type: "supply_station", x: 11, y: 51, state: "running", inventory: [{item_id: ammo_bullet, quantity: 500}, {item_id: shell_set, quantity: 300}, {item_id: ammo_missile, quantity: 150}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 57, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 52, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 47, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 42, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 37, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 32, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 27, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 22, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 17, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+        - {owner_id: "p2", building_type: "vehicle_factory", x: 12, y: 41, state: "running", inventory: [{item_id: steel, quantity: 350}, {item_id: circuit_board, quantity: 200}, {item_id: motor, quantity: 150}, {item_id: gear, quantity: 100}, {item_id: iron_ingot, quantity: 80}]}
+
+server:
+  port: 19480
+  event_history_limit: 4000
+  snapshot_max_events: 300
+  alert_history_limit: 1000
+  data_dir: "data"
+  battle_record_path: "battle.jsonl"
+  battle_record_interval_ticks: 2
+  auto_save_interval_seconds: 600
+  snapshot_interval_ticks: 1000
+  snapshot_retention_ticks: 3000
+  snapshot_retention_count: 4
+  snapshot_max_bytes: 268435456
+  production_monitor:
+    sample_interval_ticks: 5
+    max_entities_per_sample: 1000
+    backlog_warn_ratio: 0.6
+    backlog_critical_ratio: 0.9
+    shortage_ratio: 0.2
+    efficiency_warn_ratio: 0.5
+    alert_cooldown_ticks: 20

@@ -1,0 +1,22 @@
+[
+  {
+    "id": "p1",
+    "name": "铁壁",
+    "tag": "BASTION",
+    "color": "#77f2ff",
+    "accent": "#3fbcd6",
+    "style": "稳健运营 · 后发制人",
+    "persona": "先立不败，再谋胜。",
+    "kit": "蓝方 · 步兵为主 · 守中带攻"
+  },
+  {
+    "id": "p2",
+    "name": "猎手",
+    "tag": "HUNTER",
+    "color": "#ff8c6a",
+    "accent": "#d65a3f",
+    "style": "侵略节奏 · 抢攻压制",
+    "persona": "节奏就是一切。",
+    "kit": "红方 · 重甲突击 · 抓机会一波"
+  }
+]

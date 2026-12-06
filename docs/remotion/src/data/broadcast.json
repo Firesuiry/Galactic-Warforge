@@ -1,0 +1,219 @@
+{
+  "tickRate": 3,
+  "views": {
+    "p1": {
+      "label": "蓝方 · 铁壁",
+      "videoZeroUnixMs": 1793598311356,
+      "tickAtVideoZero": 1.97
+    },
+    "p2": {
+      "label": "红方 · 猎手",
+      "videoZeroUnixMs": 1793598322211,
+      "tickAtVideoZero": 34.53
+    }
+  },
+  "introSec": 12,
+  "outroSec": 20,
+  "introStills": {
+    "p1": 20.0,
+    "p2": 10.0
+  },
+  "shots": [
+    {
+      "fromTick": 65,
+      "toTick": 118,
+      "view": "p1",
+      "speed": 2.5,
+      "label": "军工城 · 工厂排"
+    },
+    {
+      "fromTick": 123,
+      "toTick": 156,
+      "view": "p1",
+      "speed": 2.5,
+      "label": "军工城 · 全景"
+    },
+    {
+      "fromTick": 65,
+      "toTick": 118,
+      "view": "p2",
+      "speed": 2.5,
+      "label": "红方军工城 · 工厂排"
+    },
+    {
+      "fromTick": 157,
+      "toTick": 204,
+      "view": "p2",
+      "speed": 2.5,
+      "label": "红方军工城 · 兵营排"
+    },
+    {
+      "fromTick": 205,
+      "toTick": 349,
+      "view": "p1",
+      "speed": 6.0,
+      "label": "集结 · 产线满负荷（加速）"
+    },
+    {
+      "fromTick": 350,
+      "toTick": 380,
+      "view": "p1",
+      "speed": 3.0,
+      "label": "二十条产线全开"
+    },
+    {
+      "fromTick": 396,
+      "toTick": 428,
+      "view": "p1",
+      "speed": 3.0,
+      "label": "工厂排 · 流水线"
+    },
+    {
+      "fromTick": 441,
+      "toTick": 472,
+      "view": "p1",
+      "speed": 3.0,
+      "label": "军工城全景"
+    },
+    {
+      "fromTick": 486,
+      "toTick": 517,
+      "view": "p1",
+      "speed": 3.0,
+      "label": "产线扩到二十四条"
+    },
+    {
+      "fromTick": 529,
+      "toTick": 559,
+      "view": "p1",
+      "speed": 3.0,
+      "label": "车间近景"
+    },
+    {
+      "fromTick": 446,
+      "toTick": 475,
+      "view": "p2",
+      "speed": 3.0,
+      "label": "红方扩产"
+    },
+    {
+      "fromTick": 561,
+      "toTick": 761,
+      "view": "p1",
+      "speed": 6.0,
+      "label": "集结点方阵（加速）"
+    },
+    {
+      "fromTick": 767,
+      "toTick": 798,
+      "view": "p1",
+      "speed": 3.0,
+      "label": "工业段最后一分钟"
+    },
+    {
+      "fromTick": 486,
+      "toTick": 519,
+      "view": "p2",
+      "speed": 3.0,
+      "label": "红方集结点"
+    },
+    {
+      "fromTick": 803,
+      "toTick": 880,
+      "view": "p1",
+      "speed": 2.5,
+      "label": "八百 tick · 开闸"
+    },
+    {
+      "fromTick": 900,
+      "toTick": 990,
+      "view": "p2",
+      "speed": 2.0,
+      "label": "中场会战"
+    },
+    {
+      "fromTick": 900,
+      "toTick": 1010,
+      "view": "p1",
+      "speed": 1.8,
+      "label": "铁锤压上"
+    },
+    {
+      "fromTick": 1150,
+      "toTick": 1290,
+      "view": "p2",
+      "speed": 1.8,
+      "label": "步兵海漫过中场"
+    },
+    {
+      "fromTick": 1240,
+      "toTick": 1347,
+      "view": "p1",
+      "speed": 1.8,
+      "label": "蓝方产线被拆"
+    },
+    {
+      "fromTick": 1484,
+      "toTick": 1852,
+      "view": "p2",
+      "speed": 6.0,
+      "label": "步兵潮（加速）"
+    },
+    {
+      "fromTick": 1491,
+      "toTick": 1625,
+      "view": "p1",
+      "speed": 3.0,
+      "label": "绞肉开始"
+    },
+    {
+      "fromTick": 1661,
+      "toTick": 2150,
+      "view": "p1",
+      "speed": 8.0,
+      "label": "二十分钟消耗战（加速）"
+    },
+    {
+      "fromTick": 2392,
+      "toTick": 2737,
+      "view": "p2",
+      "speed": 8.0,
+      "label": "步兵海推进（加速）"
+    },
+    {
+      "fromTick": 2766,
+      "toTick": 3140,
+      "view": "p2",
+      "speed": 10.0,
+      "label": "红方集结点前推（加速）"
+    },
+    {
+      "fromTick": 3556,
+      "toTick": 3800,
+      "view": "p2",
+      "speed": 3.0,
+      "label": "压到蓝方基地"
+    },
+    {
+      "fromTick": 4000,
+      "toTick": 4200,
+      "view": "p2",
+      "speed": 5.0,
+      "label": "拆基站（加速）"
+    },
+    {
+      "fromTick": 4459,
+      "toTick": 4486,
+      "view": "p1",
+      "speed": 1.5,
+      "label": "蓝方基地被拆平"
+    },
+    {
+      "fromTick": 4524,
+      "toTick": 4564,
+      "view": "p1",
+      "speed": 1.0,
+      "label": "最后时刻"
+    }
+  ]
+}

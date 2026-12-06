@@ -1,0 +1,174 @@
+# AI 对战演武场预设（两个 LLM 指挥官各控一方，用于解说视频录制）。
+#
+# 与 config-war.yaml 的区别：小图、双方对称、开局即有一套完整的军工产能
+# （电力 + 兵营 + 战车工厂 + 补给站 + 弹药），指挥官的决策集中在
+# 「造什么兵、什么时候打、怎么打」，而不是先花二十分钟铺产线。
+#
+# 启动（工作目录随意，data_dir / 录制文件按相对路径落盘）：
+#   cd tmp/ai-battle-arena
+#   /path/to/server-bin -config ../../develop_tools/ai-battle-arena/config-arena.yaml \
+#                       -map-config ../../develop_tools/ai-battle-arena/map-arena.yaml
+battlefield:
+  map_seed: "arena-seed-001"
+  max_tick_rate: 3
+  victory_rule: "elimination"
+  initial_active_planet_id: "planet-1-1"
+  construction_region_concurrent_limit: 6
+  # 黑雾是第三方噪音：演武场调到最低威胁增速，尽量不抢戏。
+  enemy_difficulty: "easy"
+  threat_growth_scale: 0.1
+  dark_fog_calm_ticks: 6000
+  # 20 分钟（12000 tick @ 10/s）没打完就按战损判胜，避免视频无限长。
+  time_limit_ticks: 6000
+
+players:
+  - player_id: "p1"
+    key: "key_player_1"
+    team_id: "team-1"
+    role: "commander"
+    permissions: ["*"]
+    bootstrap: &arena_kit
+      items:
+        - {item_id: iron_ingot, quantity: 400}
+        - {item_id: circuit_board, quantity: 300}
+        - {item_id: steel, quantity: 300}
+        - {item_id: motor, quantity: 150}
+        - {item_id: gear, quantity: 150}
+        - {item_id: magnetic_coil, quantity: 100}
+        - {item_id: stone_brick, quantity: 60}
+        - {item_id: ammo_bullet, quantity: 600}
+        - {item_id: shell_set, quantity: 300}
+        - {item_id: ammo_missile, quantity: 150}
+      completed_techs: &arena_techs
+        - electromagnetism
+        - basic_logistics_system
+        - automatic_metallurgy
+        - basic_assembling_processes
+        - interstellar_logistics
+        - integrated_logistics
+        - battlefield_analysis
+        - signal_tower
+        - plasma_turret
+        - planetary_shield
+        - prototype
+        - precision_drone
+        - corvette
+        - destroyer
+  - player_id: "p2"
+    key: "key_player_2"
+    team_id: "team-2"
+    role: "commander"
+    permissions: ["*"]
+    bootstrap:
+      items:
+        - {item_id: iron_ingot, quantity: 400}
+        - {item_id: circuit_board, quantity: 300}
+        - {item_id: steel, quantity: 300}
+        - {item_id: motor, quantity: 150}
+        - {item_id: gear, quantity: 150}
+        - {item_id: magnetic_coil, quantity: 100}
+        - {item_id: stone_brick, quantity: 60}
+        - {item_id: ammo_bullet, quantity: 600}
+        - {item_id: shell_set, quantity: 300}
+        - {item_id: ammo_missile, quantity: 150}
+      completed_techs: *arena_techs
+
+# 双方对称的开局军工基地。坐标按 48×48 单面布置：
+#   p1 HQ (10,10)   p2 HQ (38,38)
+# 每个基地：1 电塔（wireless 12）+ 4 风机（40 电力）+ 兵营 + 战车工厂 + 补给站。
+# 兵营/工厂预装生产料，补给站预装三类弹药（单位在半径 30 内自动补弹）。
+scenario_bootstrap:
+  planets:
+    - planet_id: "planet-1-1"
+      buildings:
+        # ── p1 蓝方基地 ─────────────────────────────────────────
+        - {owner_id: "p1", building_type: "tesla_tower", x: 15, y: 12, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 12, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 14, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 16, y: 14, state: "running"}
+        - {owner_id: "p1", building_type: "wind_turbine", x: 18, y: 14, state: "running"}
+        - owner_id: "p1"
+          building_type: "barracks"
+          x: 12
+          y: 17
+          state: "running"
+          inventory:
+            - {item_id: iron_ingot, quantity: 200}
+            - {item_id: circuit_board, quantity: 120}
+            - {item_id: motor, quantity: 40}
+        - owner_id: "p1"
+          building_type: "vehicle_factory"
+          x: 16
+          y: 17
+          state: "running"
+          inventory:
+            - {item_id: steel, quantity: 200}
+            - {item_id: circuit_board, quantity: 150}
+            - {item_id: motor, quantity: 100}
+            - {item_id: iron_ingot, quantity: 60}
+        - owner_id: "p1"
+          building_type: "supply_station"
+          x: 14
+          y: 21
+          state: "running"
+          inventory:
+            - {item_id: ammo_bullet, quantity: 800}
+            - {item_id: shell_set, quantity: 400}
+            - {item_id: ammo_missile, quantity: 200}
+        # ── p2 红方基地 ─────────────────────────────────────────
+        - {owner_id: "p2", building_type: "tesla_tower", x: 33, y: 40, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 30, y: 32, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 32, y: 32, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 34, y: 32, state: "running"}
+        - {owner_id: "p2", building_type: "wind_turbine", x: 36, y: 32, state: "running"}
+        - owner_id: "p2"
+          building_type: "barracks"
+          x: 42
+          y: 40
+          state: "running"
+          inventory:
+            - {item_id: iron_ingot, quantity: 200}
+            - {item_id: circuit_board, quantity: 120}
+            - {item_id: motor, quantity: 40}
+        - owner_id: "p2"
+          building_type: "vehicle_factory"
+          x: 34
+          y: 44
+          state: "running"
+          inventory:
+            - {item_id: steel, quantity: 200}
+            - {item_id: circuit_board, quantity: 150}
+            - {item_id: motor, quantity: 100}
+            - {item_id: iron_ingot, quantity: 60}
+        - owner_id: "p2"
+          building_type: "supply_station"
+          x: 30
+          y: 46
+          state: "running"
+          inventory:
+            - {item_id: ammo_bullet, quantity: 800}
+            - {item_id: shell_set, quantity: 400}
+            - {item_id: ammo_missile, quantity: 200}
+
+server:
+  port: 19480
+  event_history_limit: 2000
+  snapshot_max_events: 200
+  alert_history_limit: 1000
+  data_dir: "data"
+  # 战况录制：解说视频的数据源（见 server/internal/gamecore/recorder.go）
+  battle_record_path: "battle.jsonl"
+  battle_record_interval_ticks: 2
+  auto_save_interval_seconds: 300
+  snapshot_interval_ticks: 500
+  snapshot_retention_ticks: 3000
+  snapshot_retention_count: 6
+  snapshot_max_bytes: 268435456
+  production_monitor:
+    sample_interval_ticks: 5
+    max_entities_per_sample: 500
+    backlog_warn_ratio: 0.6
+    backlog_critical_ratio: 0.9
+    shortage_ratio: 0.2
+    efficiency_warn_ratio: 0.5
+    alert_cooldown_ticks: 20

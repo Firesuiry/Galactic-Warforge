@@ -1,20 +1,93 @@
 [
   {
-    "tick": 100,
-    "text": "比赛开始，双方基地分处地图对角，先补电力赤字。",
-    "audio": "audio/war/seg-01.mp3",
-    "duration_sec": 5.09
+    "text": "这里是硅基世界演武场。两个 AI 指挥官，只有一座主基地能活下来。",
+    "at_sec": 2.0,
+    "audio": "audio/cast/seg-01.wav",
+    "duration_sec": 5.57
   },
   {
-    "tick": 4000,
-    "text": "双方几乎同时建成组装机，士兵生产线启动。",
-    "audio": "audio/war/seg-02.mp3",
-    "duration_sec": 4.68
+    "text": "蓝方铁壁，稳健运营；红方猎手，开局就要抢攻。",
+    "at_sec": 8.5,
+    "audio": "audio/cast/seg-02.wav",
+    "duration_sec": 3.88
   },
   {
-    "tick": 8000,
-    "text": "兵力开始爬坡，侦察执行体已经向对方半场机动。",
-    "audio": "audio/war/seg-03.mp3",
-    "duration_sec": 4.56
+    "text": "双方同时开工：铁壁补兵营爆步兵，猎手把战车工厂拉满。",
+    "tick": 20,
+    "audio": "audio/cast/seg-03.wav",
+    "duration_sec": 5.31
+  },
+  {
+    "text": "猎手机甲前出探路；铁壁三台步兵加一台机甲，也压了出去。",
+    "tick": 150,
+    "audio": "audio/cast/seg-04.wav",
+    "duration_sec": 5.18
+  },
+  {
+    "text": "二百六十四 tick，首次交火。这一撞，成了整场的分水岭。",
+    "tick": 264,
+    "audio": "audio/cast/seg-05.wav",
+    "duration_sec": 4.42
+  },
+  {
+    "text": "乱战里铁壁点掉了猎手的执行体，可猎手的机甲产线没停。",
+    "tick": 300,
+    "audio": "audio/cast/seg-06.wav",
+    "duration_sec": 5.48
+  },
+  {
+    "text": "铁壁的步兵被一台台点名，猎手机甲越打越多，天平开始倾斜。",
+    "tick": 376,
+    "audio": "audio/cast/seg-07.wav",
+    "duration_sec": 4.97
+  },
+  {
+    "text": "铁壁退守家门，连拍第二兵营、第二战车厂，想用双线产能翻盘。",
+    "tick": 470,
+    "audio": "audio/cast/seg-08.wav",
+    "duration_sec": 5.24
+  },
+  {
+    "text": "猎手的四台机甲已经压到门口，拆的就是你的产能。",
+    "tick": 540,
+    "audio": "audio/cast/seg-09.wav",
+    "duration_sec": 4.25
+  },
+  {
+    "text": "电网被打成筛子，一座座建筑陷入黑暗。没电，产能就是废铁。",
+    "tick": 610,
+    "audio": "audio/cast/seg-10.wav",
+    "duration_sec": 4.98
+  },
+  {
+    "text": "电塔倒下，补给站被掀，执行体阵亡。铁壁连重建的资格都没了。",
+    "tick": 660,
+    "audio": "audio/cast/seg-11.wav",
+    "duration_sec": 5.04
+  },
+  {
+    "text": "五台机甲加一门火炮，围着最后的主基地开火。七百血，几十 tick 见底。",
+    "tick": 700,
+    "audio": "audio/cast/seg-12.wav",
+    "duration_sec": 5.72
+  },
+  {
+    "text": "七百四十 tick，基站被摧毁。猎手以机甲洪流拿下这一局。",
+    "tick": 736,
+    "audio": "audio/cast/seg-13.wav",
+    "duration_sec": 4.91
+  },
+  {
+    "text": "铁壁输在产能补得太慢，反打永远差半拍；猎手赢在把节奏攥在自己手里。",
+    "outro_offset": 6.0,
+    "audio": "audio/cast/seg-14.wav",
+    "duration_sec": 6.92,
+    "playback_rate": 1.025
+  },
+  {
+    "text": "硅基世界，两个 AI 的战争。下一次，换谁来挑战？",
+    "outro_offset": 13.0,
+    "audio": "audio/cast/seg-15.wav",
+    "duration_sec": 4.1
   }
 ]

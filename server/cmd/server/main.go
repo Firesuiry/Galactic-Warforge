@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"siliconworld/internal/gamecore"
 	"siliconworld/internal/gateway"
 	"siliconworld/internal/startup"
 )
@@ -38,6 +39,22 @@ func main() {
 	log.Printf("  primary planet: %s", primarySize)
 	log.Printf("  port: %d", sess.Config.Server.Port)
 	log.Printf("  data dir: %s", sess.Config.Server.DataDir)
+
+	// 战况录制（battle_record_path 非空时）：写未过滤事件流 + 周期全场状态采样，
+	// 供离线回放与解说视频渲染；不录制时零开销。
+	if path := sess.Config.Server.BattleRecordPath; path != "" {
+		rec, err := gamecore.NewBattleRecorder(path, sess.Config.Server.BattleRecordIntervalTicks)
+		if err != nil {
+			log.Fatalf("battle recorder: %v", err)
+		}
+		sess.Core.SetRecorder(rec)
+		defer func() {
+			if err := rec.Close(); err != nil {
+				log.Printf("battle recorder close: %v", err)
+			}
+		}()
+		log.Printf("  battle record: %s", path)
+	}
 
 	srv := gateway.New(rt)
 

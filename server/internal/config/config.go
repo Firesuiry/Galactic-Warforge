@@ -155,6 +155,11 @@ type ServerConfig struct {
 	SnapshotMaxBytes        int64                   `yaml:"snapshot_max_bytes"`       // soft max snapshot JSON size
 	AutoSaveIntervalSeconds int                     `yaml:"auto_save_interval_seconds"`
 	ProductionMonitor       ProductionMonitorConfig `yaml:"production_monitor"`
+	// BattleRecordPath 战况录制 JSONL 输出路径（空 = 不录制），供离线回放/解说视频
+	// 使用，格式见 gamecore/recorder.go。录制不分玩家、不受战争迷雾影响。
+	BattleRecordPath string `yaml:"battle_record_path,omitempty"`
+	// BattleRecordIntervalTicks 战况状态采样间隔（tick），<=0 取 10。
+	BattleRecordIntervalTicks int64 `yaml:"battle_record_interval_ticks,omitempty"`
 	// AuditRetentionTicks 是审计/命令日志的独立保留窗口（tick），与快照保留
 	// **解耦**：0 与缺省都表示「整局全留、不裁剪」。
 	//
