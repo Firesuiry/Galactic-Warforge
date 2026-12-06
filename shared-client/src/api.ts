@@ -321,6 +321,21 @@ function addParams(params: URLSearchParams, values: object) {
   });
 }
 
+function createRequestId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function createApiClient(options: ApiClientOptions) {
   let serverUrl = options.serverUrl;
   let auth: AuthState = normalizeAuth(options.auth);
@@ -534,7 +549,7 @@ export function createApiClient(options: ApiClientOptions) {
       throw new Error('missing authenticated player_id');
     }
     const request: CommandRequest = {
-      request_id: crypto.randomUUID(),
+      request_id: createRequestId(),
       issuer_type: auth.issuerType,
       issuer_id: auth.issuerId || auth.playerId,
       commands,
@@ -594,7 +609,8 @@ export function createApiClient(options: ApiClientOptions) {
     const { playerId } = auth;
 
     for (;;) {
-      const { entries } = await fetchAudit({ request_id: requestId, player_id: playerId });
+      // 审计接口偶发返回不带 entries 的结构（例如旧服务端/网关兜底），不要直接解构后迭代。
+      const { entries = [] } = await fetchAudit({ request_id: requestId, player_id: playerId });
       const outcomes: ExecutionOutcome[] = [];
       const seen = new Set<number>();
       for (const entry of entries) {

@@ -200,4 +200,38 @@ describe('issuer serialization', () => {
       layer: 'planet', position: { x: 4, y: 5, z: 0 }, mecha_id: 'u-3',
     });
   });
+
+  it('generates request_id even when crypto.randomUUID is unavailable (non-secure HTTP context)', async () => {
+    const originalCrypto = globalThis.crypto;
+    const stubCrypto = {
+      getRandomValues: (arr: Uint8Array) => {
+        for (let i = 0; i < arr.length; i += 1) arr[i] = (i * 17 + 3) & 0xff;
+        return arr;
+      },
+    };
+    Object.defineProperty(globalThis, 'crypto', {
+      value: stubCrypto,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      let body: Record<string, unknown> = {};
+      const api = createApiClient({
+        serverUrl: 'http://100.64.0.2:21001',
+        auth: { playerId: 'p1', playerKey: 'key' },
+        fetchFn: async (_input, init) => {
+          body = JSON.parse(String(init?.body));
+          return { ok: true, json: async () => ({ accepted: true, request_id: body.request_id, results: [] }) } as Response;
+        },
+      });
+      await api.cmdBuild({ x: 56, y: 143, z: 0 }, 'wind_turbine');
+      assert.match(String(body.request_id), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', {
+        value: originalCrypto,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });
