@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { PlanetSceneView } from '@shared/types';
-import { SHADER_COLOR, SHADER_HEADER, createPlanetSurface, disposePlanetSurface, setPlanetSurfaceAnisotropy, setPlanetSurfaceFog, updatePlanetSurface } from './terrain';
+import { SHADER_COLOR, SHADER_HEADER, createPlanetSurface, disposePlanetSurface, setPlanetSurfaceAnisotropy, setPlanetSurfaceFog, setPlanetSurfaceQuality, updatePlanetSurface } from './terrain';
+import { createPlaceholderTerrainTextures, setTerrainTexturesAnisotropy } from './terrain/texture-library';
 import { tileNormal } from './projection';
 import { surfaceFace, surfaceTile } from '@shared/surface';
 import { SDF_SUPERSAMPLE, buildAtlas, disposeAtlas } from './terrain/atlas';
@@ -100,7 +101,7 @@ describe('3D player-visible terrain', () => {
     expect(SHADER_COLOR).toContain('* swKnown;');
     expect(SHADER_COLOR).toContain('swVeilRelief * 0.010 * (1.0 - swKnown) * swFog');
     const mesh = createPlanetSurface(100);
-    expect(mesh.material.customProgramCacheKey()).toBe('siliconworld-planet-surface-v8');
+    expect(mesh.material.customProgramCacheKey()).toBe('siliconworld-planet-surface-v9-q1');
     disposePlanetSurface(mesh);
   });
 
@@ -145,7 +146,7 @@ describe('3D player-visible terrain', () => {
     expect(edgeBlock).not.toContain('swLocalColor');
     expect(SHADER_COLOR).toContain('swKnownEdge *');
     const mesh = createPlanetSurface(100);
-    expect(mesh.material.customProgramCacheKey()).toBe('siliconworld-planet-surface-v8');
+    expect(mesh.material.customProgramCacheKey()).toBe('siliconworld-planet-surface-v9-q1');
     disposePlanetSurface(mesh);
   });
 
@@ -445,5 +446,137 @@ describe('图集增量重建（审查 P2-3）', () => {
     }
     expect(elapsed).toBeLessThan(15);
     disposeAtlas(atlas);
+  });
+});
+
+describe('四档画质分级与 GPU 性能优化契约', () => {
+  it('支持四档编译期宏 SW_TERRAIN_QUALITY、缓存键隔离与基底球分段自适应', () => {
+    const cases: Array<['low' | 'balanced' | 'high' | 'ultra', number, number, number]> = [
+      ['low', 0, 96, 64],
+      ['balanced', 1, 128, 96],
+      ['high', 2, 160, 112],
+      ['ultra', 3, 192, 128],
+    ];
+    for (const [quality, level, wSeg, hSeg] of cases) {
+      const mesh = createPlanetSurface(100, quality);
+      expect(mesh.material.defines?.SW_TERRAIN_QUALITY).toBe(level);
+      expect(mesh.material.customProgramCacheKey()).toBe(`siliconworld-planet-surface-v9-q${level}`);
+      expect(mesh.geometry.parameters.widthSegments).toBe(wSeg);
+      expect(mesh.geometry.parameters.heightSegments).toBe(hSeg);
+      expect(mesh.renderOrder).toBe(0);
+      disposePlanetSurface(mesh);
+    }
+  });
+
+  it('setPlanetSurfaceQuality 运行时切换四档会更新宏、缓存键与球体分段且同档调用幂等', () => {
+    const mesh = createPlanetSurface(100, 'balanced');
+    const initialGeo = mesh.geometry;
+    const disposed = vi.fn();
+    initialGeo.addEventListener('dispose', disposed);
+
+    // 同档重复调用为 no-op，不销毁几何体。
+    setPlanetSurfaceQuality(mesh, 'balanced');
+    expect(mesh.geometry).toBe(initialGeo);
+    expect(disposed).not.toHaveBeenCalled();
+
+    setPlanetSurfaceQuality(mesh, 'low');
+    expect(disposed).toHaveBeenCalledOnce();
+    expect(mesh.material.defines?.SW_TERRAIN_QUALITY).toBe(0);
+    expect(mesh.material.customProgramCacheKey()).toBe('siliconworld-planet-surface-v9-q0');
+    expect(mesh.geometry.parameters.widthSegments).toBe(96);
+
+    setPlanetSurfaceQuality(mesh, 'ultra');
+    expect(mesh.material.defines?.SW_TERRAIN_QUALITY).toBe(3);
+    expect(mesh.material.customProgramCacheKey()).toBe('siliconworld-planet-surface-v9-q3');
+    expect(mesh.geometry.parameters.widthSegments).toBe(192);
+
+    // 非本模块创建的网格安全 no-op。
+    expect(() => setPlanetSurfaceQuality(new THREE.Mesh(), 'low')).not.toThrow();
+    disposePlanetSurface(mesh);
+  });
+
+  it('swSdfSupersample 动态同步 SDF_SUPERSAMPLE（无硬编码 8.0）且预烘焙 256² 噪声图满足 3D 切片平移不变式', () => {
+    expect(SHADER_HEADER).toContain('uniform float swSdfSupersample;');
+    expect(SHADER_HEADER).not.toContain('dims * 8.0');
+    expect(SHADER_HEADER).toContain('uniform sampler2D swNoiseTex;');
+
+    const mesh = createPlanetSurface(100);
+    const u = uniforms(mesh);
+    expect(u.swSdfSupersample.value).toBe(SDF_SUPERSAMPLE);
+    const noiseTex = u.swNoiseTex.value as THREE.DataTexture;
+    expect(noiseTex.image.width).toBe(256);
+    expect(noiseTex.image.height).toBe(256);
+    expect(noiseTex.minFilter).toBe(THREE.LinearFilter);
+    expect(noiseTex.wrapS).toBe(THREE.RepeatWrapping);
+
+    // 验证 R/G 与 B/A 通道的 (+37, +17) 周期平移精确一致，保证 3D 噪声零接缝。
+    const data = noiseTex.image.data as Uint8Array;
+    for (const [x, y] of [[0, 0], [19, 43], [240, 250], [128, 128]]) {
+      const i = (y * 256 + x) * 4;
+      const j = (((y + 17) & 255) * 256 + ((x + 37) & 255)) * 4;
+      expect(data[i + 1]).toBe(data[j]);
+      expect(data[i + 3]).toBe(data[j + 2]);
+    }
+    disposePlanetSurface(mesh);
+  });
+
+  it('着色器具备先局部补片 break、已知/未知早退、按权重短路与四档宏裁剪', () => {
+    expect(SHADER_COLOR).toContain('swHitLocal = true;');
+    expect(SHADER_COLOR).toContain('if (!swHitLocal)');
+    expect(SHADER_COLOR).toContain('if (swKnown > 0.005)');
+    expect(SHADER_COLOR).toContain('if (swKnown < 0.995 && swFog > 0.5)');
+    expect(SHADER_COLOR).toContain('if (swSandWeight > 0.02)');
+    expect(SHADER_COLOR).toContain('if (swLavaRim > 0.02)');
+    expect(SHADER_HEADER).toContain('#if SW_TERRAIN_QUALITY <= 0');
+    expect(SHADER_HEADER).toContain('#elif SW_TERRAIN_QUALITY == 1');
+  });
+
+  it('修改各向异性过滤绝不置 needsUpdate 触发 88MB DataArrayTexture 全量重传', () => {
+    const textures = createPlaceholderTerrainTextures(64);
+    const albedoVer0 = textures.albedo.version;
+    const albedoSrcVer0 = textures.albedo.source.version;
+    const packedVer0 = textures.packed.version;
+    const packedSrcVer0 = textures.packed.source.version;
+
+    setTerrainTexturesAnisotropy(textures, 2);
+    setTerrainTexturesAnisotropy(textures, 8);
+    setTerrainTexturesAnisotropy(textures, 16);
+    expect(textures.albedo.anisotropy).toBe(16);
+    expect(textures.packed.anisotropy).toBe(16);
+    expect(textures.albedo.version).toBe(albedoVer0);
+    expect(textures.albedo.source.version).toBe(albedoSrcVer0);
+    expect(textures.packed.version).toBe(packedVer0);
+    expect(textures.packed.source.version).toBe(packedSrcVer0);
+    textures.dispose();
+
+    const mesh = createPlanetSurface(100);
+    const u = uniforms(mesh);
+    const sharedAlbedo = u.swAlbedoArray.value as THREE.DataArrayTexture;
+    const sharedPacked = u.swPackedArray.value as THREE.DataArrayTexture;
+    const vA = sharedAlbedo.version;
+    const vP = sharedPacked.version;
+    setPlanetSurfaceAnisotropy(mesh, 1);
+    setPlanetSurfaceAnisotropy(mesh, 4);
+    setPlanetSurfaceAnisotropy(mesh, 16);
+    expect(sharedAlbedo.anisotropy).toBe(16);
+    expect(sharedPacked.anisotropy).toBe(16);
+    expect(sharedAlbedo.version).toBe(vA);
+    expect(sharedPacked.version).toBe(vP);
+    disposePlanetSurface(mesh);
+  });
+
+  it('非岩浆陆地不会把 swLavaField 负值钳位成 0，且 SwAtlasSample 显式零初始化消除 D3D11 告警', () => {
+    // 禁止无守卫的 max(swSdfLava + swLavaNoise, smoothstep(...) * 1.6)，否则非岩浆陆地 -4.0 会被截断为 0.0
+    expect(SHADER_COLOR).not.toContain('max(swSdfLava + swLavaNoise, smoothstep(');
+    expect(SHADER_COLOR).toContain('float swLavaField = swSdfLava + swLavaNoise;');
+    expect(SHADER_COLOR).toContain('if (swSdfLava > 1.6)');
+    // 深海与远离岩浆边界带必须平滑衰减，避免跨过剪枝阈值跳变
+    expect(SHADER_COLOR).toContain('swCoastNoise *= smoothstep(3.95, 3.1, swSdfWater);');
+    expect(SHADER_COLOR).toContain('swLavaNoise *= smoothstep(-3.95, -3.1, swSdfLava);');
+    // SwAtlasSample 与 SwSurface 声明处显式初始化，防止早退 return 触发 ANGLE/D3D11 warning X4000
+    expect(SHADER_HEADER).toMatch(/SwAtlasSample s = SwAtlasSample\([\s\S]*?vec4\(0\.0\)[\s\S]*?\);/);
+    expect(SHADER_HEADER).toMatch(/SwSurface s = SwSurface\(vec3\(0\.0\), vec3\(0\.0\),/);
+    expect(SHADER_HEADER).not.toMatch(/^\s*SwAtlasSample s;$/m);
+    expect(SHADER_HEADER).not.toMatch(/^\s*SwSurface s;$/m);
   });
 });

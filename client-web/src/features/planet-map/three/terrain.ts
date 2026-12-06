@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { FogMapView, PlanetOverviewView, PlanetSceneView } from '@shared/types';
 import { getFogState, getTerrainTile, type PlanetRenderView } from '../model';
+import type { PlanetRenderQuality } from './render-quality';
 import { SHADER_COLOR, SHADER_HEADER } from './terrain/surface-shader';
 import { buildAtlas, disposeAtlas, localSampler, SDF_SUPERSAMPLE, type AtlasSet } from './terrain/atlas';
 import { biomeProfile } from './terrain/biome';
@@ -9,6 +10,24 @@ import { loadTerrainTextures, createPlaceholderTerrainTextures, setTerrainTextur
 export { SHADER_COLOR, SHADER_HEADER };
 
 export type PlanetSurface = THREE.Mesh<THREE.SphereGeometry, THREE.MeshStandardMaterial>;
+/** 兼容四档画质字符串（不依赖兄弟 worker 对 PlanetRenderQuality 的修改时序）。 */
+export type PlanetSurfaceQuality = PlanetRenderQuality | 'low' | 'balanced' | 'high' | 'ultra';
+export type TerrainQualityLevel = 0 | 1 | 2 | 3;
+
+export function terrainQualityLevel(quality: PlanetSurfaceQuality = 'balanced'): TerrainQualityLevel {
+  if (quality === 'low') return 0;
+  if (quality === 'high') return 2;
+  if (quality === 'ultra') return 3;
+  return 1;
+}
+
+const SPHERE_SEGMENTS: Record<TerrainQualityLevel, readonly [number, number]> = {
+  0: [96, 64],
+  1: [128, 96],
+  2: [160, 112],
+  3: [192, 128],
+};
+
 export interface PlanetSurfaceData {
   planet: PlanetRenderView;
   overview?: PlanetOverviewView;
@@ -18,6 +37,8 @@ export interface PlanetSurfaceData {
 }
 
 interface SurfaceState {
+  radius: number;
+  qualityLevel: TerrainQualityLevel;
   overview: AtlasSet;
   local: AtlasSet;
   /** 单补片时的 local 图集本体（增量重建的上一版）；多补片为 undefined。 */
@@ -34,6 +55,7 @@ interface SurfaceState {
     swMapDimensions: { value: THREE.Vector2 };
     swLocalDimensions: { value: THREE.Vector2 };
     swOverviewDimensions: { value: THREE.Vector2 };
+    swSdfSupersample: { value: number };
     swTime: { value: number };
     /** 迷雾/测绘面纱开关（R20-A 图层「迷雾」）：0 = 不盖面纱，未探索格按已知地形显示。 */
     swFog: { value: number };
@@ -43,6 +65,7 @@ interface SurfaceState {
     swAlbedoArray: { value: THREE.DataArrayTexture };
     swPackedArray: { value: THREE.DataArrayTexture };
     swLavaEmissionMap: { value: THREE.Texture | null };
+    swNoiseTex: { value: THREE.DataTexture };
     swSoilWeights: { value: THREE.Vector3 };
     swBiomeTint: { value: THREE.Color };
     swBiomeSaturation: { value: number };
@@ -78,6 +101,57 @@ function sharedTerrainTextures() {
   return terrainTexturesPromise;
 }
 
+/**
+ * 256×256 预烘焙可平铺双通道 3D 噪声纹理（页面内共享单例，仅 256 KB 显存）：
+ * - R/G 分别存主白噪声平面及其 (+37, +17) 平移副本，着色器 1 次双线性采样即可算连续 3D Value Noise；
+ * - B/A 存第二组独立白噪声平面及其 (+37, +17) 副本，1 次采样可同时取 2 路独立 3D 噪声。
+ */
+let noiseTextureSingleton: THREE.DataTexture | null = null;
+function noiseHashByte(x: number, y: number, salt: number): number {
+  let h = Math.imul(x + 374761393, 668265263) ^ Math.imul(y + 1274126177, 2246822519) ^ salt;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) & 0xff;
+}
+function sharedNoiseTexture(): THREE.DataTexture {
+  if (!noiseTextureSingleton) {
+    const size = 256;
+    const mask = size - 1;
+    const planeA = new Uint8Array(size * size);
+    const planeB = new Uint8Array(size * size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const idx = y * size + x;
+        planeA[idx] = noiseHashByte(x, y, 0x9e3779b9);
+        planeB[idx] = noiseHashByte(x, y, 0x85ebca6b);
+      }
+    }
+    const rgba = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      const yShift = (y + 17) & mask;
+      for (let x = 0; x < size; x++) {
+        const xShift = (x + 37) & mask;
+        const src = y * size + x;
+        const shifted = yShift * size + xShift;
+        const out = src * 4;
+        rgba[out] = planeA[src];
+        rgba[out + 1] = planeA[shifted];
+        rgba[out + 2] = planeB[src];
+        rgba[out + 3] = planeB[shifted];
+      }
+    }
+    const tex = new THREE.DataTexture(rgba, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    noiseTextureSingleton = tex;
+  }
+  return noiseTextureSingleton;
+}
+
 /** 水法线贴图（512² webp）：独立于 DataArrayTexture 的普通 2D 图。 */
 let neutralNormalTexture: THREE.DataTexture | null = null;
 function neutralWaterNormal() {
@@ -90,9 +164,21 @@ function neutralWaterNormal() {
   return neutralNormalTexture;
 }
 
+/** 岩浆自发光默认 1×1 黑图：避免贴图加载完成前 sampler 为 null，加载完后直接替换 uniform 无需重编着色器。 */
+let neutralLavaTexture: THREE.DataTexture | null = null;
+function neutralLavaEmission() {
+  if (!neutralLavaTexture) {
+    neutralLavaTexture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
+    neutralLavaTexture.colorSpace = THREE.SRGBColorSpace;
+    neutralLavaTexture.wrapS = neutralLavaTexture.wrapT = THREE.RepeatWrapping;
+    neutralLavaTexture.needsUpdate = true;
+  }
+  return neutralLavaTexture;
+}
+
 let waterNormalPromise: Promise<THREE.Texture | null> | null = null;
 /** 最近一次场景下发的地表各向异性上限（供异步加载完成的水法线/岩浆贴图复用）。 */
-let terrainAnisotropyCap = 8;
+let terrainAnisotropyCap = 4;
 function loadWaterNormal() {
   if (!waterNormalPromise) {
     waterNormalPromise = new Promise((resolve) => {
@@ -115,7 +201,8 @@ function loadWaterNormal() {
   return waterNormalPromise;
 }
 
-export function createPlanetSurface(radius: number): PlanetSurface {
+export function createPlanetSurface(radius: number, quality: PlanetSurfaceQuality = 'balanced'): PlanetSurface {
+  const qualityLevel = terrainQualityLevel(quality);
   const empty = () => buildAtlas({ width: 1, height: 1, boundsX: 0, boundsY: 0, faceSize: 1, sample: () => ({ terrain: 'unknown', explored: false, visible: false }) });
   const overview = empty(), local = empty();
   const textures = placeholderTerrainTextures();
@@ -127,8 +214,11 @@ export function createPlanetSurface(radius: number): PlanetSurface {
     swOverviewHeat: { value: overview.heat }, swLocalHeat: { value: local.heat },
     swOverviewSdf: { value: overview.sdf }, swLocalSdf: { value: local.sdf },
     swAlbedoArray: { value: textures.albedo }, swPackedArray: { value: textures.packed },
-    swWaterNormal: { value: neutralWaterNormal() as THREE.Texture | null }, swLavaEmissionMap: { value: null as THREE.Texture | null },
+    swWaterNormal: { value: neutralWaterNormal() as THREE.Texture | null },
+    swLavaEmissionMap: { value: (textures.lavaEmissive ?? neutralLavaEmission()) as THREE.Texture | null },
+    swNoiseTex: { value: sharedNoiseTexture() },
     swMapDimensions: { value: new THREE.Vector2(3, 2) }, swLocalDimensions: { value: new THREE.Vector2(1, 1) }, swOverviewDimensions: { value: new THREE.Vector2(3, 2) },
+    swSdfSupersample: { value: SDF_SUPERSAMPLE },
     swTime: { value: 0 }, swFog: { value: 1 },
     swSoilWeights: { value: new THREE.Vector3(0.55, 0.25, 0.2) }, swBiomeTint: { value: new THREE.Color(1, 1, 1) },
     swBiomeSaturation: { value: 1 }, swBiomeBrightness: { value: 1 }, swBiomeIce: { value: 0 }, swSeed: { value: 0 },
@@ -138,6 +228,7 @@ export function createPlanetSurface(radius: number): PlanetSurface {
   };
   // 陆地/湿沙/冰面由天空 IBL 与打包粗糙度驱动真实物理高光；水面反射由解析本地天顶天空 + 太阳高光负责。
   const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88, metalness: 0.0, envMapIntensity: 0.52 });
+  material.defines = { SW_TERRAIN_QUALITY: qualityLevel };
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
     shader.vertexShader = shader.vertexShader
@@ -173,7 +264,8 @@ export function createPlanetSurface(radius: number): PlanetSurface {
       `)
       .replace('#include <normal_fragment_maps>', /* glsl */`
         #include <normal_fragment_maps>
-        // 1. 44 MB 打包法线贴图（对象空间三平面微法线）经星球旋转基转到视图空间。
+        #if SW_TERRAIN_QUALITY > 0
+        // 1. 打包法线贴图（对象空间三平面微法线）经星球旋转基转到视图空间。
         if (dot(swSurfaceNormalPerturb, swSurfaceNormalPerturb) > 1e-6) {
           vec3 swObjN = normalize(swP + swSurfaceNormalPerturb * 0.65);
           normal = normalize(swObjToView0 * swObjN.x + swObjToView1 * swObjN.y + swObjToView2 * swObjN.z);
@@ -185,7 +277,8 @@ export function createPlanetSurface(radius: number): PlanetSurface {
         vec3 swGradient = sign(swDet) * (dFdx(swHeightField) * swR1 + dFdy(swHeightField) * swR2);
         swGradient *= mix(0.65, swBumpDetail * 0.55, swKnown);
         normal = normalize(abs(swDet) * normal - swGradient);
-        // 3. 水面：双层三平面滚动波纹（通过星球旋转基转到视图空间，任意旋转下光照准确）。
+        #endif
+        // 3. 水面：滚动波纹（通过星球旋转基转到视图空间，任意旋转下光照准确）。
         if (swWaterMask > 0.001) {
           float swStrength = mix(0.16, 0.58, swWaveDetailOut);
           vec3 swWaterObjN = normalize(swP + swWaterNormalPerturb * swStrength);
@@ -194,28 +287,30 @@ export function createPlanetSurface(radius: number): PlanetSurface {
         }
       `);
   };
-  material.customProgramCacheKey = () => 'siliconworld-planet-surface-v8';
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 192, 128), material);
+  material.customProgramCacheKey = () => `siliconworld-planet-surface-v9-q${material.defines?.SW_TERRAIN_QUALITY ?? 1}`;
+  const [widthSegments, heightSegments] = SPHERE_SEGMENTS[qualityLevel];
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, widthSegments, heightSegments), material);
   // 阴影自遮挡会在球面斜角处把地表压成大面积灰绿斑（近景整片发暗），地表不接受阴影；
   // 建筑/单位仍正常投影到彼此上。
   mesh.receiveShadow = false;
   mesh.castShadow = false;
+  // 基底球 renderOrder = 0，晚于 local-curved-surface (renderOrder = -1) 绘制，利用硬件 Early-Z 消除局部重叠区双倍片元着色。
+  mesh.renderOrder = 0;
   mesh.name = 'player-visible-planet-surface';
-  const state: SurfaceState = { overview, local, uniforms };
+  const state: SurfaceState = { radius, qualityLevel, overview, local, uniforms };
   states.set(mesh, state);
-  // 纹理异步加载：同一个 DataArrayTexture 原地换数据，不需要重建材质，也不需要换引用。
+  // 纹理异步加载：同一个 DataArrayTexture 原地换数据，不需要重建材质，也不需要重编着色器。
   void sharedTerrainTextures().then(() => {
     if (sharedPlaceholder) setTerrainTexturesAnisotropy(sharedPlaceholder, terrainAnisotropyCap);
-    uniforms.swLavaEmissionMap.value = sharedPlaceholder?.lavaEmissive ?? null;
-    // 已编译的程序在下一次绘制时自动上传新数据（needsUpdate 已在加载器里置位）。
-    material.needsUpdate = true;
+    if (sharedPlaceholder?.lavaEmissive) {
+      uniforms.swLavaEmissionMap.value = sharedPlaceholder.lavaEmissive;
+    }
   });
   const refresh = (loaded: TerrainTextures) => {
     setTerrainTexturesAnisotropy(loaded, terrainAnisotropyCap);
     uniforms.swAlbedoArray.value = loaded.albedo;
     uniforms.swPackedArray.value = loaded.packed;
-    uniforms.swLavaEmissionMap.value = loaded.lavaEmissive;
-    material.needsUpdate = true;
+    if (loaded.lavaEmissive) uniforms.swLavaEmissionMap.value = loaded.lavaEmissive;
   };
   textureListeners.add(refresh);
   mesh.userData.terrainTextureRefresh = refresh;
@@ -225,8 +320,35 @@ export function createPlanetSurface(radius: number): PlanetSurface {
       uniforms.swWaterNormal.value = texture;
     }
   });
-  if (new URLSearchParams(window.location.search).get('terrainDebug') === '1') uniforms.swDebug.value = 1;
+  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('terrainDebug') === '1') {
+    uniforms.swDebug.value = 1;
+  }
   return mesh;
+}
+
+/**
+ * 切换地表渲染画质档位（low=0 / balanced=1 / high=2 / ultra=3）：
+ * 通过 `material.defines.SW_TERRAIN_QUALITY` + 动态 `customProgramCacheKey` 触发编译期分支切换，
+ * 并同步调整基底球体网格分段数。同档重复调用为安全 no-op。
+ */
+export function setPlanetSurfaceQuality(surface: THREE.Mesh, quality: PlanetSurfaceQuality): void {
+  const planetMesh = surface as PlanetSurface;
+  const state = states.get(planetMesh);
+  if (!state) return;
+  const nextLevel = terrainQualityLevel(quality);
+  if (state.qualityLevel === nextLevel) return;
+  state.qualityLevel = nextLevel;
+  const material = planetMesh.material;
+  material.defines = { ...(material.defines ?? {}), SW_TERRAIN_QUALITY: nextLevel };
+  material.needsUpdate = true;
+
+  const [widthSegments, heightSegments] = SPHERE_SEGMENTS[nextLevel];
+  const params = planetMesh.geometry.parameters;
+  if (params.widthSegments !== widthSegments || params.heightSegments !== heightSegments) {
+    const previousGeometry = planetMesh.geometry;
+    planetMesh.geometry = new THREE.SphereGeometry(state.radius, widthSegments, heightSegments);
+    previousGeometry.dispose();
+  }
 }
 
 export function updatePlanetSurface(mesh: PlanetSurface, { planet, overview, fog, fogLayer }: PlanetSurfaceData) {
@@ -248,7 +370,7 @@ export function updatePlanetSurface(mesh: PlanetSurface, { planet, overview, fog
     terrain: overview.terrain?.[y]?.[x] ?? 'unknown',
     explored: Boolean(overview.explored?.[y]?.[x]), visible: Boolean(overview.visible?.[y]?.[x]),
   } : unknown;
-  // 增量重建（审查 P2-3）：把上一版图集交给 buildAtlas，只重算变化格附近。
+  // 增量重建（审查 P2-3）：把上一版图集交给 buildAtlas，只重算变化格附近（内容未变时可能直接复用原对象）。
   const globalAtlas = buildAtlas({ width: overviewWidth, height: overviewHeight, boundsX: 0, boundsY: 0, faceSize: overviewWidth / 3, sample: sampleOverview, previous: state.overview });
   const patches = [{ bounds, terrain: planet.terrain, explored: effectiveFog?.explored, visible: effectiveFog?.visible, height: planet.height }, ...('surface_patches' in planet ? planet.surface_patches ?? [] : [])].slice(0, 7);
   const localWidth = Math.max(1, ...patches.map(p => p.bounds.width));
@@ -274,7 +396,11 @@ export function updatePlanetSurface(mesh: PlanetSurface, { planet, overview, fog
   }));
   const localAtlas = combineAtlases(localAtlases, packed, localWidth, localHeight);
   // 单补片时 combineAtlases 直接返回补片图集本身：这时它就是 local，不能 dispose（审查 P2-2）。
-  if (localAtlas !== localAtlases[0]) for (const atlas of localAtlases) disposeAtlas(atlas);
+  if (localAtlas !== localAtlases[0]) {
+    for (const atlas of localAtlases) {
+      if (atlas !== state.local) disposeAtlas(atlas);
+    }
+  }
   state.localPatches = localAtlas === localAtlases[0] ? [localAtlas] : undefined;
   state.uniforms.swPatchBounds.value.forEach((v, i) => {
     const p = packed[i];
@@ -282,7 +408,9 @@ export function updatePlanetSurface(mesh: PlanetSurface, { planet, overview, fog
     v.set(p.bounds.x / planet.map_width, p.bounds.y / planet.map_height, p.bounds.width / planet.map_width, p.bounds.height / planet.map_height);
     state.uniforms.swPatchUV.value[i].set(0, p.offset / localHeight, p.bounds.width / localWidth, p.bounds.height / localHeight);
   });
-  disposeAtlas(state.overview); disposeAtlas(state.local);
+  // 若 buildAtlas 走内容等价快路径直接复用 previous，严禁误 dispose 当前仍在用的纹理！
+  if (globalAtlas !== state.overview) disposeAtlas(state.overview);
+  if (localAtlas !== state.local) disposeAtlas(state.local);
   state.overview = globalAtlas;
   state.local = localAtlas;
   state.uniforms.swOverviewColor.value = globalAtlas.color;
@@ -296,6 +424,7 @@ export function updatePlanetSurface(mesh: PlanetSurface, { planet, overview, fog
   state.uniforms.swMapDimensions.value.set(planet.map_width, planet.map_height);
   state.uniforms.swLocalDimensions.value.set(localWidth, localHeight);
   state.uniforms.swOverviewDimensions.value.set(overviewWidth, overviewHeight);
+  state.uniforms.swSdfSupersample.value = SDF_SUPERSAMPLE;
   // 群落（按星球 kind + ID 种子）：不同星球在沉稳矿岩基底上呈现克制的冷暖微偏（修复旧版 hue≈0 落到纯红橙的偏色）。
   const profile = biomeProfile(planet.kind, planet.planet_id);
   state.uniforms.swSoilWeights.value.set(...profile.soilWeights);
@@ -313,7 +442,7 @@ export function updatePlanetSurface(mesh: PlanetSurface, { planet, overview, fog
 /** 把多补片图集按行拼成一张（每张 RGBA8 1024 级像素；仅在地表数据变化时调用）。 */
 function combineAtlases(atlases: AtlasSet[], packed: { offset: number; bounds: { width: number; height: number } }[], width: number, height: number): AtlasSet {
   if (atlases.length === 1) return atlases[0];
-  // 逐格图集（最近邻）与 SDF（每格 4×4 超采样、线性过滤）分辨率不同，分开拼。
+  // 逐格图集（最近邻）与 SDF（按 SDF_SUPERSAMPLE 超采样、线性过滤）分辨率不同，分开拼。
   const make = (pick: (atlas: AtlasSet) => THREE.DataTexture, scale: number, linear: boolean) => {
     const bytes = new Uint8Array(width * scale * height * scale * 4);
     atlases.forEach((atlas, index) => {
@@ -351,7 +480,7 @@ export function disposePlanetSurface(mesh: PlanetSurface) {
     disposeAtlas(state.overview); disposeAtlas(state.local);
     const refresh = mesh.userData.terrainTextureRefresh as ((textures: TerrainTextures) => void) | undefined;
     if (refresh) textureListeners.delete(refresh);
-    // 纹理库是跨星球共享的：这里不 dispose，只解除监听。
+    // 纹理库与预烘焙噪声图是跨星球共享的：这里不 dispose，只解除监听。
     states.delete(mesh);
   }
   mesh.geometry.dispose();
@@ -379,7 +508,7 @@ export function updatePlanetSurfaceView(mesh: PlanetSurface, sunObject: THREE.Ve
   state.uniforms.swCameraObject.value.copy(cameraObject);
 }
 
-/** 同步地表三平面纹理与水法线的各向异性过滤（由画质档位与 GPU 上限决定）。 */
+/** 同步地表三平面纹理与水法线的各向异性过滤（不触发 88MB DataArrayTexture 重新上传）。 */
 export function setPlanetSurfaceAnisotropy(mesh: PlanetSurface, anisotropy: number) {
   const cap = Math.max(1, Math.round(anisotropy));
   terrainAnisotropyCap = cap;
@@ -388,7 +517,6 @@ export function setPlanetSurfaceAnisotropy(mesh: PlanetSurface, anisotropy: numb
   const waterNormal = state?.uniforms.swWaterNormal.value;
   if (waterNormal && waterNormal.anisotropy !== cap) {
     waterNormal.anisotropy = cap;
-    waterNormal.needsUpdate = true;
   }
 }
 

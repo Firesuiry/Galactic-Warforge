@@ -1,11 +1,22 @@
 import { surfaceFace, surfaceOffset } from '@shared/surface';
-import type { PlanetSceneView } from '@shared/types';
 import * as THREE from 'three';
 import { getBuildingFootprint, getFogState, type PlanetRenderView } from '../model';
 import { tileNormal, surfaceTileSize } from './projection';
-import type { PlanetSurfaceData } from './terrain';
+import {
+  terrainQualityLevel,
+  type PlanetSurfaceData,
+  type PlanetSurfaceQuality,
+  type TerrainQualityLevel,
+} from './terrain';
 
 const RELIEF_TERRAINS = new Set(['blocked', 'rock', 'mountain', 'mountains']);
+
+const LOCAL_SURFACE_QUALITY: Record<TerrainQualityLevel, { maxSubdiv: number; density: number }> = {
+  0: { maxSubdiv: 64, density: 1.0 },
+  1: { maxSubdiv: 112, density: 1.0 },
+  2: { maxSubdiv: 176, density: 1.5 },
+  3: { maxSubdiv: 256, density: 2.0 },
+};
 
 function reliefNoise(x: number, y: number) {
   const cell = (a: number, b: number) => {
@@ -59,7 +70,6 @@ export function createTerrainRelief({ planet, fog }: PlanetSurfaceData, radius: 
   // 实体占地（建筑/单位/资源）也把掩码压到 0：相邻建筑的地面必须保持水平（贴地建造的契约）。
   const rockAt = (x: number, y: number) => fieldAt(rockCells, x, y) * (1 - fieldAt(occupied, x, y));
   const positions: number[] = [], colors: number[] = [], opacity: number[] = [], indices: number[] = [];
-  // 颜色对齐地表玄武岩（暗冷灰），不再是浅灰白——浅色台地在暗草地上就是一片方格。
   // 颜色对齐地表玄武岩（冷灰），比草地略亮一点以读出起伏，不再是暖褐。
   const isIce = planet.kind === 'ice';
   const low = new THREE.Color(isIce ? '#5c7280' : '#2c3035');
@@ -165,35 +175,54 @@ export function createTerrainRelief({ planet, fog }: PlanetSurfaceData, radius: 
  * 服务端 scene.height 不抬升地面：建筑/单位/资源与拾取都锚在数学球面上，抬升会把它们埋进地里。
  * A fixed global sphere alone sags by several tile heights on very large worlds.
  * Material is owned by the global surface; this mesh owns only its geometry.
+ *
+ * 性能优化：
+ * - 按画质档位控制局部网格细分上限（low: 64 / balanced: 112 / high: 176 / ultra: 256），
+ *   大幅削减顶点着色与光栅化小三角形压力；
+ * - 设置 `renderOrder = -1` 使其早于基底球（`renderOrder = 0`）绘制：由于局部曲面严格贴合
+ *   数学球面半径、更靠近相机，硬件 Early-Z 会自动剔除基底球被覆盖区域的全部片元，消除 2× Overdraw。
  */
-export function createLocalSurface(planet: PlanetRenderView, radius: number, material: THREE.MeshStandardMaterial) {
+export function createLocalSurface(
+  planet: PlanetRenderView,
+  radius: number,
+  material: THREE.MeshStandardMaterial,
+  quality: PlanetSurfaceQuality = 'balanced',
+) {
   if (!('bounds' in planet)) return null;
   if (planet.surface.face_size * 3 <= 512) return null;
+  const qualityLevel = terrainQualityLevel(quality);
+  const { maxSubdiv, density } = LOCAL_SURFACE_QUALITY[qualityLevel];
   const positions: number[] = [], normals: number[] = [], indices: number[] = [];
   const size = planet.surface.face_size;
-  for (const b of [planet.bounds, ...(planet.surface_patches ?? []).map(p=>p.bounds)]) for (let face = 0; face < 6; face++) {
+  for (const b of [planet.bounds, ...(planet.surface_patches ?? []).map(p => p.bounds)]) for (let face = 0; face < 6; face++) {
     const left = Math.max(b.x, face % 3 * size), top = Math.max(b.y, Math.floor(face / 3) * size);
     const right = Math.min(b.x + b.width, (face % 3 + 1) * size), bottom = Math.min(b.y + b.height, (Math.floor(face / 3) + 1) * size);
     if (right <= left || bottom <= top) continue;
-    const nx = Math.min(320, Math.ceil((right-left)*2)), ny = Math.min(320, Math.ceil((bottom-top)*2));
+    const nx = Math.min(maxSubdiv, Math.max(1, Math.ceil((right - left) * density)));
+    const ny = Math.min(maxSubdiv, Math.max(1, Math.ceil((bottom - top) * density)));
     const start = positions.length / 3;
     for (let y = 0; y <= ny; y++) for (let x = 0; x <= nx; x++) {
-      const tx = left-.5+x/nx*(right-left), ty = top-.5+y/ny*(bottom-top);
-      const normal = tileNormal({x:tx,y:ty},planet.surface.face_size,face);
-      normals.push(normal.x,normal.y,normal.z);
-      positions.push(normal.x*radius,normal.y*radius,normal.z*radius);
+      const tx = left - .5 + x / nx * (right - left), ty = top - .5 + y / ny * (bottom - top);
+      const normal = tileNormal({ x: tx, y: ty }, planet.surface.face_size, face);
+      normals.push(normal.x, normal.y, normal.z);
+      positions.push(normal.x * radius, normal.y * radius, normal.z * radius);
     }
     for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
-      const a=start+y*(nx+1)+x,c=a+nx+1;
-      indices.push(a,c,a+1,a+1,c,c+1);
+      const a = start + y * (nx + 1) + x, c = a + nx + 1;
+      indices.push(a, c, a + 1, a + 1, c, c + 1);
     }
   }
+  if (positions.length === 0) return null;
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   geometry.setIndex(indices);
   geometry.computeBoundingSphere();
   const mesh = new THREE.Mesh(geometry, material);
-  mesh.name = 'local-curved-surface'; mesh.receiveShadow = true;
+  mesh.name = 'local-curved-surface';
+  mesh.castShadow = false;
+  mesh.receiveShadow = qualityLevel > 0;
+  // 先于基底球 (renderOrder = 0) 写入深度缓冲，让 GPU 硬件 Early-Z 跳过基底球重叠区域的重型片元着色。
+  mesh.renderOrder = -1;
   return mesh;
 }
