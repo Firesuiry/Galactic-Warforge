@@ -63,6 +63,7 @@ import { LogisticsDirectionMarks, disposeLogisticsTextures } from './three/logis
 import { beltDeadEnds } from './sorter-filter';
 import { blockedBeltMarks } from './belt-blocked-marks';
 import { logisticsArrows, stepTile, buildGhostDirection, directionVector, isCardinalDirection, sorterGhostDirections, type CardinalDirection } from './logistics-direction';
+import { resolveCollectorBeltStart } from './belt-stroke';
 import { assessBuildTiles, shouldBlockBuildLocally } from './build-workflow';
 import { isPowerPoleBuilding, POWER_POLE_DEFAULT_SPACING } from './chain-build';
 import { describeMiningCoverage } from './mining-coverage';
@@ -81,6 +82,8 @@ import { BuildGhostHolo, type DemolishTarget, type PathGhostItem, type PowerLink
 import { OptimisticVfx } from './three/vfx/optimistic-vfx';
 import type { ParticleSystem } from './three/vfx/particles';
 import { hashUnitId, squadLayouts, unitHeading, unitSways } from './three/unit-formation';
+import { UnitMotionEngine, type UnitAuthoritativeInput, type UnitMotionSample, type UnitMotionWorld } from './three/unit-motion';
+import { subscribeOptimisticMove } from './optimistic-move';
 import { buildSelectionItems, buildMarqueeCandidates, buildHoloTasks, buildSupplyAuras, buildPowerGridLinks, buildLogisticsHubs, buildLogisticsUnits } from './three/vfx/scene-bridge';
 import { ribbonGeometry } from './three/surface-ribbon';
 import { ConstructionProgressOverlay, DetectionOverlay, RangeCircleOverlay, constructionBarProgress, footprintCenterTile, type RangeCircleItem } from './three/tactical-overlays';
@@ -100,6 +103,8 @@ export interface PlanetThreeData {
   fog?: FogMapView | PlanetSceneView;
   overview?: PlanetOverviewView;
   runtime?: PlanetRuntimeView;
+  /** 服务端每秒 tick 速率（/games/current max_tick_rate，驱动本地预测步进速度）。 */
+  tickRate?: number;
   networks?: PlanetNetworksView;
   catalog?: CatalogView;
   playerId?: string;
@@ -143,6 +148,7 @@ const FRONT = new THREE.Vector3(0, 0, 1);
 /** 单位朝向/行军摆动的局部轴（每帧复用，不新建对象）。 */
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 const RIGHT_AXIS = new THREE.Vector3(1, 0, 0);
+const FORWARD_AXIS = new THREE.Vector3(0, 0, 1);
 /** 星球球心（世界原点）：太阳光晕的遮挡测试用。 */
 const PLANET_CENTER = new THREE.Vector3(0, 0, 0);
 /** 传送带 ghost 的流向箭头色（沿用旧版的琥珀色）。 */
@@ -164,6 +170,8 @@ interface MovingEntry {
   target: THREE.Vector3;
   signature: string;
   baseScale: THREE.Vector3;
+  /** 对应 planet.units 中的单位 ID（由 UnitMotionEngine 驱动球面平滑移动与本地预测）。 */
+  unitId?: string;
   yaw?: number;
   yawTarget?: number;
   sway?: number;
@@ -171,6 +179,8 @@ interface MovingEntry {
   phase?: number;
   bar?: { bg: THREE.Sprite; fg: THREE.Sprite; tag?: THREE.Sprite };
   operatorTag?: { sprite: THREE.Sprite; text: string };
+  /** 飞行模式底部推进器微光（按需创建，贴地/冻结时隐藏）。 */
+  thruster?: THREE.Mesh;
 }
 
 /** 相邻两格的行进方向（拖拽路径缺方向时补）。跨面边界上 dx/dy 不是 ±1，按主轴取近似。 */
@@ -246,6 +256,7 @@ export class PlanetThreeScene {
   private readonly conveyorGhost = new ConveyorGeometry({ ghost: true });
   /** 分拣器/分流器顶面方向箭头（全网络合并 1 draw）+ 过滤物品标签。 */
   private readonly logisticsMarks = new LogisticsDirectionMarks();
+  private lastVisibleBuildings: Building[] = [];
   private readonly activity = new IndustrialActivity(this.world, RADIUS);
   // 太阳：黄金时刻暖琥珀主光（~29° 仰角，1.8× 建筑长阴影），搭配冷钢蓝轮廓光与接地 IBL 雕塑工厂群宏伟体量。
   private readonly sunlight = new THREE.DirectionalLight(ENVIRONMENT.sun, SUN_RIG.sunIntensity);
@@ -279,6 +290,7 @@ export class PlanetThreeScene {
   private onDragStateChangeCb: ((dragging: boolean) => void) | null = null;
   private onMiddleClickCb: ((tile: TilePoint, buildingId?: string) => void) | null = null;
   private onContextClickCb: ((tile: TilePoint | null) => void) | null = null;
+  private onMechaSyncTargetCb: ((unitId: string, tile: TilePoint) => void) | null = null;
   private lastRightPointerUpAt = -Infinity;
   private pointerDragging = false;
   private lastCameraEmitAt = 0;
@@ -288,6 +300,16 @@ export class PlanetThreeScene {
   /** 拖拽角速度（rad/s），松手时交给惯性。 */
   private dragVelocity = { x: 0, y: 0, at: 0 };
   private readonly moving = new Map<string, MovingEntry>();
+  /** 纯客户端单位本地预测 + 60fps 球面平滑插值与软纠偏引擎。 */
+  private readonly unitMotion = new UnitMotionEngine();
+  private readonly activeMoveTokens = new Map<string, string>();
+  private lastMotionPlanetId = '';
+  /** WASD 连续直控机甲状态（由 PlanetMapThree 实时写入，animate 帧循环按当前相机朝向喂入引擎）。 */
+  private mechaDrive: { unitId: string; x: number; y: number } | null = null;
+  /** 最近一次由 WASD 操控的机甲 ID（用于消费松键后的最终同步格与平滑镜头跟随）。 */
+  private activeDirectMechaId: string | null = null;
+  /** 是否启用机甲相机平滑跟随（WASD 按下自动开启，手动拖拽/方向键平移时自动让出控制权）。 */
+  private followDirectMecha = false;
   private readonly staticEntities = new Map<string, { group: THREE.Group; signature: string }>();
   private readonly linkSignatures = new Map<string, string>();
   private frozen = new URLSearchParams(window.location.search).has('freeze');
@@ -341,6 +363,32 @@ export class PlanetThreeScene {
       origins: spec.origins,
       frozen: this.frozen || this.reducedMotion.matches,
     });
+  });
+  private readonly unsubscribeOptimisticMove = subscribeOptimisticMove(event => {
+    if (this.destroyed || !this.data) return;
+    if (event.type === 'predict') {
+      if (this.data.planet.planet_id !== event.planetId) return;
+      const world = this.buildUnitMotionWorld();
+      for (const unitId of event.unitIds) {
+        const started = this.unitMotion.predictMove(unitId, event.target, world, event.commandId, this.frozen);
+        if (started) this.activeMoveTokens.set(unitId, event.commandId);
+      }
+      return;
+    }
+    if (event.commandId === '*') {
+      for (const unitId of event.unitIds ?? []) {
+        const token = this.activeMoveTokens.get(unitId);
+        if (token) {
+          this.unitMotion.cancelPrediction(token);
+          this.activeMoveTokens.delete(unitId);
+        }
+      }
+      return;
+    }
+    this.unitMotion.cancelPrediction(event.commandId);
+    for (const [unitId, token] of this.activeMoveTokens) {
+      if (token === event.commandId) this.activeMoveTokens.delete(unitId);
+    }
   });
   /** 3D 建筑全息建造预览（单建筑剪影、端口箭头、矿脉高亮、候选电网弧、多格路径、分拣器弧、拆除线框）。 */
   private readonly buildGhostHolo: BuildGhostHolo;
@@ -501,7 +549,7 @@ export class PlanetThreeScene {
   private hoverRaf = 0;
   private lastHover: TilePoint | null = null;
   private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  private readonly motionScratch = { from: new THREE.Vector3(), to: new THREE.Vector3(), up: new THREE.Vector3(), rotation: new THREE.Quaternion(), identity: new THREE.Quaternion(), yaw: new THREE.Quaternion(), pitch: new THREE.Quaternion() };
+  private readonly motionScratch = { from: new THREE.Vector3(), to: new THREE.Vector3(), up: new THREE.Vector3(), rotation: new THREE.Quaternion(), identity: new THREE.Quaternion(), yaw: new THREE.Quaternion(), pitch: new THREE.Quaternion(), roll: new THREE.Quaternion(), basis: new THREE.Matrix4(), baseQuat: new THREE.Quaternion(), camRight: new THREE.Vector3(), camUp: new THREE.Vector3(), worldInv: new THREE.Quaternion() };
   private readonly surfaceViewScratch = { sun: new THREE.Vector3(), camera: new THREE.Vector3(), inverse: new THREE.Quaternion() };
   /** 分拣器电磁夹抓放脉冲零分配消费队列与当前镜头聚焦法线（world 局部空间）。 */
   private readonly sorterFlashScratch: SorterTransferFlash[] = [];
@@ -1325,6 +1373,10 @@ export class PlanetThreeScene {
     for (const [layer, group] of this.groupByLayer) group.visible = interaction.layers[layer as keyof PlanetLayerVisibility] ?? true;
     this.vfx.setPowerGridVisible(interaction.layers.power);
     this.vfx.setLogisticsDronesVisible(interaction.layers.logistics);
+    if (this.data) {
+      const highlightCollectorPorts = interaction.interactionMode.kind === 'build' && interaction.interactionMode.buildingType.startsWith('conveyor_belt');
+      this.logisticsMarks.refresh(this.lastVisibleBuildings, this.data.planet.surface.face_size, RADIUS, highlightCollectorPorts);
+    }
     this.updateMarks();
     this.renderer.domElement.style.cursor = interaction.interactionMode.kind === 'inspect' ? 'grab' : 'crosshair';
   }
@@ -1446,8 +1498,11 @@ export class PlanetThreeScene {
     );
     this.conveyors.refresh(visibleBuildings, planet.surface.face_size, RADIUS);
     this.layer('buildings').add(this.conveyors.group);
-    // 分拣器/分流器顶面箭头：方向取自服务端 sorter/splitter 配置，合并成 1 个 draw。
-    this.logisticsMarks.refresh(visibleBuildings, planet.surface.face_size, RADIUS);
+    // 分拣器/分流器顶面箭头与采集建筑专属出料口标识：铺带模式高亮出料接口，合并成 1 个 draw。
+    this.lastVisibleBuildings = visibleBuildings;
+    const highlightCollectorPorts = this.interaction?.interactionMode.kind === 'build'
+      && this.interaction.interactionMode.buildingType.startsWith('conveyor_belt');
+    this.logisticsMarks.refresh(visibleBuildings, planet.surface.face_size, RADIUS, Boolean(highlightCollectorPorts));
     this.logisticsMarks.refreshLabels(visibleBuildings, planet.surface.face_size, RADIUS, itemId => {
       const entry = getItemCatalogEntry(this.data?.catalog, itemId);
       const name = getItemDisplayName(this.data?.catalog, itemId);
@@ -1546,11 +1601,20 @@ export class PlanetThreeScene {
     this.dynamicBatches.refresh(batchEntries);
 
     const movingKeys = new Set<string>();
-    const move = (id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne = false, normal?: THREE.Vector3, altitude?: number, motion?: { heading?: number | null; sway?: number; phase?: number }) => {
+    const move = (id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne = false, normal?: THREE.Vector3, altitude?: number, motion?: { heading?: number | null; sway?: number; phase?: number; unitId?: string }) => {
       movingKeys.add(id);
       this.trackMotion(id, type, faction, position, layer, scale, airborne, normal, altitude, motion);
     };
     const fogHostile = this.data.darkFogHostile ?? false;
+    if (planet.planet_id !== this.lastMotionPlanetId) {
+      this.unitMotion.clear();
+      this.activeMoveTokens.clear();
+      this.mechaDrive = null;
+      this.activeDirectMechaId = null;
+      this.followDirectMecha = false;
+      this.lastMotionPlanetId = planet.planet_id;
+    }
+    const motionInputs: UnitAuthoritativeInput[] = [];
     // 部队观感：行军军团（attack/retreat 有目标）按成员名单排出楔形槽位；
     // 交火中的单位（attack_target / combat_anchor）不吃槽位，保持真实站位。
     const layouts = squadLayouts(planet.units ?? {}, runtime?.combat_squads);
@@ -1559,16 +1623,33 @@ export class PlanetThreeScene {
         const faction = unitFaction(unit, playerId, fogHostile);
         const layout = layouts.get(unit.id);
         const engaged = Boolean(unit.attack_target || unit.combat_anchor);
+        const phase = hashUnitId(unit.id);
+        const heading = unitHeading(unit, {
+          target: this.resolveAttackTargetPosition(unit.attack_target) ?? unit.combat_anchor,
+          slotHeading: layout?.heading,
+        });
         // 细分网格：单位占 1 cell（士兵站在小格里，不再占旧的一大格），模型按 cell 的 .72 缩放。
         // 编队偏移是纯渲染：authority position 不动，点击/选择/战斗锚点仍按真位置走。
         const renderPosition = layout && !engaged ? layout.slot : unit.position;
+        motionInputs.push({
+          id: unit.id,
+          position: { x: renderPosition.x, y: renderPosition.y },
+          authoritativeTile: { x: Math.round(unit.position.x), y: Math.round(unit.position.y) },
+          domain: unit.domain,
+          moveSpeed: unit.move_speed,
+          path: unit.path,
+          pathIndex: unit.path_index,
+          moveProgress: unit.move_progress,
+          blockedTicks: unit.blocked_ticks,
+          orderPos: unit.order_pos ?? null,
+          preferredHeading: heading,
+          idleHeading: (phase - 0.5) * 0.5,
+        });
         move(`unit:${unit.id}`, unit.type, faction, renderPosition, 'units', .72, false, undefined, undefined, {
-          heading: unitHeading(unit, {
-            target: this.resolveAttackTargetPosition(unit.attack_target) ?? unit.combat_anchor,
-            slotHeading: layout?.heading,
-          }),
+          heading,
           sway: unitSways(unit.type) ? 1 : 0,
-          phase: hashUnitId(unit.id),
+          phase,
+          unitId: unit.id,
         });
         // 血条（C2）：头顶 billboard，受击比例实时更新，按阵营着色；中立黑雾头顶挂「中立」标签
         this.syncUnitBar(this.moving.get(`unit:${unit.id}`), unit, faction);
@@ -1586,6 +1667,14 @@ export class PlanetThreeScene {
             material.color.set(getItemColorValue(cargo.item_id, getItemCatalogEntry(this.data.catalog, cargo.item_id)?.color));
           }
         }
+      }
+    }
+    this.unitMotion.syncAuthoritative(motionInputs, this.buildUnitMotionWorld(), this.frozen);
+    for (const input of motionInputs) {
+      const entry = this.moving.get(`unit:${input.id}`);
+      const sample = this.unitMotion.getSample(input.id);
+      if (entry && sample) {
+        this.applyUnitMotionSample(entry, sample, 0, 0, this.reducedMotion.matches);
       }
     }
     for (const enemy of runtime?.enemy_forces ?? []) {
@@ -1939,18 +2028,147 @@ export class PlanetThreeScene {
     return null;
   }
 
-  private trackMotion(id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne: boolean, normal?: THREE.Vector3, altitude?: number, motion?: { heading?: number | null; sway?: number; phase?: number }) {
+  private buildUnitMotionWorld(): UnitMotionWorld {
+    const data = this.data!;
+    const planet = data.planet;
+    const groundMap = this.groundMap;
+    return {
+      faceSize: planet.surface.face_size,
+      tickRate: data.tickRate && data.tickRate > 0 ? data.tickRate : 10,
+      isTileBlocked: (x: number, y: number): boolean => {
+        const rx = Math.round(x);
+        const ry = Math.round(y);
+        if (groundMap?.has(`${rx}:${ry}`)) return true;
+        const terrain = getTerrainTile(planet, rx, ry);
+        return terrain === 'water' || terrain === 'blocked' || terrain === 'lava';
+      },
+    };
+  }
+
+  private applyUnitMotionSample(
+    entry: MovingEntry,
+    sample: UnitMotionSample,
+    dt: number,
+    seconds: number,
+    reducedMotion: boolean,
+  ) {
+    if (!this.data) return;
+    const faceSize = this.data.planet.surface.face_size;
+    const tileScale = this.tileScale();
+    const { from, yaw, pitch, roll, basis, baseQuat } = this.motionScratch;
+    from.set(sample.normal.x, sample.normal.y, sample.normal.z).normalize();
+    const altitudeLift = this.frozen ? 0 : Math.max(0, sample.altitudeOffset);
+    const radius = RADIUS + tileScale * (0.025 + altitudeLift);
+    entry.group.position.copy(from).multiplyScalar(radius);
+    entry.target.copy(entry.group.position);
+    const frame = tileFrame(sample.tile, faceSize);
+    const { to: eastProj, up: southProj } = this.motionScratch;
+    eastProj.copy(frame.east).addScaledVector(from, -frame.east.dot(from)).normalize();
+    southProj.crossVectors(eastProj, from).normalize();
+    basis.makeBasis(eastProj, from, southProj);
+    baseQuat.setFromRotationMatrix(basis);
+    baseQuat.multiply(yaw.setFromAxisAngle(UP_AXIS, sample.heading));
+    entry.yaw = sample.heading;
+    entry.yawTarget = sample.heading;
+    entry.group.quaternion.copy(baseQuat);
+
+    // 飞行模式采用引擎输出的加速前倾 pitch 与转向侧倾 bank；贴地步行保留步态摇摆 sway。
+    if (!this.frozen && !reducedMotion && (sample.flight || altitudeLift > 0.05)) {
+      if (Math.abs(sample.pitch) > 1e-5) {
+        entry.group.quaternion.multiply(pitch.setFromAxisAngle(RIGHT_AXIS, sample.pitch));
+      }
+      if (Math.abs(sample.bank) > 1e-5) {
+        entry.group.quaternion.multiply(roll.setFromAxisAngle(FORWARD_AXIS, sample.bank));
+      }
+      entry.pitch = 0;
+    } else if (entry.sway) {
+      const wanted = this.frozen || reducedMotion
+        ? 0
+        : sample.moving
+          ? Math.sin(seconds * 6 + (entry.phase ?? 0) * Math.PI * 2) * 0.085
+          : 0;
+      let next = dt > 0
+        ? (entry.pitch ?? 0) + (wanted - (entry.pitch ?? 0)) * Math.min(1, dt * 10)
+        : wanted;
+      if (Math.abs(next - wanted) < 1e-4) next = wanted;
+      entry.pitch = next;
+      if (Math.abs(next) > 1e-6) {
+        entry.group.quaternion.multiply(pitch.setFromAxisAngle(RIGHT_AXIS, next));
+      }
+    }
+
+    this.syncFlightThruster(entry, sample, altitudeLift, seconds, reducedMotion);
+
+    if (entry.unitId) {
+      this.vfx.updateSelectedUnitPose(entry.unitId, from, baseQuat);
+    }
+  }
+
+  /** 飞行模式底部推进器微光：随飞行高度与移动状态平滑显现/脉冲，贴地或冻结时完全隐藏。 */
+  private syncFlightThruster(
+    entry: MovingEntry,
+    sample: UnitMotionSample,
+    altitudeLift: number,
+    seconds: number,
+    reducedMotion: boolean,
+  ) {
+    const visible = !this.frozen && (sample.flight || altitudeLift > 0.06);
+    if (!visible) {
+      if (entry.thruster) entry.thruster.visible = false;
+      return;
+    }
+    if (!entry.thruster) {
+      const geom = new THREE.ConeGeometry(0.22, 0.55, 10, 1, true);
+      geom.rotateX(Math.PI);
+      geom.translate(0, -0.28, 0);
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x5cecff,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+      });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.name = 'mecha-flight-thruster';
+      mesh.renderOrder = 14;
+      entry.group.add(mesh);
+      entry.thruster = mesh;
+    }
+    entry.thruster.visible = true;
+    const intensity = Math.min(1, Math.max(0.25, altitudeLift / 1.35));
+    const pulse = reducedMotion ? 1 : 0.88 + 0.16 * Math.sin(seconds * 22 + (entry.phase ?? 0) * 6.28);
+    const boost = sample.moving ? 1.25 : 0.85;
+    entry.thruster.scale.set(0.95 * intensity, intensity * boost * pulse, 0.95 * intensity);
+    (entry.thruster.material as THREE.MeshBasicMaterial).opacity = 0.72 * intensity;
+  }
+
+  /** 只读查询单位当前平滑视觉状态（供调试/自动化验证采样）。 */
+  getUnitVisualState(unitId: string): (UnitMotionSample & { worldPos: [number, number, number] }) | null {
+    const sample = this.unitMotion.getSample(unitId);
+    if (!sample) return null;
+    const entry = this.moving.get(`unit:${unitId}`);
+    const pos = entry?.group.position;
+    return {
+      ...sample,
+      worldPos: pos ? [pos.x, pos.y, pos.z] : [sample.normal.x * RADIUS, sample.normal.y * RADIUS, sample.normal.z * RADIUS],
+    };
+  }
+
+  private trackMotion(id: string, type: string, faction: UnitFaction, position: Position, layer: string, scale: number, airborne: boolean, normal?: THREE.Vector3, altitude?: number, motion?: { heading?: number | null; sway?: number; phase?: number; unitId?: string }) {
     const signature = JSON.stringify([type, faction, layer]);
     let entry = this.moving.get(id);
     if (entry && entry.signature !== signature) { this.removeModel(entry.group); this.moving.delete(id); entry = undefined; }
     const previousPosition = entry?.group.position.clone();
     if (!entry) {
       const group = this.industrial.unit(type, faction);
-      entry = { group, target: new THREE.Vector3(), signature, baseScale: group.scale.clone() };
+      entry = { group, target: new THREE.Vector3(), signature, baseScale: group.scale.clone(), unitId: motion?.unitId };
       // 无朝向的单位按 id 给一点静止朝向抖动，避免整排同向罚站（新建即写入）。
       if (motion?.heading == null && motion?.phase != null) entry.yaw = (motion.phase - 0.5) * 0.5;
       this.moving.set(id, entry);
     }
+    if (motion?.unitId !== undefined) entry.unitId = motion.unitId;
     if (motion?.heading != null) entry.yawTarget = motion.heading;
     if (motion?.sway != null) entry.sway = motion.sway;
     if (motion?.phase != null) entry.phase = motion.phase;
@@ -2276,6 +2494,16 @@ export class PlanetThreeScene {
       data.planet.surface.face_size,
       this.vfx.currentTime,
     );
+    // 同步选框重建后立刻贴合移动中单位的平滑姿态，避免单帧闪回权威格。
+    const selectedUnitIds = new Set<string>(interaction.selectedUnits ?? []);
+    if (interaction.selected?.kind === 'unit') selectedUnitIds.add(interaction.selected.id);
+    for (const unitId of selectedUnitIds) {
+      const entry = this.moving.get(`unit:${unitId}`);
+      const sample = this.unitMotion.getSample(unitId);
+      if (entry && sample) {
+        this.applyUnitMotionSample(entry, sample, 0, 0, this.reducedMotion.matches);
+      }
+    }
   }
 
   /**
@@ -2392,12 +2620,18 @@ export class PlanetThreeScene {
     }
 
     // 修复 runtime 透传缺陷：施工预留任务（runtime.construction_tasks）同样把 3D 全息幽灵染红。
-    const elevation = mode.elevation ?? 0;
+    const isBeltGhost = mode.buildingType.startsWith('conveyor_belt');
+    const rawElevation = mode.elevation ?? 0;
+    const collectorSnap = isBeltGhost && rawElevation === 0
+      ? resolveCollectorBeltStart(hovered, Object.values(data.planet.buildings ?? {}), faceSize, data.playerId, 0)
+      : null;
+    const ghostTile = collectorSnap ? collectorSnap.tile : hovered;
+    const elevation = collectorSnap ? 0 : rawElevation;
     const assessment = assessBuildTiles(
       data.catalog,
       mode.buildingType,
       data.planet,
-      { ...hovered, z: 0 },
+      { ...ghostTile, z: 0 },
       data.playerId,
       mode.rotation,
       data.inventory,
@@ -2408,14 +2642,16 @@ export class PlanetThreeScene {
     const catalogEntry = getBuildingCatalogEntry(data.catalog, mode.buildingType);
     const footprint = assessment?.footprint ?? catalogEntry?.footprint ?? { width: 1, height: 1 };
     const valid = !shouldBlockBuildLocally(assessment);
-    const ghostDirection = buildGhostDirection(mode.buildingType, mode.direction, mode.rotation);
+    const ghostDirection = collectorSnap
+      ? collectorSnap.direction
+      : buildGhostDirection(mode.buildingType, mode.direction, mode.rotation);
 
     this.buildGhostHolo.setSingleGhost({
       buildingType: mode.buildingType,
-      tile: hovered,
+      tile: ghostTile,
       footprint,
       rotation: mode.rotation ?? 0,
-      direction: mode.buildingType.startsWith('conveyor_belt') ? ghostDirection : null,
+      direction: isBeltGhost ? ghostDirection : null,
       elevation,
       valid,
       faceSize,
@@ -2648,6 +2884,7 @@ export class PlanetThreeScene {
   setCameraKeyInput(partial: Partial<CameraControllerInput>) {
     this.cameraController.setKeyInput(partial);
     if ((partial.panX ?? 0) !== 0 || (partial.panY ?? 0) !== 0 || (partial.yaw ?? 0) !== 0) {
+      this.followDirectMecha = false;
       this.motion.cancelMotionKeepingAltitude();
     }
   }
@@ -2669,6 +2906,50 @@ export class PlanetThreeScene {
   }
   setOnContextClick(cb: ((tile: TilePoint | null) => void) | null) {
     this.onContextClickCb = cb;
+  }
+  setOnMechaSyncTarget(cb: ((unitId: string, tile: TilePoint) => void) | null) {
+    this.onMechaSyncTargetCb = cb;
+  }
+  /** 实时写入 WASD 机甲连续操控轴（0 延迟推进步行/飞行，自动开启镜头跟随）。 */
+  setMechaDriveAxis(unitId: string, axis: { x: number; y: number }) {
+    if (this.destroyed || !this.data) return;
+    const active = axis.x !== 0 || axis.y !== 0;
+    this.activeDirectMechaId = unitId;
+    if (active) {
+      this.mechaDrive = { unitId, x: axis.x, y: axis.y };
+      this.followDirectMecha = !this.frozen;
+      this.motion.cancelMotionKeepingAltitude();
+      this.pushDirectControlToEngine(unitId, axis.x, axis.y);
+    } else {
+      if (this.mechaDrive?.unitId === unitId) this.mechaDrive = null;
+      this.unitMotion.setDirectControl(unitId, null, this.buildUnitMotionWorld(), this.frozen);
+      const stopTarget = this.unitMotion.consumeSyncTarget(unitId);
+      if (stopTarget) this.onMechaSyncTargetCb?.(unitId, stopTarget);
+    }
+  }
+  /** Space 切换机甲步行/飞行模式，返回切换后的飞行状态。 */
+  toggleMechaFlight(unitId: string): boolean {
+    if (this.destroyed || !this.data) return false;
+    this.activeDirectMechaId = unitId;
+    return this.unitMotion.toggleFlightMode(unitId, this.frozen);
+  }
+  private pushDirectControlToEngine(unitId: string, moveX: number, moveY: number) {
+    if (!this.data) return;
+    const { camRight, camUp, worldInv } = this.motionScratch;
+    worldInv.copy(this.world.quaternion).invert();
+    camRight.set(1, 0, 0).applyQuaternion(this.camera.quaternion).applyQuaternion(worldInv);
+    camUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion).applyQuaternion(worldInv);
+    this.unitMotion.setDirectControl(
+      unitId,
+      {
+        moveX,
+        moveY,
+        cameraRight: { x: camRight.x, y: camRight.y, z: camRight.z },
+        cameraUp: { x: camUp.x, y: camUp.y, z: camUp.z },
+      },
+      this.buildUnitMotionWorld(),
+      this.frozen,
+    );
   }
   /** 当前是否处于真实右键手势中或刚结束右键手势（供组件 onContextMenu 区分原生右键与合成/键盘 contextmenu）。 */
   isRightPointerContextSuppressed(now = performance.now()): boolean {
@@ -2936,6 +3217,32 @@ export class PlanetThreeScene {
    *   分享链接里的 `?zoom=` 按 `altitude` 存，恢复时用 `zoom(current / target)`，见 PlanetMapThree）；
    * - tilt：俯仰（0–1.1，全球视角恒 0）；groundView：是否地面视角。
    */
+  /**
+   * 把「屏幕方向轴」（x: -1 左 .. +1 右，y: +1 上 .. -1 下）换算成当前视角下的球面四向之一。
+   * 做法：取画面中心格，在它的 (east, south) 切平面基底下求屏幕右/上方向，取主轴后落到
+   * north/east/south/west。用于 WASD 驱动默认机甲——按屏幕朝向走而不是按固定地图北。
+   */
+  screenAxisToSurfaceDirection(x: number, y: number): CardinalDirection | null {
+    if (!this.data || (x === 0 && y === 0)) return null;
+    const center = this.getCenterTile();
+    if (!center) return null;
+    const faceSize = this.data.planet.surface.face_size;
+    const { normal, east, south } = tileFrame(center, faceSize);
+    // 屏幕右 = 相机 +X，世界空间下把相机右向量换回地表局部坐标；屏幕上 = 相机 -Y。
+    const worldInv = this.world.quaternion.clone().invert();
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).applyQuaternion(worldInv);
+    const up = new THREE.Vector3(0, -1, 0).applyQuaternion(this.camera.quaternion).applyQuaternion(worldInv);
+    const rightE = right.dot(east), rightS = right.dot(south);
+    const upE = up.dot(east), upS = up.dot(south);
+    const world = new THREE.Vector3().addScaledVector(east, x * rightE + y * upE).addScaledVector(south, x * rightS + y * upS);
+    world.addScaledVector(normal, -world.dot(normal));
+    if (world.lengthSq() < 1e-8) return null;
+    const e = world.dot(east);
+    const s = world.dot(south);
+    if (Math.abs(e) >= Math.abs(s)) return e >= 0 ? 'east' : 'west';
+    return s >= 0 ? 'south' : 'north';
+  }
+
   getCameraState(): { center: { x: number; y: number } | null; altitude: number; zoom: number; tilt: number; groundView: boolean } {
     return {
       center: this.getCenterTile(),
@@ -3288,12 +3595,42 @@ export class PlanetThreeScene {
       this.vfx.update(dt, this.altitude, this.data?.planet.surface.face_size ?? 16, this.vfxFocusScratch);
       this.rangeCircles.animate(time / 1000, this.frozen || reducedMotion);
       this.detectionMarks.animate(time / 1000, this.frozen || reducedMotion);
+      if (this.data) {
+        if (this.mechaDrive) {
+          this.pushDirectControlToEngine(this.mechaDrive.unitId, this.mechaDrive.x, this.mechaDrive.y);
+        }
+        this.unitMotion.step(dt, this.frozen);
+        if (this.activeDirectMechaId) {
+          const syncTile = this.unitMotion.consumeSyncTarget(this.activeDirectMechaId);
+          if (syncTile) this.onMechaSyncTargetCb?.(this.activeDirectMechaId, syncTile);
+          if (this.followDirectMecha && !this.frozen && !this.pointerDragging && !this.cameraController.active && !this.motion.hasRotationTween) {
+            const followSample = this.unitMotion.getSample(this.activeDirectMechaId);
+            if (followSample && (followSample.directControlled || (followSample.flight && followSample.moving))) {
+              const { from: followNorm, rotation: followRot, identity: followId } = this.motionScratch;
+              followNorm.set(followSample.normal.x, followSample.normal.y, followSample.normal.z).applyQuaternion(this.world.quaternion).normalize();
+              if (followNorm.distanceToSquared(FRONT) > 1e-8) {
+                const followAlpha = 1 - Math.exp(-dt * 6);
+                followRot.setFromUnitVectors(followNorm, FRONT).slerp(followId, 1 - followAlpha);
+                this.world.quaternion.premultiply(followRot);
+                this.updateCamera();
+              }
+            }
+          }
+        }
+      }
       // 单位沿球面平滑趋近目标位置（复用临时向量，交战时几百个单位每帧不产生垃圾对象）。
       const amount = 1 - Math.exp(-dt * 12);
       const yawAmount = 1 - Math.exp(-dt * 7);
       const { from, to, up, rotation, identity, yaw, pitch } = this.motionScratch;
       const seconds = time / 1000;
       for (const entry of this.moving.values()) {
+        if (entry.unitId) {
+          const sample = this.unitMotion.getSample(entry.unitId);
+          if (sample) {
+            this.applyUnitMotionSample(entry, sample, dt, seconds, reducedMotion);
+            continue;
+          }
+        }
         const { group, target } = entry;
         if (group.position.distanceToSquared(target) >= 1e-10) {
           const radius = target.length();
@@ -3352,6 +3689,12 @@ export class PlanetThreeScene {
     cancelAnimationFrame(this.frame);
     if (this.hoverRaf) cancelAnimationFrame(this.hoverRaf);
     this.unsubscribeCommandMarkers();
+    this.unsubscribeOptimisticMove();
+    this.unitMotion.clear();
+    this.activeMoveTokens.clear();
+    this.mechaDrive = null;
+    this.activeDirectMechaId = null;
+    this.followDirectMecha = false;
     this.commandMarkers.dispose();
     this.buildGhostHolo.dispose();
     this.optimisticVfx.dispose();

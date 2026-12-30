@@ -32,6 +32,7 @@ import {
   tileContainsBuilding,
   type PlanetRenderView,
 } from '@/features/planet-map/model';
+import { inspectSorterStartTile } from '@/features/planet-map/sorter-drag';
 import { usePlanetViewStore } from '@/features/planet-map/store';
 
 export interface BuildPlacementHintProps {
@@ -340,7 +341,7 @@ export function BuildPlacementHint({
       );
     }
 
-    // 2. 分拣器静置悬停：显示拖拽连接与速度档位
+    // 2. 分拣器静置悬停（空地）：显示点击/拖拽连接与速度档位
     if (isSorter) {
       const facing = ROTATION_FACING[rotationTurns(effectiveRotation)];
       const speed = resolveSorterSpeedLabel(mode.buildingType);
@@ -352,7 +353,7 @@ export function BuildPlacementHint({
           role="status"
           style={style}
         >
-          <span>分拣器 · 拖拽连接 源→目标</span>
+          <span>分拣器 · 点击/拖拽连接 源→目标</span>
           {speed ? <span className="build-placement-hint__badge">{speed}</span> : null}
           <span className="build-placement-hint__meta">
             {DIRECTION_NAMES[OPPOSITE_DIRECTION[facing]]}→{DIRECTION_NAMES[facing]}
@@ -403,6 +404,49 @@ export function BuildPlacementHint({
         {describe(assessment)}
       </div>
     );
+  }
+
+  // 分拣器悬停在己方建筑或传送带上：这是合法的连接起点（点击或拖拽至目标后会自动落在中间空位），
+  // 不应误报「无法建造：该格已有你的建筑：传送带 Mk.I」。
+  if (isSorter && !assessment.mechaUnbound && assessment.missingItems.length === 0) {
+    const startInfo = inspectSorterStartTile({
+      tile,
+      planet,
+      catalog,
+      playerId,
+      runtime,
+    });
+    if (startInfo.canStart) {
+      const facing = ROTATION_FACING[rotationTurns(effectiveRotation)];
+      const speed = resolveSorterSpeedLabel(mode.buildingType);
+      return (
+        <div
+          className="build-placement-hint build-placement-hint--sorter"
+          data-testid="build-sorter-hint"
+          ref={hintRef}
+          role="status"
+          style={style}
+        >
+          <span>{startInfo.label ?? '建筑'} · 点击或拖拽至目标连接</span>
+          {speed ? <span className="build-placement-hint__badge">{speed}</span> : null}
+          <span className="build-placement-hint__meta">
+            {DIRECTION_NAMES[OPPOSITE_DIRECTION[facing]]}→{DIRECTION_NAMES[facing]}
+          </span>
+        </div>
+      );
+    }
+    if (startInfo.hasOccupant && startInfo.reason) {
+      return (
+        <div
+          className="build-placement-hint"
+          ref={hintRef}
+          role="status"
+          style={style}
+        >
+          <span>无法连接：{startInfo.reason}</span>
+        </div>
+      );
+    }
   }
 
   // 缺料时同时保留采集预览（试玩 1016 摩擦 2）。

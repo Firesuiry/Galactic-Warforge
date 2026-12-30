@@ -4,14 +4,14 @@ import { useShallow } from 'zustand/react/shallow';
 import type { AlertEntry, CatalogView, ItemInventory, CombatSquad, FogMapView, PlanetNetworksView, PlanetOverviewView, PlanetRuntimeView, PlanetSceneView, WarTheaterView } from '@shared/types';
 import type { PlanetMapCapture, PlanetThreeViewportSnapshot } from './planet-map-capture';
 import { getFogState, getBuildingCatalogEntry, getBuildingDisplayName, getBuildingFootprint, isTileUncharted, resolveHomeTile, resolveSelectionAtTile, tileContainsBuilding, toTilePoint, type PlanetRenderView, type TilePoint } from './model';
-import { assignBeltElevations, evaluateBeltPath, isCardinalDirection, planBeltLPath, resolveBeltStartElevation, type BeltElevationPlacement } from './belt-stroke';
+import { evaluateBeltPath, isCardinalDirection, planBeltLPath, resolveBeltStartElevation, type BeltElevationPlacement } from './belt-stroke';
 import { DEFAULT_BELT_DIRECTION, isConveyorBeltBuilding, nextBeltDirection, prevBeltDirection } from './build-workflow';
 import { planChainBuild, type ChainBuildPlan } from './chain-build';
 import { ROTATION_FACING, rotationTurns } from './logistics-direction';
 import { isOptimisticallyDemolished, useOptimisticActionsStore } from './optimistic-actions';
 import { exceedsDragThreshold } from './pointer-press';
 import { orderEligibleUnitIds, sameTypeOwnUnitsInView } from './rts-commands';
-import { isSorterType, solveSorterDrag, type SorterDragSolution } from './sorter-drag';
+import { inspectSorterStartTile, isSorterType, solveSorterDrag, type SorterDragSolution } from './sorter-drag';
 import { usePlanetViewStore } from './store';
 import { PlanetLegionLayer } from './PlanetLegionLayer';
 import { legionAliveMemberIds } from './legion-model';
@@ -27,6 +27,8 @@ import { PlanetHoverTip } from './PlanetHoverTip';
 import { useHudRailTop } from './use-hud-rail-top';
 import { describeHover } from './hover-info';
 import { usePlanetCameraKeys } from './use-planet-camera-keys';
+import { useMechaDriveKeys, type MechaDriveAxis } from './use-mecha-drive-keys';
+import type { SurfaceDirection } from '@shared/surface';
 import type { BuildBatchItem } from './use-planet-interactions';
 import {
   PLANET_RENDER_QUALITIES,
@@ -55,6 +57,8 @@ export interface PlanetThreeSceneHandle {
   toggleOrbitGroundSmooth: () => void;
   zoomSmooth: (factor: number) => void;
   projectTileToScreen: (tile: TilePoint) => { x: number; y: number; visible: boolean } | null;
+  /** Space 切换机甲步行/飞行模式，返回切换后的飞行状态。 */
+  toggleMechaFlight?: (unitId: string) => boolean;
 }
 
 /** 拖拽建造/拆除期间推送给 BuildPlacementHint 光标胶囊的实时摘要。 */
@@ -69,6 +73,10 @@ export interface BuildDragHudHint {
 
 interface Props {
   planet: PlanetRenderView;
+  /** 当前玩家默认机甲（executor）的 unit id：WASD 按屏幕朝向驱动它行动。 */
+  mechaId?: string;
+  /** 下达机甲移动指令（由 PlanetPage 接 interactions；WASD 连续操控节流同步时走静默通道）。 */
+  onDriveMecha?: (target: { direction?: SurfaceDirection; position: TilePoint; silent?: boolean }) => void;
   catalog?: CatalogView;
   inventory?: ItemInventory;
   /** 发令者未绑定机甲：建造预览标红并给原因（不把「没有背包」当缺料）。 */
@@ -79,6 +87,8 @@ interface Props {
   overview?: PlanetOverviewView;
   networks?: PlanetNetworksView;
   runtime?: PlanetRuntimeView;
+  /** 服务端每秒 tick 速率（来自 /games/current max_tick_rate，驱动本地平滑预测速度）。 */
+  tickRate?: number;
   theaters?: WarTheaterView[];
   onCanvasReady?: (capture: PlanetMapCapture | null) => void;
   /** 建造/拆除/指令点击；拖拽铺带或分拣器一笔连接时带上 direction/elevation/rotation/buildingId。 */
@@ -152,13 +162,15 @@ export function PlanetMapThree(props: Props) {
     path: BeltElevationPlacement[];
     startElevation: number;
     hasMoved: boolean;
+    snappedStart?: boolean;
   } | null>(null);
 
-  // 2. DSP 1-Gesture 分拣器拖拽连接（按下源建筑/格 → 拖向目标 → 求解落位+朝向，松手下单）。
+  // 2. DSP 分拣器连接（同时支持「按住源→拖向目标松手」与「点击源→点击目标」两步连接）。
   const sorterDrag = useRef<{
     startTile: TilePoint;
     endTile: TilePoint;
     moved: boolean;
+    lockedStart?: boolean;
     solution: SorterDragSolution | null;
   } | null>(null);
 
@@ -246,28 +258,19 @@ export function PlanetMapThree(props: Props) {
     const fallbackDirection = isCardinalDirection(modeDirection) ? modeDirection : DEFAULT_BELT_DIRECTION;
     const prevLength = drag.path.length;
 
-    let placements: BeltElevationPlacement[];
-    if (!drag.hasMoved && drag.startTile.x === drag.endTile.x && drag.startTile.y === drag.endTile.y) {
-      placements = assignBeltElevations(
-        [{ tile: drag.startTile, direction: fallbackDirection }],
-        drag.startElevation,
-        targetElevation,
-      );
-    } else {
-      const plan = planBeltLPath({
-        startTile: drag.startTile,
-        endTile: drag.endTile,
-        faceSize: current.planet.surface.face_size,
-        buildings: Object.values(current.planet.buildings ?? {}),
-        playerId: session.playerId,
-        startElevation: drag.startElevation,
-        targetElevation,
-        cornerFlip: store.beltCornerFlip,
-        fallbackDirection,
-      });
-      placements = plan.placements;
-    }
-
+    const plan = planBeltLPath({
+      startTile: drag.startTile,
+      endTile: drag.endTile,
+      faceSize: current.planet.surface.face_size,
+      buildings: Object.values(current.planet.buildings ?? {}),
+      playerId: session.playerId,
+      startElevation: drag.startElevation,
+      targetElevation,
+      cornerFlip: store.beltCornerFlip,
+      fallbackDirection,
+    });
+    const placements = plan.placements;
+    drag.snappedStart = Boolean(plan.startSnap);
     drag.path = placements;
     if (playStepAudio && placements.length > prevLength) {
       buildComboAudio.playBeltStep();
@@ -358,6 +361,18 @@ export function PlanetMapThree(props: Props) {
     }, []),
     onClear: useCallback(() => {
       scene.current?.clearCameraKeyInputs?.();
+    }, []),
+  });
+
+  // WASD 0 延迟连续操控机甲（戴森球手感）：实时推送屏幕方向轴给 3D 运动引擎，
+  // 由引擎 60fps 推进步行/飞行并节流回传目标格静默同步服务端。
+  useMechaDriveKeys({
+    enabled: ready,
+    mechaId: props.mechaId,
+    onAxisChange: useCallback((axis: MechaDriveAxis) => {
+      const mechaId = latest.current.mechaId;
+      if (!mechaId) return;
+      scene.current?.setMechaDriveAxis?.(mechaId, axis);
     }, []),
   });
 
@@ -529,6 +544,7 @@ export function PlanetMapThree(props: Props) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const activeBuildType = interactionMode.kind === 'build' ? interactionMode.buildingType : '';
   useEffect(() => {
     if (interactionMode.kind !== 'theater_zone') cancelZoneDrag();
     if (interactionMode.kind !== 'demolish') cancelDemolishDrag();
@@ -536,8 +552,10 @@ export function PlanetMapThree(props: Props) {
       if (beltDrag.current) cancelBeltDrag();
       if (sorterDrag.current) cancelSorterDrag();
       if (chainDrag.current) cancelChainDrag();
+    } else if (!isSorterType(activeBuildType) && sorterDrag.current) {
+      cancelSorterDrag();
     }
-  }, [interactionMode.kind, cancelBeltDrag, cancelChainDrag, cancelDemolishDrag, cancelSorterDrag, cancelZoneDrag]);
+  }, [interactionMode.kind, activeBuildType, cancelBeltDrag, cancelChainDrag, cancelDemolishDrag, cancelSorterDrag, cancelZoneDrag]);
 
   useEffect(() => {
     const onBlur = () => {
@@ -662,6 +680,9 @@ export function PlanetMapThree(props: Props) {
     renderer.setOnContextClick?.((tile) => {
       handleContextActionRef.current(tile);
     });
+    renderer.setOnMechaSyncTarget?.((_unitId, tile) => {
+      latest.current.onDriveMecha?.({ position: tile, silent: true });
+    });
     if (latest.current.sceneHandleRef) {
       latest.current.sceneHandleRef.current = {
         focusSmooth: (tile, close = true, options) => renderer.focusSmooth(tile, close, options),
@@ -669,6 +690,7 @@ export function PlanetMapThree(props: Props) {
         toggleOrbitGroundSmooth: () => renderer.toggleOrbitGroundSmooth?.(),
         zoomSmooth: (factor) => renderer.zoomSmooth(factor),
         projectTileToScreen: (tile) => renderer.projectTileToScreen?.(tile) ?? renderer.project(tile),
+        toggleMechaFlight: (unitId) => renderer.toggleMechaFlight?.(unitId) ?? false,
       };
     }
     setReady(true);
@@ -720,7 +742,7 @@ export function PlanetMapThree(props: Props) {
   useEffect(() => {
     if (!ready) return;
     scene.current?.setData({ ...props, playerId: session.playerId });
-  }, [ready, props.planet, props.fog, props.overview, props.catalog, props.inventory, props.mechaUnbound, props.runtime, props.networks, props.darkFogHostile, props.alerts, session.playerId]);
+  }, [ready, props.planet, props.fog, props.overview, props.catalog, props.inventory, props.mechaUnbound, props.runtime, props.tickRate, props.networks, props.darkFogHostile, props.alerts, session.playerId]);
 
   useEffect(() => {
     if (ready) scene.current?.setQuality(quality);
@@ -875,22 +897,58 @@ export function PlanetMapThree(props: Props) {
       return;
     }
 
-    // 2. 分拣器 1-Gesture 源→目标拖拽（捕获左键，抑制相机拖动）
+    // 2. 分拣器连接（支持「点起点→点终点」两步连接与「一笔拖拽」连接）
     if (event.button === 0 && interactionMode.kind === 'build' && isSorterType(interactionMode.buildingType)) {
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
       if (tile) {
         usePlanetViewStore.getState().setHoveredTile(tile);
-        sorterDrag.current = { startTile: tile, endTile: tile, moved: false, solution: null };
         const current = latest.current;
-        const faceSize = current.planet.surface?.face_size ?? current.planet.map_width / 3;
-        const sourceBuilding = Object.values(current.planet.buildings ?? {}).find((b) =>
-          tileContainsBuilding(b, tile.x, tile.y, faceSize),
-        );
-        const sourceLabel = sourceBuilding
-          ? getBuildingDisplayName(current.catalog, sourceBuilding.type)
-          : undefined;
+        const buildingType = interactionMode.buildingType;
+
+        // 若已通过单击锁定起点，本次左键直接作为终点完成连接。
+        if (sorterDrag.current?.lockedStart) {
+          const drag = sorterDrag.current;
+          const solution = solveSorterDrag({
+            startTile: drag.startTile,
+            endTile: tile,
+            planet: current.planet,
+            catalog: current.catalog,
+            buildingType,
+            playerId: session.playerId,
+            inventory: current.inventory,
+            runtime: current.runtime,
+            mechaUnbound: current.mechaUnbound,
+          });
+          if (solution.valid) {
+            usePlanetViewStore.getState().setInteractionMode({ ...interactionMode, rotation: solution.rotation });
+            current.onInteractTile?.(solution.tile, { rotation: solution.rotation });
+          } else {
+            reportLocalPreflightBlock(
+              'build',
+              current.planet.planet_id,
+              `分拣器连接失败：${solution.reason ?? '请从源建筑/传送带连接到目标建筑/传送带'}`,
+              { buildingType, position: { x: solution.tile.x, y: solution.tile.y, z: 0 } },
+            );
+          }
+          cancelSorterDrag();
+          event.stopPropagation(); event.preventDefault();
+          return;
+        }
+
+        sorterDrag.current = { startTile: tile, endTile: tile, moved: false, lockedStart: false, solution: null };
+        const startInfo = inspectSorterStartTile({
+          tile,
+          planet: current.planet,
+          catalog: current.catalog,
+          playerId: session.playerId,
+          runtime: current.runtime,
+        });
         current.onDragHintChange?.({
-          sorterHint: sourceLabel ? `${sourceLabel} → 拖向相邻目标连接` : '拖向相邻建筑或传送带连接',
+          sorterHint: startInfo.canStart
+            ? `${startInfo.label ?? '起点'} → 拖向或点击目标建筑/传送带连接`
+            : startInfo.hasOccupant && startInfo.reason
+              ? startInfo.reason
+              : '拖向相邻建筑或传送带连接（单击空地直接放置）',
         });
         capturePointer(event.currentTarget, event.pointerId);
         event.stopPropagation(); event.preventDefault();
@@ -971,8 +1029,10 @@ export function PlanetMapThree(props: Props) {
     }
 
     if (sorterDrag.current) {
-      event.stopPropagation();
       const drag = sorterDrag.current;
+      if (!drag.lockedStart) {
+        event.stopPropagation();
+      }
       const tile = scene.current?.pickAt(event.clientX, event.clientY);
       if (tile) {
         usePlanetViewStore.getState().setHoveredTile(tile);
@@ -1004,7 +1064,7 @@ export function PlanetMapThree(props: Props) {
         current.onDragHintChange?.({
           sorterHint: solution.valid
             ? `${solution.sourceLabel ?? '起点'} → ${solution.targetLabel ?? '目标'}（${solution.span} 格）`
-            : (solution.reason ?? '拖向相邻建筑或传送带连接'),
+            : (solution.reason ?? '拖向或点击目标建筑/传送带连接'),
         });
         buildComboAudio.playHoverTick();
       }
@@ -1119,21 +1179,25 @@ export function PlanetMapThree(props: Props) {
 
       if (resolvedPath.length === 1) {
         const mode = usePlanetViewStore.getState().interactionMode;
-        const singleElevation = mode.kind === 'build'
-          ? resolveBeltStartElevation(
-            resolvedPath[0].tile,
-            mode.elevation ?? 0,
-            Object.values(latest.current.planet.buildings ?? {}),
-            props.planet.surface.face_size,
-            session.playerId,
-            true,
-          )
-          : resolvedPath[0].elevation;
+        const singleElevation = drag.snappedStart
+          ? resolvedPath[0].elevation
+          : mode.kind === 'build'
+            ? resolveBeltStartElevation(
+              resolvedPath[0].tile,
+              mode.elevation ?? 0,
+              Object.values(latest.current.planet.buildings ?? {}),
+              props.planet.surface.face_size,
+              session.playerId,
+              true,
+            )
+            : resolvedPath[0].elevation;
         const rotation = mode.kind === 'build' ? mode.rotation : undefined;
         const modeDirection = mode.kind === 'build' ? mode.direction : undefined;
-        const direction = isCardinalDirection(modeDirection)
-          ? modeDirection
-          : singleElevation > 0 ? ROTATION_FACING[rotationTurns(rotation)] : undefined;
+        const direction = drag.snappedStart
+          ? resolvedPath[0].direction
+          : isCardinalDirection(modeDirection)
+            ? modeDirection
+            : singleElevation > 0 ? ROTATION_FACING[rotationTurns(rotation)] : undefined;
         latest.current.onInteractTile?.(resolvedPath[0].tile, {
           ...(direction ? { direction } : {}),
           elevation: singleElevation,
@@ -1171,9 +1235,10 @@ export function PlanetMapThree(props: Props) {
     }
 
     if (sorterDrag.current) {
+      const drag = sorterDrag.current;
+      if (drag.lockedStart) return;
       event.stopPropagation();
       if (event.button !== 0) return;
-      const drag = sorterDrag.current;
       const current = latest.current;
       const mode = usePlanetViewStore.getState().interactionMode;
       const buildingType = mode.kind === 'build' ? mode.buildingType : 'sorter_mk1';
@@ -1203,12 +1268,40 @@ export function PlanetMapThree(props: Props) {
           reportLocalPreflightBlock(
             'build',
             current.planet.planet_id,
-            `分拣器连接失败：${solution.reason ?? '请从源建筑拖向目标建筑'}`,
+            `分拣器连接失败：${solution.reason ?? '请从源建筑/传送带连接到目标建筑/传送带'}`,
             { buildingType, position: { x: solution.tile.x, y: solution.tile.y, z: 0 } },
           );
         }
+        cancelSorterDrag();
+        releasePointer(event.currentTarget, event.pointerId);
+        return;
+      }
+
+      // 单击：若落在可连接的建筑/传送带上，锁定为分拣器起点进入「两步点击连接」；
+      // 只有点在空地上时才走传统单格直接放置，避免点击传送带时误报「该格已有传送带」。
+      const startInfo = inspectSorterStartTile({
+        tile: drag.startTile,
+        planet: current.planet,
+        catalog: current.catalog,
+        playerId: session.playerId,
+        runtime: current.runtime,
+      });
+      if (startInfo.canStart) {
+        drag.lockedStart = true;
+        current.onDragHintChange?.({
+          sorterHint: `${startInfo.label ?? '起点'} 已选定 → 点击目标建筑或传送带连接（右键取消）`,
+        });
+        releasePointer(event.currentTarget, event.pointerId);
+        return;
+      }
+      if (startInfo.hasOccupant && startInfo.reason) {
+        reportLocalPreflightBlock(
+          'build',
+          current.planet.planet_id,
+          `分拣器连接失败：${startInfo.reason}`,
+          { buildingType, position: { x: drag.startTile.x, y: drag.startTile.y, z: 0 } },
+        );
       } else {
-        // 单击分拣器保留传统放置回退路径。
         current.onInteractTile?.(drag.startTile);
       }
       cancelSorterDrag();

@@ -897,7 +897,7 @@ export function PlanetBuildBar({
             ) : (
               <span className="planet-build-bar__hint">
                 {sorterMode
-                  ? `放置 ${translateBuildingType(activeBuildingType ?? '', activeEntry?.name)}：拖拽连接源→目标，或 R 旋转（蓝色进料 → 琥珀出料），右键/Esc 退出`
+                  ? `放置 ${translateBuildingType(activeBuildingType ?? '', activeEntry?.name)}：点击或拖拽连接源→目标，或 R 旋转（蓝色进料 → 琥珀出料），右键/Esc 退出`
                   : beltMode
                     ? `放置 ${translateBuildingType(activeBuildingType ?? '', activeEntry?.name)}：按住左键拖拽铺带 · Tab 切换拐角 · PageUp/PageDown 调整目标高度（0–${MAX_BELT_ELEVATION} 层），右键/Esc 退出`
                     : activeDirectional

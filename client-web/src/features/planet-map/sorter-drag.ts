@@ -10,7 +10,7 @@
  */
 
 import { surfaceFace, surfaceNormal, surfaceOffset, type SurfaceDirection, type SurfacePoint } from '@shared/surface';
-import type { Building, CatalogView, ItemInventory, PlanetRuntimeView } from '@shared/types';
+import type { Building, CatalogView, ConstructionTaskView, ItemInventory, PlanetRuntimeView } from '@shared/types';
 
 import {
   assessBuildTiles,
@@ -141,7 +141,64 @@ function expandBuildingCells(building: Building, faceSize: number): SurfacePoint
   return cells;
 }
 
-function buildGroundIndex(buildings: readonly Building[], faceSize: number): Map<string, Building> {
+function pendingTaskToBuilding(
+  task: ConstructionTaskView,
+  catalog: CatalogView | undefined,
+): Building | null {
+  if (task.state === 'cancelled' || task.state === 'completed') return null;
+  if ((task.elevation ?? 0) > 0 || (task.position.z ?? 0) > 0) return null;
+  if (task.building_type === 'foundation' || task.building_type === 'logistics_distributor') {
+    return null;
+  }
+  const entry = getBuildingCatalogEntry(catalog, task.building_type);
+  const rawFootprint = entry?.footprint ?? { width: 1, height: 1 };
+  const rot = Number(task.rotation ?? 0);
+  const footprint = rot === 90 || rot === 270
+    ? { width: rawFootprint.height, height: rawFootprint.width }
+    : { width: rawFootprint.width, height: rawFootprint.height };
+  const isBelt = task.building_type.startsWith('conveyor_belt');
+  const isSplitter = task.building_type === 'splitter';
+  const isSorter = isSorterType(task.building_type);
+  const beltOutput = task.conveyor_direction && task.conveyor_direction !== 'auto'
+    ? task.conveyor_direction
+    : 'auto';
+  const beltInput = beltOutput !== 'auto' ? OPPOSITE_DIRECTION[beltOutput] : 'auto';
+
+  return {
+    id: `pending:${task.id}`,
+    type: task.building_type,
+    owner_id: task.player_id,
+    position: { x: Math.round(task.position.x), y: Math.round(task.position.y), z: 0 },
+    rotation: task.rotation,
+    hp: 1,
+    max_hp: 1,
+    level: 1,
+    vision_range: 0,
+    runtime: {
+      params: {
+        energy_consume: 0,
+        energy_generate: 0,
+        capacity: 0,
+        footprint,
+        ...(entry?.runtime_params?.io_ports ? { io_ports: entry.runtime_params.io_ports } : {}),
+      },
+      state: 'running',
+    },
+    ...(isBelt ? { conveyor: { input: beltInput, output: beltOutput } } : {}),
+    ...(isSplitter ? { splitter: { input_directions: [], output_directions: [], input_cursor: 0, output_cursor: 0, transferred_items: 0, last_transfer_tick: 0 } } : {}),
+    ...(isSorter ? { sorter: { range: SORTER_MAX_RANGE, cycle_ticks: 6 } } : {}),
+  } as unknown as Building;
+}
+
+function buildGroundIndex(
+  buildings: readonly Building[],
+  faceSize: number,
+  options?: {
+    runtime?: PlanetRuntimeView;
+    catalog?: CatalogView;
+    playerId?: string;
+  },
+): Map<string, Building> {
   const index = new Map<string, Building>();
   for (const building of buildings) {
     if (!occupiesGround(building)) continue;
@@ -149,7 +206,65 @@ function buildGroundIndex(buildings: readonly Building[], faceSize: number): Map
       index.set(tileKey(cell), building);
     }
   }
+  const tasks = options?.runtime?.construction_tasks ?? [];
+  for (const task of tasks) {
+    if (options?.playerId && task.player_id !== options.playerId) continue;
+    const synthetic = pendingTaskToBuilding(task, options?.catalog);
+    if (!synthetic) continue;
+    for (const cell of expandBuildingCells(synthetic, faceSize)) {
+      const key = tileKey(cell);
+      if (!index.has(key)) {
+        index.set(key, synthetic);
+      }
+    }
+  }
   return index;
+}
+
+export interface SorterEndpointHoverInfo {
+  /** 该格上存在地面建筑/传送带（含己方排队/建造中的施工任务）。 */
+  hasOccupant: boolean;
+  /** 是否可作为分拣器连接起点（己方有效建筑或传送带）。 */
+  canStart: boolean;
+  buildingId?: string;
+  buildingType?: string;
+  label?: string;
+  /** 存在建筑但不可作为起点时的具体原因（如敌方建筑、分流器、分拣器、无输出口）。 */
+  reason?: string;
+}
+
+/**
+ * 检测指定格是否可作为分拣器连接起点（供悬停胶囊与两步点击选起点共用，避免误报「该格已有传送带」）。
+ */
+export function inspectSorterStartTile(input: {
+  tile: SurfacePoint;
+  planet: PlanetRenderView;
+  catalog?: CatalogView;
+  playerId?: string;
+  runtime?: PlanetRuntimeView;
+}): SorterEndpointHoverInfo {
+  const faceSize = input.planet.surface?.face_size ?? input.planet.map_width / 3;
+  const buildings = getBuildingList(input.planet);
+  const ground = buildGroundIndex(buildings, faceSize, {
+    runtime: input.runtime,
+    catalog: input.catalog,
+    playerId: input.playerId,
+  });
+  const rounded: SurfacePoint = { x: Math.round(input.tile.x), y: Math.round(input.tile.y) };
+  const occupant = ground.get(tileKey(rounded));
+  if (!occupant) {
+    return { hasOccupant: false, canStart: false };
+  }
+  const label = getBuildingDisplayName(input.catalog, occupant.type);
+  const error = validateEndpointRole(occupant, 'source', input.catalog, input.playerId);
+  return {
+    hasOccupant: true,
+    canStart: error === null,
+    buildingId: occupant.id,
+    buildingType: occupant.type,
+    label,
+    ...(error ? { reason: error } : {}),
+  };
 }
 
 function guessDragDirection(from: SurfacePoint, to: SurfacePoint, faceSize: number): CardinalDirection {
@@ -251,13 +366,18 @@ export function solveSorterDrag(input: SolveSorterDragInput): SorterDragSolution
   const maxRange = Math.max(1, input.maxRange ?? SORTER_MAX_RANGE);
   const maxSpan = Math.max(1, Math.min(input.maxSpan ?? SORTER_MAX_SPAN, maxRange * 2 - 1));
   const buildings = getBuildingList(input.planet);
-  const ground = buildGroundIndex(buildings, faceSize);
+  const builtGround = buildGroundIndex(buildings, faceSize);
+  const endpointGround = buildGroundIndex(buildings, faceSize, {
+    runtime: input.runtime,
+    catalog: input.catalog,
+    playerId: input.playerId,
+  });
 
   const startTile: SurfacePoint = { x: Math.round(input.startTile.x), y: Math.round(input.startTile.y) };
   const endTile: SurfacePoint = { x: Math.round(input.endTile.x), y: Math.round(input.endTile.y) };
 
-  const source = ground.get(tileKey(startTile));
-  const target = ground.get(tileKey(endTile));
+  const source = endpointGround.get(tileKey(startTile));
+  const target = endpointGround.get(tileKey(endTile));
   const sourceLabel = source ? getBuildingDisplayName(input.catalog, source.type) : undefined;
   const targetLabel = target ? getBuildingDisplayName(input.catalog, target.type) : undefined;
 
@@ -300,6 +420,7 @@ export function solveSorterDrag(input: SolveSorterDragInput): SorterDragSolution
   }
 
   const sourceCells = expandBuildingCells(source, faceSize);
+  const sourceCellKeys = new Set(sourceCells.map(tileKey));
   const targetCells = expandBuildingCells(target, faceSize);
   const targetCellKeys = new Set(targetCells.map(tileKey));
 
@@ -315,9 +436,8 @@ export function solveSorterDrag(input: SolveSorterDragInput): SorterDragSolution
   for (const srcCell of sourceCells) {
     for (const dir of CARDINALS) {
       const firstStep = stepTile(srcCell, dir, faceSize);
-      const firstHit = ground.get(tileKey(firstStep.tile));
       // 跳过建筑内部格：只从朝向该方向的外边缘出发
-      if (firstHit?.id === source.id) continue;
+      if (sourceCellKeys.has(tileKey(firstStep.tile))) continue;
 
       const emptyChain: Array<{ tile: SurfacePoint; direction: CardinalDirection }> = [];
       let cursorTile = srcCell;
@@ -328,14 +448,15 @@ export function solveSorterDrag(input: SolveSorterDragInput): SorterDragSolution
         cursorTile = stepped.tile;
         cursorDir = stepped.direction;
         const key = tileKey(cursorTile);
-        const hit = ground.get(key);
+        const hitTarget = targetCellKeys.has(key);
+        const hit = hitTarget ? target : builtGround.get(key);
 
         if (!hit) {
           emptyChain.push({ tile: cursorTile, direction: cursorDir });
           continue;
         }
 
-        if (hit.id === target.id || targetCellKeys.has(key)) {
+        if (hitTarget || hit.id === target.id) {
           const gap = emptyChain.length;
           if (gap === 0) {
             sawTouching = true;

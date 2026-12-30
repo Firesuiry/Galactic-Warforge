@@ -183,4 +183,27 @@ describe('括号收拢动画（步骤 19：与 VFX 时钟同一时间基）', ()
     overlay.dispose();
     expect(parent.children).toHaveLength(0);
   });
+
+  it('单位选框支持 updateUnitPose 每帧零分配贴合平滑位置与朝向', () => {
+    const parent = new THREE.Group();
+    const overlay = new SelectionOverlay(parent, RADIUS, () => 0.4);
+    overlay.sync([{
+      key: 'selected:u-1',
+      tile: { x: 6, y: 6 },
+      color: '#fff1a8',
+      kind: 'unit',
+      unitId: 'u-1',
+      direction: { x: 0, y: 1 },
+      opacity: 0.95,
+    }], FACE_SIZE, 0);
+
+    const reticle = overlay.group.children[0] as THREE.Mesh;
+    const nextNormal = new THREE.Vector3(0.1, 0.2, 0.97).normalize();
+    const nextQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.6);
+    overlay.updateUnitPose('u-1', nextNormal, nextQuat);
+
+    expect(reticle.position.clone().normalize().distanceTo(nextNormal)).toBeLessThan(1e-5);
+    expect(reticle.quaternion.angleTo(nextQuat)).toBeLessThan(1e-5);
+    overlay.dispose();
+  });
 });

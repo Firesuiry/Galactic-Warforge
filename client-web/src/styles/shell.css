@@ -1290,3 +1290,133 @@
 :root[data-render-quality="low"] .credits-backdrop {
   background: rgba(4, 7, 13, 0.88);
 }
+
+/* ============================================================
+   三层宇宙无缝缩放转场（GPU transform/opacity，无白屏闪跳）
+   ============================================================ */
+@keyframes universe-scale-enter-out {
+  from {
+    opacity: 0.2;
+    transform: scale(1.06);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes universe-scale-enter-in {
+  from {
+    opacity: 0.2;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.page-shell--scale-out {
+  animation: universe-scale-enter-out 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
+}
+
+.page-shell--scale-in {
+  animation: universe-scale-enter-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
+}
+
+@keyframes universe-warp-veil-out {
+  0% {
+    opacity: 0.42;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+@keyframes universe-warp-veil-in {
+  0% {
+    opacity: 0.42;
+    transform: scale(0.88);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.06);
+  }
+}
+
+.universe-warp-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 36;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 50% 50%, rgba(56, 226, 208, 0.14) 0%, rgba(8, 16, 30, 0.26) 52%, rgba(2, 5, 12, 0.56) 100%);
+  will-change: transform, opacity;
+}
+
+.universe-warp-veil--out {
+  animation: universe-warp-veil-out 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.universe-warp-veil--in {
+  animation: universe-warp-veil-in 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.universe-scale-charge {
+  position: fixed;
+  left: 50%;
+  bottom: 74px;
+  transform: translateX(-50%);
+  z-index: 44;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 226, 208, 0.38);
+  background: rgba(6, 13, 24, 0.82);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(196, 255, 248, 0.16);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+  color: var(--text);
+  font-size: 0.74rem;
+  letter-spacing: 0.04em;
+}
+
+.universe-scale-charge__label {
+  white-space: nowrap;
+  color: rgba(226, 246, 255, 0.92);
+}
+
+.universe-scale-charge__track {
+  position: relative;
+  display: block;
+  width: 68px;
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(132, 182, 218, 0.22);
+}
+
+.universe-scale-charge__fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  transform-origin: left center;
+  background: linear-gradient(90deg, rgba(56, 226, 208, 0.88), rgba(140, 232, 255, 0.96));
+  transition: transform 60ms linear;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-shell--scale-out,
+  .page-shell--scale-in,
+  .universe-warp-veil {
+    animation: none !important;
+  }
+}

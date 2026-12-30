@@ -300,6 +300,8 @@ export interface SelectionItem {
   tile: TilePoint;
   color: string;
   kind: 'building' | 'unit' | 'hover';
+  /** 关联的单位 ID（用于每帧平滑跟随单位实时球面位置与朝向）。 */
+  unitId?: string;
   /** 单位朝向（可选）：给方向小三角用。 */
   direction?: { x: number; y: number };
   /** 建筑占地格列表（地面光晕按它铺满整块；括号尺寸取 `footprintSize`）。 */
@@ -358,6 +360,73 @@ function makeMarqueeReticleMaterial(): THREE.ShaderMaterial {
   });
 }
 
+/** 局部空间单位全息准星盘（XZ 平面，法线 +Y，前向 +Z）：支持每帧零分配跟随移动单位。 */
+function localUnitReticleQuad(tileSize: number, spanTiles: number): THREE.BufferGeometry {
+  const half = spanTiles * tileSize;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+    -half, 0, -half,
+    half, 0, -half,
+    half, 0, half,
+    -half, 0, half,
+  ], 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute([
+    -1, -1, 1, -1, 1, 1, -1, 1,
+  ], 2));
+  geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  return geometry;
+}
+
+/** 局部空间单位方向小三角（XZ 平面，指向 +Z 前方）。 */
+function localDirectionTriangle(tileSize: number, size = 0.14): THREE.BufferGeometry {
+  const lift = tileSize * 0.007;
+  const tipZ = tileSize * (0.44 + size * 1.15);
+  const baseZ = tileSize * 0.42;
+  const halfW = tileSize * size * 0.72;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+    0, lift, tipZ,
+    -halfW, lift, baseZ,
+    halfW, lift, baseZ,
+  ], 3));
+  geometry.setIndex([0, 1, 2]);
+  return geometry;
+}
+
+const _selUp = new THREE.Vector3(0, 1, 0);
+const _selNormal = new THREE.Vector3();
+const _selEast = new THREE.Vector3();
+const _selSouth = new THREE.Vector3();
+const _selBasis = new THREE.Matrix4();
+const _selYaw = new THREE.Quaternion();
+
+/** 单位局部坐标系（+Y=法线，+Z=南，绕 +Y 偏航 heading 弧度）。 */
+function applyUnitPoseToObject(
+  object: THREE.Object3D,
+  normal: THREE.Vector3,
+  radius: number,
+  tileSize: number,
+  heading?: number,
+  baseFrame?: { east: THREE.Vector3; south: THREE.Vector3 },
+): void {
+  _selNormal.copy(normal).normalize();
+  object.position.copy(_selNormal).multiplyScalar(radius + tileSize * 0.048);
+  if (baseFrame) {
+    _selBasis.makeBasis(baseFrame.east, _selNormal, baseFrame.south);
+    object.quaternion.setFromRotationMatrix(_selBasis);
+  } else {
+    const refY = Math.abs(_selNormal.y) < 0.99 ? _selUp : new THREE.Vector3(0, 0, 1);
+    _selEast.crossVectors(refY, _selNormal).normalize();
+    _selSouth.crossVectors(_selEast, _selNormal).normalize();
+    _selBasis.makeBasis(_selEast, _selNormal, _selSouth);
+    object.quaternion.setFromRotationMatrix(_selBasis);
+  }
+  if (heading !== undefined && Number.isFinite(heading)) {
+    _selYaw.setFromAxisAngle(_selUp, heading);
+    object.quaternion.multiply(_selYaw);
+  }
+}
+
 /**
  * 选中/悬停反馈层：HDR 四角括号 + 3D 角落信标（建筑）、旋转分段准星 + 方向箭头（单位）、悬停全息环，
  * 以及 Shift+左键框选拖拽时的实时候选高亮层（独立 sibling 组，不干扰既有 `group.children` 索引）。
@@ -382,6 +451,7 @@ export class SelectionOverlay {
   private entries = new Map<string, {
     mesh: THREE.Mesh;
     kind: SelectionItem['kind'];
+    unitId?: string;
     color: string;
     born: number;
     tile: TilePoint;
@@ -389,6 +459,7 @@ export class SelectionOverlay {
     footprintSize?: BracketFootprint;
     ownMaterial: boolean;
   }>();
+  private unitEntries = new Map<string, THREE.Mesh[]>();
   private extras: { mesh: THREE.Mesh; ownMaterial: boolean; animatedShader?: THREE.ShaderMaterial }[] = [];
   private marqueeMeshes: THREE.Mesh[] = [];
   private marqueeSignature = '';
@@ -428,6 +499,7 @@ export class SelectionOverlay {
       if (entry.ownMaterial) (entry.mesh.material as THREE.Material).dispose();
     }
     this.entries.clear();
+    this.unitEntries.clear();
     for (const extra of this.extras) {
       extra.mesh.removeFromParent();
       extra.mesh.geometry.dispose();
@@ -464,22 +536,37 @@ export class SelectionOverlay {
           this.group.add(pad);
           this.extras.push({ mesh: pad, ownMaterial: true, animatedShader: padMat });
         }
+      } else if (item.kind === 'unit') {
+        const reticleMat = makeUnitReticleMaterial(item.color, item.opacity, false);
+        const reticle = new THREE.Mesh(localUnitReticleQuad(tileSize, 0.48), reticleMat);
+        reticle.renderOrder = 12;
+        const frame = tileFrame(item.tile, faceSize);
+        const initialHeading = item.direction ? Math.atan2(item.direction.x, item.direction.y) : 0;
+        applyUnitPoseToObject(reticle, frame.normal, this.radius, tileSize, initialHeading, frame);
+        this.group.add(reticle);
+        this.entries.set(item.key, {
+          mesh: reticle, kind: item.kind, unitId: item.unitId, color: item.color, born: now, tile: item.tile, ownMaterial: true,
+        });
+        if (item.unitId) {
+          const list = this.unitEntries.get(item.unitId);
+          if (list) list.push(reticle);
+          else this.unitEntries.set(item.unitId, [reticle]);
+        }
+        if (item.direction) {
+          const triMat = this.createBracketMaterial(item.color, item.opacity);
+          const triangle = new THREE.Mesh(localDirectionTriangle(tileSize), triMat);
+          triangle.renderOrder = 13;
+          reticle.add(triangle);
+          this.extras.push({ mesh: triangle, ownMaterial: true });
+        }
       } else {
-        const isHover = item.kind === 'hover';
-        const reticleMat = makeUnitReticleMaterial(item.color, item.opacity, isHover);
-        const reticle = new THREE.Mesh(unitReticleQuad(item.tile, faceSize, this.radius, isHover ? 0.56 : 0.48), reticleMat);
-        reticle.renderOrder = isHover ? 11 : 12;
+        const reticleMat = makeUnitReticleMaterial(item.color, item.opacity, true);
+        const reticle = new THREE.Mesh(unitReticleQuad(item.tile, faceSize, this.radius, 0.56), reticleMat);
+        reticle.renderOrder = 11;
         this.group.add(reticle);
         this.entries.set(item.key, {
           mesh: reticle, kind: item.kind, color: item.color, born: now, tile: item.tile, ownMaterial: true,
         });
-        if (item.kind === 'unit' && item.direction) {
-          const triMat = this.createBracketMaterial(item.color, item.opacity);
-          const triangle = new THREE.Mesh(directionTriangle(item.tile, faceSize, this.radius, item.direction), triMat);
-          triangle.renderOrder = 13;
-          this.group.add(triangle);
-          this.extras.push({ mesh: triangle, ownMaterial: true });
-        }
       }
     }
   }
@@ -558,6 +645,20 @@ export class SelectionOverlay {
     this.marqueeBracketMaterial.opacity = frozen ? 0.88 : 0.72 + 0.2 * Math.sin(shaderTime * 6);
   }
 
+  /** 每帧零分配同步选中单位的实时球面位置与朝向（使选框环与方向箭头紧贴机甲底座）。 */
+  updateUnitPose(unitId: string, normal: THREE.Vector3, baseQuaternion?: THREE.Quaternion): void {
+    const meshes = this.unitEntries.get(unitId);
+    if (!meshes || meshes.length === 0) return;
+    const liftRadius = this.radius + this.scale() * 0.048;
+    _selNormal.copy(normal).normalize();
+    for (const mesh of meshes) {
+      mesh.position.copy(_selNormal).multiplyScalar(liftRadius);
+      if (baseQuaternion) {
+        mesh.quaternion.copy(baseQuaternion);
+      }
+    }
+  }
+
   get count(): number { return this.entries.size; }
 
   dispose(): void {
@@ -567,6 +668,7 @@ export class SelectionOverlay {
       if (entry.ownMaterial) (entry.mesh.material as THREE.Material).dispose();
     }
     this.entries.clear();
+    this.unitEntries.clear();
     for (const extra of this.extras) {
       extra.mesh.removeFromParent();
       extra.mesh.geometry.dispose();

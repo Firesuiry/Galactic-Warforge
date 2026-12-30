@@ -18,9 +18,10 @@ import {
   resolveFleetMoveTarget,
   starTypeLabel,
 } from '@/features/starmap/model';
-import { StarmapScene } from '@/features/starmap/scene';
+import { StarmapScene, type StarmapScaleChargeHint } from '@/features/starmap/scene';
 import { useStarmapViewStore } from '@/features/starmap/store';
 import { useStarmapNotify } from '@/features/starmap/use-starmap-notify';
+import { useUniverseTransitionStore } from '@/features/universe/scale-transition';
 import { useWarCommand } from '@/features/war/use-war-command';
 import { useApiClient } from '@/hooks/use-api-client';
 import { useSessionSnapshot } from '@/hooks/use-session';
@@ -108,6 +109,8 @@ export function StarmapView({ initialSystemId }: StarmapViewProps) {
   // 回调用 ref 取最新数据（callbacks useMemo 保持稳定，避免重建 scene）
   const fleetsRef = useRef(fleetsQuery.data);
   fleetsRef.current = fleetsQuery.data;
+  const galaxySystemsRef = useRef(galaxyQuery.data?.systems ?? []);
+  galaxySystemsRef.current = galaxyQuery.data?.systems ?? [];
   const systemRuntimeRef = useRef(systemRuntimeQuery.data);
   systemRuntimeRef.current = systemRuntimeQuery.data;
   const lanesRef = useRef(galaxyLanes);
@@ -194,11 +197,37 @@ export function StarmapView({ initialSystemId }: StarmapViewProps) {
       sfx.uiClick();
       useStarmapViewStore.getState().focusSystem(systemId);
     },
+    onZoomIntoSystem: (systemId: string) => {
+      sfx.uiClick();
+      useUniverseTransitionStore.getState().beginTransition({
+        from: 'galaxy',
+        to: 'system',
+        direction: 'in',
+        systemId,
+      });
+      navigate(`/system/${encodeURIComponent(systemId)}`);
+    },
     onExitToGalaxy: () => {
       useStarmapViewStore.getState().exitToGalaxy();
     },
     onOpenPlanet: (planetId: string) => {
       navigate(`/planet/${planetId}`);
+    },
+    onScaleChargeChange: (hint: StarmapScaleChargeHint | null) => {
+      if (!hint) {
+        useUniverseTransitionStore.getState().setChargeHud(null);
+        return;
+      }
+      const systemName = hint.systemId
+        ? galaxySystemsRef.current.find((s) => s.system_id === hint.systemId)?.name || hint.systemId
+        : '';
+      useUniverseTransitionStore.getState().setChargeHud({
+        progress: hint.progress,
+        direction: hint.direction,
+        label: hint.direction === 'out'
+          ? '继续缩小 · 返回银河系'
+          : `继续放大 · 进入 ${systemName || '恒星系'}`,
+      });
     },
   }), [client, navigate, scope]);
 
@@ -332,8 +361,16 @@ export function StarmapView({ initialSystemId }: StarmapViewProps) {
             // （onReady 经 ref 取最新闭包，此处能拿到当前 systemQuery.data），
             // 直接带上，避免系内只剩中心恒星、等不到下一次 updateSystem。
             scene.showSystem(focus, systemQuery.data ?? null);
+          } else {
+            const entry = useUniverseTransitionStore.getState().consumeEntry('galaxy');
+            if (entry?.from === 'system' && entry.systemId) {
+              useStarmapViewStore.getState().select({ kind: 'system', id: entry.systemId });
+              scene.setSelectedSystem(entry.systemId);
+              scene.prepareEntryFromSystem(entry.systemId);
+            }
           }
           return () => {
+            useUniverseTransitionStore.getState().setChargeHud(null);
             sceneRef.current = null;
             scene.destroy();
           };

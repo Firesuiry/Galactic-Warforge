@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogView } from '@shared/types';
 
 import { resetStarmapViewStore } from '@/features/starmap/store';
+import { subscribeOptimisticMove, type OptimisticMoveEvent } from '@/features/planet-map/optimistic-move';
 import { usePlanetInteractions } from '@/features/planet-map/use-planet-interactions';
 import type { PlanetRenderView } from '@/features/planet-map/model';
 import { resetPlanetViewStore, usePlanetViewStore } from '@/features/planet-map/store';
@@ -761,5 +762,35 @@ describe('usePlanetInteractions AAA/DSP 触感、乐观层与批量命令', () =
     expect(attackSpy).toHaveBeenCalledTimes(1);
     moveSpy.mockRestore();
     attackSpy.mockRestore();
+  });
+
+  it('下达 move 瞬间发出乐观预测事件；HTTP 拒绝或报错时立刻取消预测', async () => {
+    const events: OptimisticMoveEvent[] = [];
+    const unsub = subscribeOptimisticMove((ev) => events.push(ev));
+    try {
+      const { interactions } = setup();
+      usePlanetViewStore.getState().setSelectedUnits(['u-1']);
+      mockClient.cmdMove.mockResolvedValueOnce({ accepted: false, request_id: 'r-rej', results: [] });
+
+      interactions.contextTile({ x: 6, y: 7 });
+
+      // 同步立即发出预测事件（不等 HTTP 返回）
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        type: 'predict',
+        planetId: 'planet-1-1',
+        unitIds: ['u-1'],
+        target: { x: 6, y: 7 },
+      });
+      const commandId = events[0].commandId;
+
+      // 等异步拒绝回执落地后，立即发出 cancel
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(events).toHaveLength(2);
+      expect(events[1]).toEqual({ type: 'cancel', commandId, unitIds: ['u-1'] });
+    } finally {
+      unsub();
+    }
   });
 });

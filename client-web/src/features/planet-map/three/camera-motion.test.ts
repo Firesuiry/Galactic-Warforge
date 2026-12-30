@@ -281,6 +281,21 @@ describe('镜头手感（3A §9 + AAA/DSP 连续轨道过渡）', () => {
     expect(closeAlt).toBeGreaterThanOrEqual(205);
   });
 
+  it('滚轮防飞逸：单次异常峰值 deltaY 与短时高频连发不会瞬间从地表冲顶到整星视图', () => {
+    // 异常大 deltaY（如触控板峰值 1200）被钳制在 wheelMaxSingleDelta，单步不会直接跳成整星
+    const spikeFactor = computeWheelZoomFactor(1200, 16, 2.5, 430);
+    expect(16 / spikeFactor).toBeLessThan(40);
+
+    // 同一帧/几十毫秒内高频连发 10 次滚轮事件，目标高度受 wheelMaxLeadRatio 限制不会瞬间飞到 300+
+    const motion = new CameraMotion();
+    let target = 16;
+    for (let i = 0; i < 10; i++) {
+      target = motion.retargetWheelAltitude(16, 240, 2.5, 430, i * 8);
+    }
+    expect(target).toBeLessThanOrEqual(16 * MOTION.wheelMaxLeadRatio + 1e-6);
+    expect(target).toBeLessThan(60);
+  });
+
   it('地平线前视偏移：tilt ≤ 0.7 或全球视角恒为 0，高倾角（0.7..1.24）平滑单调展开', () => {
     expect(MAX_CAMERA_TILT).toBeCloseTo(1.24, 6);
     expect(computeHorizonLookAhead(0.65, 10, true)).toEqual({ forwardY: 0, liftZ: 0 });

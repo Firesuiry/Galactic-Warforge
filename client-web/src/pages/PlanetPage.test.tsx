@@ -1805,4 +1805,56 @@ describe("PlanetPage", () => {
       usePlanetViewStore.getState().setBuildBarDocked(false);
     });
   });
+
+  it("后台刷新瞬时报错时保留已挂载的 3D 行星地图，不卸载重挂导致镜头重置为整星视图", async () => {
+    let failStatsRefetch = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/state/summary")) {
+          return Promise.resolve(jsonResponse(createSummaryPayload()));
+        }
+        if (url.endsWith("/state/stats")) {
+          if (failStatsRefetch) {
+            return Promise.resolve(jsonResponse({ error: "transient timeout" }, { status: 503 }));
+          }
+          return Promise.resolve(jsonResponse(createStatsPayload()));
+        }
+        if (url.includes("/world/planets/planet-1-1/scene")) {
+          return Promise.resolve(jsonResponse(createScenePayload()));
+        }
+        if (url.endsWith("/world/planets/planet-1-1/runtime")) {
+          return Promise.resolve(jsonResponse(createRuntimePayload()));
+        }
+        if (url.endsWith("/world/planets/planet-1-1/networks")) {
+          return Promise.resolve(jsonResponse(createNetworksPayload()));
+        }
+        if (url.endsWith("/catalog")) {
+          return Promise.resolve(jsonResponse(createCatalogPayload()));
+        }
+        if (url.includes("/events/snapshot") || url.includes("/alerts/production/snapshot")) {
+          return Promise.resolve(jsonResponse({ event_types: [], available_from_tick: 1, next_event_id: "", has_more: false, events: [], alerts: [] }));
+        }
+        if (url.includes("/events/stream")) {
+          return Promise.resolve(sseResponse([{ event: "connected", data: { player_id: "p1", event_types: [] } }]));
+        }
+        return Promise.reject(new Error(`unexpected url ${url}`));
+      }),
+    );
+
+    const { queryClient } = renderApp(["/planet/planet-1-1"]);
+    const mapBefore = await screen.findByRole("application", { name: "3D 行星地图" });
+    expect(mapBefore).toBeInTheDocument();
+
+    // 模拟建造/轮询期间后台查询发生瞬时 503 报错
+    failStatsRefetch = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["stats"] });
+    });
+
+    // 3D 地图节点必须是同一个已挂载实例，绝不能被卸载成 error-banner
+    expect(screen.queryByText(/行星数据加载失败/)).not.toBeInTheDocument();
+    expect(screen.getByRole("application", { name: "3D 行星地图" })).toBe(mapBefore);
+  });
 });

@@ -6,6 +6,7 @@ import { useSessionSnapshot } from '@/hooks/use-session';
 import { translatePlanetKind } from '@/i18n/translate';
 import { starTypeLabel } from '@/features/starmap/model';
 import { resolveSystemOrbitShortcut, SystemThreeScene } from './system-three-scene';
+import { useUniverseTransitionStore } from '@/features/universe/scale-transition';
 import { exposeTestHook } from '@/test-hooks';
 
 export function SystemOrbitView({ systemId }: { systemId: string }) {
@@ -22,6 +23,9 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
   const runtime = useQuery({ queryKey:['system-runtime',session.serverUrl,session.playerId,systemId], queryFn:()=>client.fetchSystemRuntime(systemId), refetchInterval:2000 });
   const navigateRef = useRef(navigate);
   navigateRef.current = navigate;
+  const systemIdRef = useRef(systemId);
+  systemIdRef.current = systemId;
+  const planetsRef = useRef<Array<{ planet_id: string; name?: string }>>([]);
 
   useEffect(() => {
     if (!host.current || !query.data?.discovered) return;
@@ -30,14 +34,60 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
       renderer = new SystemThreeScene(host.current, {
         onSelectPlanet: id => { selectPlanet(id); selectFleet(null); },
         onSelectFleet: id => { selectFleet(id); selectPlanet(null); },
-        onEnterPlanet: id => { navigateRef.current(`/planet/${encodeURIComponent(id)}`); },
+        onEnterPlanet: (id, source) => {
+          if (source === 'wheel') {
+            useUniverseTransitionStore.getState().beginTransition({
+              from: 'system',
+              to: 'planet',
+              direction: 'in',
+              systemId: systemIdRef.current,
+              planetId: id,
+            });
+          }
+          navigateRef.current(`/planet/${encodeURIComponent(id)}`);
+        },
+        onExitToGalaxy: () => {
+          useUniverseTransitionStore.getState().beginTransition({
+            from: 'system',
+            to: 'galaxy',
+            direction: 'out',
+            systemId: systemIdRef.current,
+          });
+          navigateRef.current('/galaxy');
+        },
+        onScaleChargeChange: (hint) => {
+          if (!hint) {
+            useUniverseTransitionStore.getState().setChargeHud(null);
+            return;
+          }
+          const planetName = hint.planetId
+            ? planetsRef.current.find((p) => p.planet_id === hint.planetId)?.name || hint.planetId
+            : '';
+          useUniverseTransitionStore.getState().setChargeHud({
+            progress: hint.progress,
+            direction: hint.direction,
+            label: hint.direction === 'out'
+              ? '继续缩小 · 切至银河系'
+              : `继续放大 · 进入 ${planetName || '行星'}`,
+          });
+        },
       });
+      const entry = useUniverseTransitionStore.getState().consumeEntry('system');
+      const entryPlanetId = entry?.from === 'planet' ? (entry.planetId ?? params.get('planet') ?? undefined) : undefined;
+      if (entry?.from === 'planet') {
+        if (entryPlanetId) selectPlanet(entryPlanetId);
+        renderer.prepareEntryHandoff({ from: 'planet', planetId: entryPlanetId });
+      } else if (entry?.from === 'galaxy') {
+        renderer.prepareEntryHandoff({ from: 'galaxy' });
+      } else if (params.get('planet')) {
+        renderer.prepareEntryHandoff({ from: 'planet', planetId: params.get('planet') ?? undefined });
+      }
     } catch { setError('无法启动 3D 星系画面，请启用浏览器硬件加速后重试。'); return; }
     scene.current = renderer; setReady(true);
     // Projection helper for browser tests——与 PlanetMapThree 的 __planetThree 同口径（见 @/test-hooks）。
     const exposeHook = exposeTestHook();
     if (exposeHook) (window as unknown as {__systemThree?:SystemThreeScene}).__systemThree = renderer;
-    return () => { renderer.destroy(); scene.current=null; if (exposeHook) delete (window as unknown as {__systemThree?:SystemThreeScene}).__systemThree; };
+    return () => { useUniverseTransitionStore.getState().setChargeHud(null); renderer.destroy(); scene.current=null; if (exposeHook) delete (window as unknown as {__systemThree?:SystemThreeScene}).__systemThree; };
   }, [Boolean(query.data?.discovered)]);
 
   useEffect(() => {
@@ -50,6 +100,7 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
 
   const system=query.data;
   const planets=(system?.planets??[]).filter(p=>p.discovered);
+  planetsRef.current = planets;
   const planet=planets.find(p=>p.planet_id===selectedPlanet);
   const orbitAvailable = Boolean(system?.discovered && runtime.data?.discovered && runtime.data.available);
   const fleet=orbitAvailable ? runtime.data?.fleets?.find(f=>f.fleet_id===selectedFleet) : undefined;
@@ -134,6 +185,6 @@ export function SystemOrbitView({ systemId }: { systemId: string }) {
         <span><small>0{i+1} / {translatePlanetKind(body.kind)}</small><strong>{body.name||body.planet_id}</strong><small>{body.orbit?.distance_au.toFixed(2)??'—'} AU</small></span>
       </button>)}
     </div>
-    <p className="system-orbit__hint">拖动旋转 · 滚轮缩放 · 双击进入行星 · 1–9 聚焦 · Space/R 重置 · Enter 进入　<span>轨道与舰队位置为态势示意</span></p>
+    <p className="system-orbit__hint">拖动旋转 · 滚轮缩放（极远切银河 / 近景钻入行星） · 双击进入行星 · 1–9 聚焦 · Space/R 重置 · Enter 进入　<span>轨道与舰队位置为态势示意</span></p>
   </div>;
 }

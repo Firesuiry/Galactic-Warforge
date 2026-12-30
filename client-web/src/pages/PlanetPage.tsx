@@ -75,6 +75,11 @@ import { useSessionSnapshot } from "@/hooks/use-session";
 import { translatePlanetKind, translateUi } from "@/i18n/translate";
 import { usePlanetViewStore } from "@/features/planet-map/store";
 import { getPlanetOverviewRequestStep } from "@/features/planet-map/store";
+import {
+  isUniverseTransitionFrozen,
+  useUniverseTransitionStore,
+} from "@/features/universe/scale-transition";
+import { usePlanetScaleTransition } from "@/features/universe/use-planet-scale-transition";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const PlanetMapThree = lazy(() => import("@/features/planet-map/PlanetMapThree").then(module => ({ default: module.PlanetMapThree })));
@@ -142,12 +147,29 @@ export function PlanetPage() {
     [session.serverUrl],
   );
   const { planetId = "" } = useParams();
+  const [mapShellEl, setMapShellEl] = useState<HTMLElement | null>(null);
   const captureRef = useRef<PlanetMapCapture | null>(null);
   const sceneHandleRef = useRef<PlanetThreeSceneHandle | null>(null);
+  const altitudeRef = useRef(300);
   const [cameraView, setCameraView] = useState<{ lookAt: { x: number; y: number } | null; fovRadius: number; altitude: number }>({
     lookAt: null,
     fovRadius: 16,
     altitude: 300,
+  });
+  const handleCameraChange = useCallback((next: { lookAt: { x: number; y: number } | null; fovRadius: number; altitude: number }) => {
+    altitudeRef.current = next.altitude;
+    setCameraView(next);
+  }, []);
+  const [canvasReady, setCanvasReady] = useState(false);
+  const pendingDiveRef = useRef(false);
+  const [diveInitialZoom, setDiveInitialZoom] = useState<number | undefined>(() => {
+    if (isUniverseTransitionFrozen()) return undefined;
+    const entry = useUniverseTransitionStore.getState().consumeEntry('planet');
+    if (entry?.from === 'system') {
+      pendingDiveRef.current = true;
+      return 360;
+    }
+    return undefined;
   });
   const [dragHint, setDragHint] = useState<BuildDragHudHint | null>(null);
   /** 在途的战区刷新订阅：卸载/换行星时统一取消。 */
@@ -155,6 +177,7 @@ export function PlanetPage() {
   // capture 句柄稳定（getViewport 按需现读相机），调试面板直接读 ref，不需要版本号重渲染。
   const handleCanvasReady = useCallback((capture: PlanetMapCapture | null) => {
     captureRef.current = capture;
+    setCanvasReady(Boolean(capture));
   }, []);
   /**
    * 音频空间化用的相机句柄（第 23 轮）：每 500ms 读一次中心格 + 高度 + 投影。
@@ -192,9 +215,9 @@ export function PlanetPage() {
   const threeInitialTilt = parseTiltParam(searchParams.get("tilt"), 0.65);
   const threeInitialZoom = (() => {
     const raw = searchParams.get("zoom");
-    if (raw === null || raw.trim() === "") return undefined;
+    if (raw === null || raw.trim() === "") return diveInitialZoom;
     const value = Number(raw);
-    return Number.isFinite(value) && value > 0 ? value : undefined;
+    return Number.isFinite(value) && value > 0 ? value : diveInitialZoom;
   })();
   // 跨场景窗口的己方实体累积（只增不减）：新手引导是「有没有建过」的历史推导，
   // 不能用只覆盖相机窗口的 sceneQuery 数据——镜头一平移，窗口外的基地就从响应里
@@ -607,12 +630,19 @@ export function PlanetPage() {
   }, [sceneQuery.data, session.playerId, darkFogHostile]);
 
   const handleFocusHome = useCallback(() => {
+    // 戴森球手感：本星有己方存活机甲时 Space 切换步行/飞行模式；无机甲时平滑聚焦基地。
+    const mechaId = myMecha?.unit_id;
+    const aliveMecha = mechaId ? sceneQuery.data?.units?.[mechaId] : undefined;
+    if (mechaId && aliveMecha && aliveMecha.hp > 0 && sceneHandleRef.current?.toggleMechaFlight) {
+      sceneHandleRef.current.toggleMechaFlight(mechaId);
+      return;
+    }
     const store = usePlanetViewStore.getState();
     const home = store.homeTile ?? (sceneQuery.data ? resolveHomeTile(sceneQuery.data, session.playerId) : null);
     if (!home) return;
     if (sceneHandleRef.current) sceneHandleRef.current.focusSmooth(home, true);
     else store.requestFocus({ x: home.x, y: home.y });
-  }, [sceneQuery.data, session.playerId]);
+  }, [myMecha?.unit_id, sceneQuery.data, session.playerId]);
 
   const handleFocusSelected = useCallback(() => {
     const store = usePlanetViewStore.getState();
@@ -664,6 +694,34 @@ export function PlanetPage() {
       navigate(`/system/${systemId}?planet=${planetId}`);
     }
   }, [navigate, planetId, systemId]);
+
+  const handleExitToSystemByWheel = useCallback((targetSystemId: string, targetPlanetId: string) => {
+    navigate(`/system/${encodeURIComponent(targetSystemId)}?planet=${encodeURIComponent(targetPlanetId)}`);
+  }, [navigate]);
+
+  usePlanetScaleTransition({
+    shellElement: mapShellEl,
+    captureRef,
+    altitudeRef,
+    planetId,
+    systemId,
+    systemName: systemQuery.data?.name,
+    frozen: audioFrozen,
+    onExitToSystem: handleExitToSystemByWheel,
+  });
+
+  // 从恒星系滚轮钻入星球：先在高空（altitude=360）落位，再执行顺滑俯冲至基地。
+  useEffect(() => {
+    if (!pendingDiveRef.current || !canvasReady || !sceneQuery.data || audioFrozen) return;
+    const home = usePlanetViewStore.getState().homeTile ?? resolveHomeTile(sceneQuery.data, session.playerId);
+    if (!home || !sceneHandleRef.current) return;
+    pendingDiveRef.current = false;
+    const timer = window.setTimeout(() => {
+      sceneHandleRef.current?.focusSmooth(home, true);
+      setDiveInitialZoom(undefined);
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [canvasReady, sceneQuery.data, session.playerId, audioFrozen]);
 
   const handleRotateSound = useCallback(() => {
     sfx.buildRotate();
@@ -911,21 +969,29 @@ export function PlanetPage() {
     return <div className="panel">正在加载行星观察页...</div>;
   }
 
-  // 总览图只是 3D 贴图增强（缺了照常渲染），失败不阻断整页。
-  const error =
-    sceneQuery.error ||
-    runtimeQuery.error ||
-    systemQuery.error ||
-    systemRuntimeQuery.error ||
-    networksQuery.error ||
-    catalogQuery.error ||
-    summaryQuery.error ||
-    statsQuery.error ||
-    eventQuery.error ||
-    alertQuery.error;
+  // 核心渲染数据已就绪时，后台轮询/SSE 失效重拉的瞬时报错绝不能卸载 3D 场景
+  //（否则恢复重挂后镜头会重置回默认 altitude=300 整星视图）；仅在核心数据缺失时阻断展示错误。
+  const hasEssentialData = Boolean(
+    sceneQuery.data &&
+    runtimeQuery.data &&
+    networksQuery.data &&
+    catalogQuery.data,
+  );
+  const blockingError = !hasEssentialData
+    ? (sceneQuery.error ||
+      runtimeQuery.error ||
+      networksQuery.error ||
+      catalogQuery.error ||
+      systemQuery.error ||
+      systemRuntimeQuery.error ||
+      summaryQuery.error ||
+      statsQuery.error ||
+      eventQuery.error ||
+      alertQuery.error)
+    : null;
 
   if (
-    error ||
+    blockingError ||
     !sceneQuery.data ||
     !runtimeQuery.data ||
     !networksQuery.data ||
@@ -933,7 +999,7 @@ export function PlanetPage() {
   ) {
     return (
       <div className="panel error-banner" role="alert">
-        {error instanceof Error ? toPlayerFacingMessage(error.message) : "行星数据加载失败"}
+        {blockingError instanceof Error ? toPlayerFacingMessage(blockingError.message) : "行星数据加载失败"}
       </div>
     );
   }
@@ -1095,11 +1161,16 @@ export function PlanetPage() {
 
   return (
     <div className="page-grid page-grid--map">
-      <section className="panel planet-map-shell planet-map-shell--3d">
+      <section ref={setMapShellEl} className="panel planet-map-shell planet-map-shell--3d">
         <Suspense fallback={<div className="panel">正在加载 3D 行星...</div>}>
         <PlanetMapThree
           key={planet.planet_id}
           alerts={liveAlerts}
+          mechaId={myMecha?.unit_id}
+          onDriveMecha={(target) => {
+            if (!myMecha?.unit_id) return;
+            interactions.driveMecha(myMecha.unit_id, { x: target.position.x, y: target.position.y, z: 0 }, { silent: target.silent });
+          }}
           catalog={catalog}
           inventory={myMechaInventory}
           mechaUnbound={!myMecha}
@@ -1107,7 +1178,7 @@ export function PlanetPage() {
           fog={planet}
           networks={networks}
           onBuildBatch={interactions.buildBatch}
-          onCameraChange={setCameraView}
+          onCameraChange={handleCameraChange}
           onCanvasReady={handleCanvasReady}
           onContextTile={interactions.contextTile}
           onDefineZone={handleDefineZone}
@@ -1122,6 +1193,7 @@ export function PlanetPage() {
           overview={overviewQuery.data}
           planet={planet}
           runtime={runtime}
+          tickRate={currentGameQuery.data?.max_tick_rate}
           sceneHandleRef={sceneHandleRef}
           initialTilt={threeInitialTilt}
           initialZoom={threeInitialZoom}

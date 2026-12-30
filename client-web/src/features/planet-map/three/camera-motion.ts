@@ -52,6 +52,10 @@ export const MOTION = {
   wheelSensitivityOrbit: 0.0062,
   wheelAltitudeLow: 4,
   wheelAltitudeHigh: 120,
+  /** 单次滚轮事件最大有效 deltaY（防止高 DPI 触控板/行模式异常峰值单帧拉远数倍）。 */
+  wheelMaxSingleDelta: 160,
+  /** 连续滚轮重定目标相对当前高度的最大超前倍率（防快速连发/惯性尾迹瞬间冲顶整星视图）。 */
+  wheelMaxLeadRatio: 2.6,
 };
 
 /** 帧率无关指数阻尼插值（dt 秒，lambda 为响应速率 1/s）。 */
@@ -88,7 +92,7 @@ export function computeWheelZoomFactor(
   maxAltitude = 430,
 ): number {
   if (!Number.isFinite(deltaY) || deltaY === 0) return 1;
-  const clampedDelta = THREE.MathUtils.clamp(deltaY, -320, 320);
+  const clampedDelta = THREE.MathUtils.clamp(deltaY, -MOTION.wheelMaxSingleDelta, MOTION.wheelMaxSingleDelta);
   const safeAlt = Number.isFinite(currentAltitude)
     ? THREE.MathUtils.clamp(currentAltitude, Math.max(minAltitude, 0.05), Math.max(maxAltitude, minAltitude + 1))
     : MOTION.wheelAltitudeLow;
@@ -325,9 +329,14 @@ export class CameraMotion {
     now: number,
     duration = MOTION.wheel,
   ): number {
-    const base = this.altitude ? this.altitude.to : currentAltitude;
-    const factor = computeWheelZoomFactor(deltaY, base, minAltitude, maxAltitude);
-    return this.retargetAltitude(currentAltitude, factor, minAltitude, maxAltitude, now, duration);
+    const safeCurrent = Number.isFinite(currentAltitude)
+      ? THREE.MathUtils.clamp(currentAltitude, minAltitude, maxAltitude)
+      : minAltitude;
+    // 灵敏度按当前实际高度计算（而非已累加的 pending 目标），避免快速连发触发高空灵敏度指数飞逸。
+    const factor = computeWheelZoomFactor(deltaY, safeCurrent, minAltitude, maxAltitude);
+    const minLeadTarget = Math.max(minAltitude, safeCurrent / MOTION.wheelMaxLeadRatio);
+    const maxLeadTarget = Math.min(maxAltitude, safeCurrent * MOTION.wheelMaxLeadRatio);
+    return this.retargetAltitude(safeCurrent, factor, minLeadTarget, maxLeadTarget, now, duration);
   }
 
   /** 俯仰补间（缩放跨过地面/全球阈值或近地俯仰曲线时，视线抬起/放下与高度一起走）。 */

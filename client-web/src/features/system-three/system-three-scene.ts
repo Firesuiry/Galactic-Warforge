@@ -17,6 +17,12 @@ import {
   type PlanetRenderQuality,
 } from '../planet-map/three/render-quality';
 import {
+  isCanvasWheelEligible,
+  normalizeWheelDeltaY,
+  ScaleBoundaryCharger,
+  type ScaleTransitionDirection,
+} from '../universe/scale-transition';
+import {
   displayOrbitRadius,
   dysonPoint,
   layoutPlanets,
@@ -35,11 +41,21 @@ export interface SystemHoverTarget {
   id: string;
 }
 
+export interface SystemScaleChargeHint {
+  progress: number;
+  direction: ScaleTransitionDirection;
+  planetId?: string;
+}
+
 export interface SystemThreeCallbacks {
   onSelectPlanet(id: string): void;
   onSelectFleet(id: string): void;
-  /** 双击行星进入地表视图（可选）。 */
-  onEnterPlanet?(id: string): void;
+  /** 双击或持续放大钻入行星进入地表视图（可选）。 */
+  onEnterPlanet?(id: string, source?: 'dblclick' | 'wheel'): void;
+  /** 持续缩小越过外缘边界切回银河视图（可选）。 */
+  onExitToGalaxy?(): void;
+  /** 滚轮越界蓄力进度变化（用于轻量化 HUD 提示）。 */
+  onScaleChargeChange?(hint: SystemScaleChargeHint | null): void;
   /** 悬停星体/舰队变化通知（可选）。 */
   onHoverChange?(target: SystemHoverTarget | null): void;
 }
@@ -368,6 +384,9 @@ export class SystemThreeScene {
   private destroyed = false;
   private pointer?: { x: number; y: number; moved: boolean };
   private readonly flyTo = new SystemCameraFlyTo();
+  private readonly scaleCharger = new ScaleBoundaryCharger();
+  private scaleChargeClearTimer: number | null = null;
+  private pendingEntryHandoff: { from: 'planet' | 'galaxy'; planetId?: string } | null = null;
   private readonly reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? { matches: false };
   private readonly frozen = new URLSearchParams(window.location.search).has('freeze');
   private readonly softwareRenderer: boolean;
@@ -452,6 +471,7 @@ export class SystemThreeScene {
     this.renderer.domElement.addEventListener('pointercancel', this.pointerCancel);
     this.renderer.domElement.addEventListener('pointerleave', this.pointerLeave);
     this.renderer.domElement.addEventListener('dblclick', this.doubleClick);
+    this.renderer.domElement.addEventListener('wheel', this.onWheel, { passive: true, capture: true });
     this.animate(0);
   }
 
@@ -479,7 +499,15 @@ export class SystemThreeScene {
       }
       this.extent = Math.max(10, ...[...this.planets.values()].map(planet => planet.orbitRadius + 3));
       this.controls.maxDistance = Math.max(100, this.extent * 5);
-      if (initial) this.resetView();
+      if (initial) {
+        if (this.pendingEntryHandoff) {
+          const handoff = this.pendingEntryHandoff;
+          this.pendingEntryHandoff = null;
+          this.applyEntryHandoff(handoff);
+        } else {
+          this.resetView();
+        }
+      }
     }
 
     const layers = visibleDysonLayers(data);
@@ -1663,10 +1691,164 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     this.callbacks.onSelectFleet(hit.id);
   };
 
+  /**
+   * 跨层落地镜头衔接：
+   * - 从星球拉出：镜头先落在该行星近景位，再平滑微退至舒适观测态；
+   * - 从银河钻入：镜头先落在外缘远景位，再平滑拉近至全系总览。
+   * 若数据尚未到达，暂存并在首次 `setData` 时应用。
+   */
+  prepareEntryHandoff(handoff: { from: 'planet' | 'galaxy'; planetId?: string }) {
+    if (!this.signatures.system) {
+      this.pendingEntryHandoff = handoff;
+      return;
+    }
+    this.applyEntryHandoff(handoff);
+  }
+
+  private applyEntryHandoff(handoff: { from: 'planet' | 'galaxy'; planetId?: string }) {
+    if (handoff.from === 'planet' && handoff.planetId) {
+      const planet = this.planets.get(handoff.planetId);
+      if (planet) {
+        this.selectedPlanet = handoff.planetId;
+        this.selectedFleet = undefined;
+        this.refreshSelection();
+        const endPose = computePlanetFocusPose(planet);
+        if (this.frozen || this.reducedMotion.matches) {
+          this.flyTo.cancel();
+          this.controls.target.copy(endPose.target);
+          this.camera.position.copy(endPose.cameraPos);
+          this.camera.lookAt(endPose.target);
+          this.controls.update();
+          return;
+        }
+        const startPose: SystemCameraPose = {
+          target: planet.position.clone(),
+          cameraPos: planet.position.clone().add(new THREE.Vector3(0, planet.radius * 2.1, planet.radius * 3.4)),
+        };
+        this.controls.target.copy(startPose.target);
+        this.camera.position.copy(startPose.cameraPos);
+        this.camera.lookAt(startPose.target);
+        this.controls.update();
+        this.flyTo.start(startPose, endPose, performance.now(), 480);
+        return;
+      }
+    }
+    if (handoff.from === 'galaxy') {
+      const endPose = computeSystemOverviewPose(this.extent);
+      if (this.frozen || this.reducedMotion.matches) {
+        this.resetView();
+        return;
+      }
+      const startPose: SystemCameraPose = {
+        target: new THREE.Vector3(0, 0, 0),
+        cameraPos: endPose.cameraPos.clone().multiplyScalar(1.95),
+      };
+      this.controls.target.copy(startPose.target);
+      this.camera.position.copy(startPose.cameraPos);
+      this.camera.lookAt(startPose.target);
+      this.controls.update();
+      this.flyTo.start(startPose, endPose, performance.now(), 520);
+      return;
+    }
+    this.resetView();
+  }
+
+  /** 供调试/测试读取当前相机距离边界状态。 */
+  getCameraDistanceState() {
+    const distance = this.camera.position.distanceTo(this.controls.target);
+    return {
+      distance,
+      minDistance: this.controls.minDistance,
+      maxDistance: this.controls.maxDistance,
+      selectedPlanet: this.selectedPlanet ?? null,
+    };
+  }
+
   private doubleClick = (event: MouseEvent) => {
     const hit = this.pickInteractiveAt(event.clientX, event.clientY);
     if (hit?.kind === 'planet') {
-      this.callbacks.onEnterPlanet?.(hit.id);
+      this.callbacks.onEnterPlanet?.(hit.id, 'dblclick');
+    }
+  };
+
+  private scheduleClearScaleCharge() {
+    if (this.scaleChargeClearTimer !== null) window.clearTimeout(this.scaleChargeClearTimer);
+    this.scaleChargeClearTimer = window.setTimeout(() => {
+      this.scaleChargeClearTimer = null;
+      this.callbacks.onScaleChargeChange?.(null);
+    }, 360);
+  }
+
+  private onWheel = (event: WheelEvent) => {
+    if (this.frozen) return;
+    if (!isCanvasWheelEligible(event, this.renderer.domElement)) return;
+    const deltaY = normalizeWheelDeltaY(event);
+    if (Math.abs(deltaY) < 0.5) return;
+
+    const nowMs = performance.now();
+    const orbitDist = this.camera.position.distanceTo(this.controls.target);
+
+    if (deltaY > 0) {
+      const atOuterBoundary = orbitDist >= this.controls.maxDistance * 0.94;
+      const res = this.scaleCharger.feed({
+        deltaY,
+        atBoundary: atOuterBoundary,
+        boundaryDirection: 'out',
+        nowMs,
+        frozen: this.frozen,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+      });
+      if (res.triggered) {
+        this.callbacks.onScaleChargeChange?.(null);
+        this.callbacks.onExitToGalaxy?.();
+        return;
+      }
+      if (res.progress > 0.08) {
+        this.callbacks.onScaleChargeChange?.({ progress: res.progress, direction: 'out' });
+        this.scheduleClearScaleCharge();
+      } else {
+        this.callbacks.onScaleChargeChange?.(null);
+      }
+      return;
+    }
+
+    // 放大钻入行星：优先指针命中的行星，其次当前选中的行星
+    const hoveredHit = this.hoveredTarget?.kind === 'planet'
+      ? this.hoveredTarget
+      : this.pickInteractiveAt(event.clientX, event.clientY);
+    const candidatePlanetId = (hoveredHit?.kind === 'planet' ? hoveredHit.id : null) ?? this.selectedPlanet ?? null;
+    const candidatePlanet = candidatePlanetId ? this.planets.get(candidatePlanetId) : undefined;
+    const distToPlanet = candidatePlanet ? this.camera.position.distanceTo(candidatePlanet.position) : Infinity;
+    const atNearBoundary = Boolean(
+      candidatePlanet
+      && (
+        distToPlanet <= Math.max(candidatePlanet.radius * 8.5, 7.5)
+        || (this.selectedPlanet === candidatePlanetId && orbitDist <= this.controls.minDistance * 1.75)
+      ),
+    );
+
+    const res = this.scaleCharger.feed({
+      deltaY,
+      atBoundary: atNearBoundary,
+      boundaryDirection: 'in',
+      nowMs,
+      frozen: this.frozen,
+      altKey: event.altKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+    });
+    if (res.triggered && candidatePlanetId) {
+      this.callbacks.onScaleChargeChange?.(null);
+      this.callbacks.onEnterPlanet?.(candidatePlanetId, 'wheel');
+      return;
+    }
+    if (res.progress > 0.08 && candidatePlanetId) {
+      this.callbacks.onScaleChargeChange?.({ progress: res.progress, direction: 'in', planetId: candidatePlanetId });
+      this.scheduleClearScaleCharge();
+    } else {
+      this.callbacks.onScaleChargeChange?.(null);
     }
   };
 
@@ -1728,8 +1910,14 @@ totalEmissiveRadiance += vec3(0.28, 0.92, 1.0) * swGlowLine * 1.45;`,
     canvas.removeEventListener('pointermove', this.pointerMove);
     canvas.removeEventListener('pointerup', this.pointerUp);
     canvas.removeEventListener('pointercancel', this.pointerCancel);
+    if (this.scaleChargeClearTimer !== null) {
+      window.clearTimeout(this.scaleChargeClearTimer);
+      this.scaleChargeClearTimer = null;
+    }
+    this.callbacks.onScaleChargeChange?.(null);
     canvas.removeEventListener('pointerleave', this.pointerLeave);
     canvas.removeEventListener('dblclick', this.doubleClick);
+    canvas.removeEventListener('wheel', this.onWheel, { capture: true });
     this.disposeGroup(this.celestial);
     this.disposeGroup(this.megastructure);
     this.disposeGroup(this.fleetDecor);

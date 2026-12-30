@@ -36,6 +36,11 @@ import {
 } from '@/features/planet-map/build-workflow';
 import { isPowerPoleBuilding, POWER_POLE_DEFAULT_SPACING } from '@/features/planet-map/chain-build';
 import { emitCommandMarker } from '@/features/planet-map/command-markers';
+import {
+  createOptimisticMoveCommandId,
+  emitOptimisticMove,
+  watchCommandRejection,
+} from '@/features/planet-map/optimistic-move';
 import { useFloatingFeedbackStore } from '@/features/planet-map/FloatingBuildFeedback';
 import { isCardinalDirection } from '@/features/planet-map/logistics-direction';
 import { beltElevation } from '@/features/planet-map/logistics-tier';
@@ -240,6 +245,12 @@ export interface PlanetInteractions {
   contextTile: (tile: TilePoint) => boolean;
   /** 攻击移动（A 模式）到该格：缩略图右键在攻击交互模式下走这条路径。 */
   attackMove: (tile: TilePoint) => boolean;
+  /**
+   * WASD 驱动默认机甲（executor）：按当前屏幕朝向朝 `position` 走（点按一次、按住连走）。
+   * 与右键移动共用同一条 `move` 命令链路，只是目标格由键盘按屏幕方向推算。
+   */
+  /** WASD 驱动默认机甲向指定格移动；`silent` 用于连续直控节流同步（不播音效/不覆盖本地预测）。 */
+  driveMecha: (unitId: string, position: Position, options?: { silent?: boolean }) => boolean;
   /** 立即指令（stop/hold），快捷键 S/H 与多选面板共用。 */
   orderNow: (order: 'stop' | 'hold') => void;
 }
@@ -281,22 +292,45 @@ export function usePlanetInteractions({
     (selector: string[], position: Position) => {
       if (!planet) return;
       sfx.orderMove();
+      const commandId = createOptimisticMoveCommandId();
+      emitOptimisticMove({
+        type: 'predict',
+        commandId,
+        planetId: planet.planet_id,
+        unitIds: selector,
+        target: { x: position.x, y: position.y },
+      });
       emitCommandMarker({
         kind: 'move',
         orderKind: 'move',
         position,
         origins: collectUnitOrigins(planet, selector, knownOwnUnits),
       });
-      void submitPlanetCommand({
-        commandType: 'move',
-        planetId: planet.planet_id,
-        silentOk: true,
-        focus: { entityId: selector[0], position },
-        execute: () => client.cmdMove(selector, position),
-        fetchAuthoritativeSnapshot: () => client.fetchEventSnapshot({
-          event_types: [...PLANET_COMMAND_RECOVERY_EVENT_TYPES],
-          limit: 50,
+      const cancelPrediction = () => {
+        emitOptimisticMove({ type: 'cancel', commandId, unitIds: selector });
+      };
+      void Promise.resolve(
+        submitPlanetCommand({
+          commandType: 'move',
+          planetId: planet.planet_id,
+          silentOk: true,
+          focus: { entityId: selector[0], position },
+          execute: () => client.cmdMove(selector, position),
+          fetchAuthoritativeSnapshot: () => client.fetchEventSnapshot({
+            event_types: [...PLANET_COMMAND_RECOVERY_EVENT_TYPES],
+            limit: 50,
+          }),
         }),
+      ).then((response) => {
+        if (!response || !response.accepted) {
+          cancelPrediction();
+          return;
+        }
+        if (response.request_id) {
+          watchCommandRejection(response.request_id, cancelPrediction);
+        }
+      }).catch(() => {
+        cancelPrediction();
       });
     },
     [client, knownOwnUnits, planet],
@@ -332,6 +366,19 @@ export function usePlanetInteractions({
       if (!planet) return;
       if (order === 'attack_move') sfx.orderAttack();
       else sfx.orderMove();
+      let predictCommandId: string | null = null;
+      if ((order === 'attack_move' || order === 'patrol') && options.position) {
+        predictCommandId = createOptimisticMoveCommandId();
+        emitOptimisticMove({
+          type: 'predict',
+          commandId: predictCommandId,
+          planetId: planet.planet_id,
+          unitIds: selector,
+          target: { x: options.position.x, y: options.position.y },
+        });
+      } else if (order === 'stop' || order === 'hold') {
+        emitOptimisticMove({ type: 'cancel', commandId: '*', unitIds: selector });
+      }
       if (options.position) {
         emitCommandMarker({
           kind: order === 'attack_move' ? 'attack' : 'move',
@@ -340,16 +387,32 @@ export function usePlanetInteractions({
           origins: collectUnitOrigins(planet, selector, knownOwnUnits),
         });
       }
-      void submitPlanetCommand({
-        commandType: 'unit_order',
-        planetId: planet.planet_id,
-        silentOk: true,
-        focus: { entityId: selector[0], position: options.position },
-        execute: () => client.cmdUnitOrder(selector, order, options),
-        fetchAuthoritativeSnapshot: () => client.fetchEventSnapshot({
-          event_types: [...PLANET_COMMAND_RECOVERY_EVENT_TYPES],
-          limit: 50,
+      const cancelPrediction = predictCommandId
+        ? () => emitOptimisticMove({ type: 'cancel', commandId: predictCommandId!, unitIds: selector })
+        : null;
+      void Promise.resolve(
+        submitPlanetCommand({
+          commandType: 'unit_order',
+          planetId: planet.planet_id,
+          silentOk: true,
+          focus: { entityId: selector[0], position: options.position },
+          execute: () => client.cmdUnitOrder(selector, order, options),
+          fetchAuthoritativeSnapshot: () => client.fetchEventSnapshot({
+            event_types: [...PLANET_COMMAND_RECOVERY_EVENT_TYPES],
+            limit: 50,
+          }),
         }),
+      ).then((response) => {
+        if (!cancelPrediction) return;
+        if (!response || !response.accepted) {
+          cancelPrediction();
+          return;
+        }
+        if (response.request_id) {
+          watchCommandRejection(response.request_id, cancelPrediction);
+        }
+      }).catch(() => {
+        cancelPrediction?.();
       });
     },
     [client, knownOwnUnits, planet],
@@ -970,11 +1033,38 @@ export function usePlanetInteractions({
     [foreignMechaIds, knownOwnUnits, planet, session.playerId, submitUnitOrder],
   );
 
+  const driveMecha = useCallback(
+    (unitId: string, position: Position, options?: { silent?: boolean }): boolean => {
+      if (!planet || !unitId) return false;
+      const unit = planet.units?.[unitId] ?? knownOwnUnits?.get(unitId);
+      if (!unit || unit.owner_id !== session.playerId) return false;
+      if (foreignMechaIds?.has(unitId)) return false;
+      if (options?.silent) {
+        void submitPlanetCommand({
+          commandType: 'move',
+          planetId: planet.planet_id,
+          silentOk: true,
+          focus: { entityId: unitId, position },
+          execute: () => client.cmdMove([unitId], position),
+          fetchAuthoritativeSnapshot: () => client.fetchEventSnapshot({
+            event_types: [...PLANET_COMMAND_RECOVERY_EVENT_TYPES],
+            limit: 50,
+          }),
+        });
+        return true;
+      }
+      submitMove([unitId], position);
+      return true;
+    },
+    [client, foreignMechaIds, knownOwnUnits, planet, session.playerId, submitMove],
+  );
+
   return {
     attackMove,
     buildBatch,
     contextTile,
     demolishBatch,
+    driveMecha,
     interactTile,
     orderNow,
     pipetteAtTile,

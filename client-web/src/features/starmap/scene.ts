@@ -44,6 +44,12 @@ import {
   type SystemLane,
   type TransitFleetRender,
 } from '@/features/starmap/model';
+import {
+  isCanvasWheelEligible,
+  normalizeWheelDeltaY,
+  ScaleBoundaryCharger,
+  type ScaleTransitionDirection,
+} from '@/features/universe/scale-transition';
 import type { FleetRuntimeView, GalaxyView, PlanetRef, SystemRef, SystemView } from '@shared/types';
 
 /** 银河层放大到该倍数且指针附近有恒星系时，自动进入该系。 */
@@ -202,14 +208,24 @@ function getGalacticBackdropTexture(size = 768): Texture {
   return texture;
 }
 
+export interface StarmapScaleChargeHint {
+  progress: number;
+  direction: ScaleTransitionDirection;
+  systemId?: string;
+}
+
 export interface StarmapSceneCallbacks {
   onSelectSystem: (systemId: string | null) => void;
   onSelectPlanet: (planetId: string | null) => void;
   /** 舰队徽标点选：传星系 id（徽标按星系聚合）；空地点击传 null 取消选中。 */
   onSelectFleet: (systemId: string | null) => void;
   onEnterSystem: (systemId: string) => void;
+  /** 银河层滚轮持续放大越界切入 3D 恒星系（未提供时回退 onEnterSystem）。 */
+  onZoomIntoSystem?: (systemId: string) => void;
   onExitToGalaxy: () => void;
   onOpenPlanet: (planetId: string) => void;
+  /** 滚轮越界蓄力进度变化（用于轻量化 HUD 提示）。 */
+  onScaleChargeChange?: (hint: StarmapScaleChargeHint | null) => void;
 }
 
 export interface StarmapSceneOptions {
@@ -305,6 +321,9 @@ export class StarmapScene {
   private lastTapAt = 0;
   private lastTapTarget = '';
   private disposed = false;
+  private readonly scaleCharger = new ScaleBoundaryCharger();
+  private scaleChargeClearTimer: number | null = null;
+  private pendingEntrySystemId: string | null = null;
 
   private dragState: {
     pointerId: number;
@@ -350,6 +369,11 @@ export class StarmapScene {
 
   destroy() {
     this.disposed = true;
+    if (this.scaleChargeClearTimer !== null) {
+      window.clearTimeout(this.scaleChargeClearTimer);
+      this.scaleChargeClearTimer = null;
+    }
+    this.callbacks.onScaleChargeChange?.(null);
     this.app.ticker.remove(this.tick);
     this.unbindPointerEvents();
   }
@@ -363,11 +387,17 @@ export class StarmapScene {
     if (firstData && galaxy) {
       const rect = galaxyWorldRect(galaxy);
       this.galaxyFitZoom = this.fitZoom(rect.width, rect.height, 0.9);
-      this.camera.jumpTo({
-        x: rect.x + rect.width / 2,
-        y: rect.y + rect.height / 2,
-        zoom: this.galaxyFitZoom,
-      });
+      if (this.pendingEntrySystemId) {
+        const targetSystemId = this.pendingEntrySystemId;
+        this.pendingEntrySystemId = null;
+        this.applyEntryFromSystem(targetSystemId);
+      } else {
+        this.camera.jumpTo({
+          x: rect.x + rect.width / 2,
+          y: rect.y + rect.height / 2,
+          zoom: this.galaxyFitZoom,
+        });
+      }
     }
   }
 
@@ -1180,31 +1210,105 @@ export class StarmapScene {
     }
   };
 
+  /**
+   * 从恒星系拉远回到银河时的镜头衔接：
+   * 初始落在原恒星系近景，再平滑外退到包含该恒星系周边航道的舒适视野。
+   */
+  prepareEntryFromSystem(systemId: string) {
+    if (!this.galaxy) {
+      this.pendingEntrySystemId = systemId;
+      return;
+    }
+    this.applyEntryFromSystem(systemId);
+  }
+
+  /** 银河层自适应钻入恒星系的缩放阈值（兼顾大小银河图，确保放大 2~3 次即可进入蓄力）。 */
+  private enterSystemZoomThreshold(): number {
+    return Math.max(1.6, Math.min(ENTER_SYSTEM_ZOOM, this.galaxyFitZoom * 2.2));
+  }
+
+  private applyEntryFromSystem(systemId: string) {
+    const system = this.galaxy?.systems?.find((s) => s.system_id === systemId);
+    if (!system?.position) {
+      if (this.galaxy) {
+        const rect = galaxyWorldRect(this.galaxy);
+        this.camera.jumpTo({
+          x: rect.x + rect.width / 2,
+          y: rect.y + rect.height / 2,
+          zoom: this.galaxyFitZoom,
+        });
+      }
+      return;
+    }
+    const enterZoom = this.enterSystemZoomThreshold();
+    const endZoom = Math.min(enterZoom * 0.85, Math.max(this.galaxyFitZoom * 1.25, 1.25));
+    if (this.frozen) {
+      this.camera.jumpTo({ x: system.position.x, y: system.position.y, zoom: endZoom });
+      return;
+    }
+    const startZoom = Math.max(endZoom * 1.45, enterZoom * 0.96);
+    this.camera.jumpTo({ x: system.position.x, y: system.position.y, zoom: startZoom });
+    this.camera.flyTo({ x: system.position.x, y: system.position.y, zoom: endZoom }, 420);
+  }
+
+  private scheduleClearScaleCharge() {
+    if (this.scaleChargeClearTimer !== null) window.clearTimeout(this.scaleChargeClearTimer);
+    this.scaleChargeClearTimer = window.setTimeout(() => {
+      this.scaleChargeClearTimer = null;
+      this.callbacks.onScaleChargeChange?.(null);
+    }, 360);
+  }
+
   private readonly onWheel = (event: WheelEvent) => {
+    if (!isCanvasWheelEligible(event, this.app.canvas)) return;
     event.preventDefault();
-    const factor = Math.exp(-event.deltaY * 0.0016);
+    const deltaY = normalizeWheelDeltaY(event);
+    const factor = Math.exp(-deltaY * 0.0016);
     const rect = this.app.canvas.getBoundingClientRect();
     const sx = event.clientX - rect.left;
     const sy = event.clientY - rect.top;
     const viewport = this.viewport();
+    const nowMs = performance.now();
 
     if (this.focusedSystemId) {
-      // 恒星系层：缩小越过阈值返回银河。
-      if (this.camera.zoom * factor < this.systemFitZoom * EXIT_SYSTEM_ZOOM_RATIO && factor < 1) {
-        this.callbacks.onExitToGalaxy();
+      // 2D 恒星系层：缩小越过阈值需轻微蓄力后返回银河（?freeze=1 禁用自动切层）。
+      const atExitBoundary = factor < 1 && this.camera.zoom * factor < this.systemFitZoom * EXIT_SYSTEM_ZOOM_RATIO;
+      if (atExitBoundary && !this.frozen) {
+        const res = this.scaleCharger.feed({
+          deltaY,
+          atBoundary: true,
+          boundaryDirection: 'out',
+          nowMs,
+          frozen: this.frozen,
+          altKey: event.altKey,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+        });
+        if (res.triggered) {
+          this.callbacks.onScaleChargeChange?.(null);
+          this.callbacks.onExitToGalaxy();
+          return;
+        }
+        if (res.progress > 0.08) {
+          this.callbacks.onScaleChargeChange?.({ progress: res.progress, direction: 'out' });
+          this.scheduleClearScaleCharge();
+        }
         return;
       }
+      this.scaleCharger.reset();
+      this.callbacks.onScaleChargeChange?.(null);
       this.camera.zoomAt(sx, sy, factor, viewport);
       return;
     }
 
     this.camera.zoomAt(sx, sy, factor, viewport);
-    // 银河层：放大越过阈值且指针靠近某恒星系 → 进入该系。
-    if (this.camera.zoom >= ENTER_SYSTEM_ZOOM && factor > 1) {
+    // 银河层：放大越过阈值且指针附近或已选中某已发现恒星系 → 蓄力后顺滑切入该系。
+    if (factor > 1 && !this.frozen) {
       const worldPoint = this.camera.screenToWorld(sx, sy, viewport);
-      const snapDistance = ENTER_SYSTEM_SNAP_WORLD * (1 / this.camera.zoom) * 3;
+      const snapDistance = ENTER_SYSTEM_SNAP_WORLD * (1 / Math.max(this.camera.zoom, 0.25)) * 3.2;
       let best: { id: string; d: number } | null = null;
-      this.systemNodes.forEach((node, id) => {
+      for (const [id, node] of this.systemNodes) {
+        if (!node.system.discovered) continue;
         const d = Math.hypot(
           node.container.position.x - worldPoint.x,
           node.container.position.y - worldPoint.y,
@@ -1212,10 +1316,39 @@ export class StarmapScene {
         if (d < snapDistance && (!best || d < best.d)) {
           best = { id, d };
         }
-      });
-      if (best) {
-        this.callbacks.onEnterSystem((best as { id: string }).id);
       }
+      const selectedNode = this.selectedSystemId ? this.systemNodes.get(this.selectedSystemId) : undefined;
+      const candidateId = best?.id ?? (selectedNode?.system.discovered ? this.selectedSystemId : null);
+      const enterZoom = this.enterSystemZoomThreshold();
+      const atEnterBoundary = Boolean(candidateId && this.camera.zoom >= enterZoom);
+      const res = this.scaleCharger.feed({
+        deltaY,
+        atBoundary: atEnterBoundary,
+        boundaryDirection: 'in',
+        nowMs,
+        frozen: this.frozen,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+      });
+      if (res.triggered && candidateId) {
+        this.callbacks.onScaleChargeChange?.(null);
+        if (this.callbacks.onZoomIntoSystem) {
+          this.callbacks.onZoomIntoSystem(candidateId);
+        } else {
+          this.callbacks.onEnterSystem(candidateId);
+        }
+        return;
+      }
+      if (res.progress > 0.08 && candidateId) {
+        this.callbacks.onScaleChargeChange?.({ progress: res.progress, direction: 'in', systemId: candidateId });
+        this.scheduleClearScaleCharge();
+      } else {
+        this.callbacks.onScaleChargeChange?.(null);
+      }
+    } else {
+      this.scaleCharger.reset();
+      this.callbacks.onScaleChargeChange?.(null);
     }
   };
 

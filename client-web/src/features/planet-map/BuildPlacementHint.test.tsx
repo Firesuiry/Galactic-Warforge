@@ -321,7 +321,7 @@ describe('BuildPlacementHint DSP 光标胶囊升级（边缘钳制 / 矿脉计�
     pointAt({ x: 5, y: 6 });
 
     const hint = screen.getByTestId('build-sorter-hint');
-    expect(hint).toHaveTextContent('分拣器 · 拖拽连接 源→目标');
+    expect(hint).toHaveTextContent('分拣器 · 点击/拖拽连接 源→目标');
     expect(hint).toHaveTextContent('Mk.I · 1.5/s');
     expect(hint).toHaveTextContent('西→东');
   });
@@ -448,5 +448,48 @@ describe('BuildPlacementHint DSP 光标胶囊升级（边缘钳制 / 矿脉计�
       />,
     );
     expect(screen.getByTestId('build-chain-hint')).toHaveTextContent('连建 ×4');
+  });
+
+  it('分拣器悬停在己方传送带或生产建筑上时提示可作为连接起点，不误报「已有传送带」', () => {
+    const planet = makePlanet();
+    planet.buildings = {
+      'b-belt': {
+        id: 'b-belt',
+        type: 'conveyor_belt_mk1',
+        owner_id: 'p1',
+        position: { x: 5, y: 6, z: 0 },
+        hp: 100,
+        max_hp: 100,
+        runtime: { params: { footprint: { width: 1, height: 1 } } },
+        conveyor: { input: 'west', output: 'east' },
+      } as never,
+      'b-enemy': {
+        id: 'b-enemy',
+        type: 'conveyor_belt_mk1',
+        owner_id: 'p2',
+        position: { x: 6, y: 6, z: 0 },
+        hp: 100,
+        max_hp: 100,
+        runtime: { params: { footprint: { width: 1, height: 1 } } },
+        conveyor: { input: 'west', output: 'east' },
+      } as never,
+    };
+
+    usePlanetViewStore.getState().setInteractionMode({
+      kind: 'build',
+      buildingType: 'sorter_mk1',
+      direction: 'auto',
+      rotation: 90,
+    });
+    render(<BuildPlacementHint catalog={dspCatalog} planet={planet} playerId="p1" />);
+
+    pointAt({ x: 5, y: 6 });
+    const beltHint = screen.getByTestId('build-sorter-hint');
+    expect(beltHint).toHaveTextContent('传送带 Mk.I · 点击或拖拽至目标连接');
+    expect(beltHint).not.toHaveTextContent('已有');
+
+    pointAt({ x: 6, y: 6 });
+    const enemyHint = screen.getByRole('status');
+    expect(enemyHint).toHaveTextContent('无法连接：来源建筑不属于你');
   });
 });

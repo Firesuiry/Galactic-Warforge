@@ -132,6 +132,11 @@ export class VfxLayer {
     this.selection.sync(items, faceSize, now);
   }
 
+  /** 每帧零分配贴合移动单位的实时球面位置与朝向。 */
+  updateSelectedUnitPose(unitId: string, normal: THREE.Vector3, baseQuaternion?: THREE.Quaternion): void {
+    this.selection.updateUnitPose(unitId, normal, baseQuaternion);
+  }
+
   /** 实时框选候选高亮（Shift+拖拽框选期间实时标记待选单位/建筑）。 */
   syncMarqueeHighlights(candidates: readonly MarqueeCandidate[], faceSize: number): void {
     this.selection.setMarqueeHighlights(candidates, faceSize);

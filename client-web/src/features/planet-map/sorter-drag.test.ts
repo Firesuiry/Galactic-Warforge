@@ -5,6 +5,7 @@ import type { Building, CatalogView, PlanetRuntimeView } from '@shared/types';
 import type { PlanetRenderView } from './model';
 import {
   DIRECTION_TO_SORTER_ROTATION,
+  inspectSorterStartTile,
   isSorterType,
   solveSorterDrag,
   sorterDirectionFromRotation,
@@ -399,5 +400,67 @@ describe('solveSorterDrag：各类非法连接的精确原因', () => {
       playerId: 'p1',
       inventory: { iron_ingot: 0, circuit_board: 0 },
     })).toMatchObject({ valid: false, reason: expect.stringContaining('缺少') });
+  });
+});
+
+describe('inspectSorterStartTile 与施工中端点支持', () => {
+  it('己方传送带、采矿机、熔炉均识别为合法分拣器连接起点；敌方/分流器/空地按规则区分', () => {
+    const belt = makeBelt('b1', 5, 5, 'east');
+    const miner = makeMachine('m1', 'mining_machine', 1, 4, { width: 3, height: 3, ports: [{ id: 'out-0', direction: 'output' }] });
+    const smelter = makeMachine('sm1', 'arc_smelter', 7, 4, { width: 3, height: 3 });
+    const enemyBelt = makeBelt('b-enemy', 12, 5, 'east', 'p2');
+    const splitter = {
+      ...makeBelt('sp', 13, 5, 'east'),
+      type: 'splitter',
+      splitter: { input_directions: ['west'], output_directions: ['east'], input_cursor: 0, output_cursor: 0, transferred_items: 0, last_transfer_tick: 0 },
+    } as unknown as Building;
+    const planet = makePlanet([belt, miner, smelter, enemyBelt, splitter]);
+
+    expect(inspectSorterStartTile({ tile: { x: 5, y: 5 }, planet, catalog, playerId: 'p1' }))
+      .toMatchObject({ hasOccupant: true, canStart: true, label: '传送带 Mk.I' });
+    expect(inspectSorterStartTile({ tile: { x: 2, y: 5 }, planet, catalog, playerId: 'p1' }))
+      .toMatchObject({ hasOccupant: true, canStart: true, label: '采矿机' });
+    expect(inspectSorterStartTile({ tile: { x: 8, y: 5 }, planet, catalog, playerId: 'p1' }))
+      .toMatchObject({ hasOccupant: true, canStart: true, label: '电弧熔炉' });
+    expect(inspectSorterStartTile({ tile: { x: 12, y: 5 }, planet, catalog, playerId: 'p1' }))
+      .toMatchObject({ hasOccupant: true, canStart: false, reason: expect.stringContaining('不属于你') });
+    expect(inspectSorterStartTile({ tile: { x: 13, y: 5 }, planet, catalog, playerId: 'p1' }))
+      .toMatchObject({ hasOccupant: true, canStart: false, reason: expect.stringContaining('分流器') });
+    expect(inspectSorterStartTile({ tile: { x: 0, y: 0 }, planet, catalog, playerId: 'p1' }))
+      .toEqual({ hasOccupant: false, canStart: false });
+  });
+
+  it('支持直接连接施工中（pending）的传送带与熔炉，并自动落在中间空位', () => {
+    const smelter = makeMachine('sm1', 'arc_smelter', 7, 4, { width: 3, height: 3 });
+    const runtime = {
+      planet_id: 'planet-1-1',
+      tick: 10,
+      construction_tasks: [{
+        id: 'ct-belt',
+        player_id: 'p1',
+        building_type: 'conveyor_belt_mk1',
+        position: { x: 5, y: 5, z: 0 },
+        conveyor_direction: 'south',
+        state: 'pending',
+        enqueue_tick: 1,
+      }],
+    } as unknown as PlanetRuntimeView;
+    const planet = makePlanet([smelter]);
+
+    expect(inspectSorterStartTile({ tile: { x: 5, y: 5 }, planet, catalog, playerId: 'p1', runtime }))
+      .toMatchObject({ hasOccupant: true, canStart: true, label: '传送带 Mk.I' });
+
+    const sol = solveSorterDrag({
+      startTile: { x: 5, y: 5 },
+      endTile: { x: 8, y: 5 },
+      planet,
+      catalog,
+      playerId: 'p1',
+      runtime,
+    });
+    expect(sol.valid).toBe(true);
+    expect(sol.tile).toEqual({ x: 6, y: 5 });
+    expect(sol.rotation).toBe(90);
+    expect(sol.span).toBe(1);
   });
 });

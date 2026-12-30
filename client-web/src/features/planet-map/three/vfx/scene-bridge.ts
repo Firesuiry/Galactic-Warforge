@@ -75,7 +75,7 @@ export function buildSelectionItems(
     if (unit && unit.hp > 0) {
       items.push({
         key: `selected:${selected.id}`, tile: { x: Math.round(unit.position.x), y: Math.round(unit.position.y) },
-        color: SELECTION_COLORS.primary, kind: 'unit', opacity: 0.95,
+        color: SELECTION_COLORS.primary, kind: 'unit', unitId: selected.id, opacity: 0.95,
         direction: facingOf((unit as unknown as { rotation?: number }).rotation),
       });
     }
@@ -87,7 +87,7 @@ export function buildSelectionItems(
     if (!unit || unit.hp <= 0) continue;
     items.push({
       key: `multi:${unitId}`, tile: { x: Math.round(unit.position.x), y: Math.round(unit.position.y) },
-      color: SELECTION_COLORS.multi, kind: 'unit', opacity: 0.8, direction: facingOf((unit as unknown as { rotation?: number }).rotation),
+      color: SELECTION_COLORS.multi, kind: 'unit', unitId, opacity: 0.8, direction: facingOf((unit as unknown as { rotation?: number }).rotation),
     });
   }
   // 悬停：建造/攻击模式由既有色带表达（绿/红），其它模式给更淡的同款细环。
